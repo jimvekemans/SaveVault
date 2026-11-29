@@ -1206,6 +1206,10 @@ impl SaveGameManagerApp {
             });
         });
 
+        if meta.kbm_enabled {
+            self.render_bridge_setup_status(ui, pal, meta.kbm_profile.capture_keyboard);
+        }
+
         ui.add_space(6.0);
         let editor_outcome = render_kbm_profile_editor(
             ui,
@@ -1228,6 +1232,78 @@ impl SaveGameManagerApp {
                 ensure_bridge: toggled_kbm_on,
                 status_note,
             });
+        }
+    }
+
+    /// Tells the user whether mouse look can work on this machine and how to fix it if not.
+    fn render_bridge_setup_status(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, wants_keyboard: bool) {
+        use crate::retroarch::BridgeSetup;
+        let setup = self
+            .bridge_setup
+            .get_or_insert_with(crate::retroarch::check_bridge_setup)
+            .clone();
+        let mut recheck = false;
+        ui.add_space(6.0);
+        match setup {
+            BridgeSetup::Ready { keyboards_readable } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        egui::RichText::new("Mouse look is ready. SaveVault reads mouse motion only while this game runs.")
+                            .color(pal.ok_fg),
+                    );
+                });
+                if wants_keyboard && !keyboards_readable {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(
+                            egui::RichText::new(
+                                "Key combos are on, but SaveVault may not read the keyboard. Uncomment the optional keyboard line in /etc/udev/rules.d/69-savevault-uinput.rules, or switch key combos off.",
+                            )
+                            .color(pal.warn_fg),
+                        );
+                        recheck |= ui.small_button("Check again").clicked();
+                    });
+                }
+            }
+            BridgeSetup::NeedsSetup(reason) => {
+                glass_frame_2(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        render_badge(ui, pal, "ONE-TIME SETUP NEEDED", true);
+                        ui.label(egui::RichText::new(reason).color(pal.warn_fg));
+                    });
+                    ui.small(
+                        egui::RichText::new(
+                            "Mouse look needs permission to create a virtual pad and read mouse motion (never the keyboard). Run this once in a terminal, then check again:",
+                        )
+                        .color(pal.text_2),
+                    );
+                    let command = crate::retroarch::udev_install_commands();
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&command).monospace().small().color(pal.text_1))
+                            .wrap(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy command").clicked() {
+                            ui.ctx().copy_text(command.clone());
+                        }
+                        recheck |= ui.button("Check again").clicked();
+                    });
+                });
+            }
+            BridgeSetup::Unavailable(reason) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        egui::RichText::new(format!(
+                            "Mouse look is unavailable: {reason} Keys and mouse buttons still work through RetroArch."
+                        ))
+                        .color(pal.warn_fg),
+                    );
+                    recheck |= ui.small_button("Check again").clicked();
+                });
+            }
+        }
+        if recheck {
+            self.bridge_setup = None;
         }
     }
 

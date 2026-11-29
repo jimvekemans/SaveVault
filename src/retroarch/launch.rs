@@ -123,26 +123,122 @@ fn is_mkb_bridge_daemon_running() -> bool {
     false
 }
 
-/// Starts `retroarch-mkb-bridge --watch --profiles <profiles_path>` directly when not already running.
-pub fn ensure_mkb_bridge_running(profiles_path: &Path) {
+/// Waits for a detached child on a parked thread so it never lingers as a zombie.
+fn reap_in_background(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("savevault-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// Starts `retroarch-mkb-bridge --attach` for the RetroArch game that is running or about to
+/// start. The bridge exits on its own when RetroArch does (or after a short wait if no KBM game
+/// shows up), so nothing is left running in the background.
+///
+/// With `tie_to_this_process` the bridge also stops when this process exits. The desktop app
+/// uses that so closing SaveVault always removes its virtual pad; one-shot CLI commands such as
+/// `--launch` leave it off because they exit long before the game does.
+pub fn ensure_mkb_bridge_running(profiles_path: &Path, tie_to_this_process: bool) {
     #[cfg(target_os = "linux")]
     {
         if is_mkb_bridge_daemon_running() {
             return;
         }
         if let Some(bin) = find_mkb_bridge_binary() {
-            let _ = Command::new(bin)
-                .arg("--watch")
-                .arg("--profiles")
-                .arg(profiles_path)
+            let mut cmd = Command::new(bin);
+            cmd.arg("--attach").arg("--profiles").arg(profiles_path);
+            if tie_to_this_process {
+                cmd.arg("--owner-pid").arg(std::process::id().to_string());
+            }
+            if let Ok(child) = cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                reap_in_background(child);
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = profiles_path;
+    let _ = (profiles_path, tie_to_this_process);
+}
+
+/// What the bridge needs from the system, as reported by `retroarch-mkb-bridge --check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeSetup {
+    /// Mouse look will work. `keyboards_readable` matters only for the key-combo opt-in.
+    Ready { keyboards_readable: bool },
+    /// Something is missing; the string says what, in words meant for the user.
+    NeedsSetup(String),
+    /// Not Linux, or the bridge binary is not installed next to SaveVault.
+    Unavailable(String),
+}
+
+/// Parses the `key=value` report printed by `retroarch-mkb-bridge --check`.
+pub fn parse_bridge_check(report: &str) -> BridgeSetup {
+    let get = |key: &str| {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    let count = |key: &str| get(key).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    match get("uinput") {
+        Some("ok") => {}
+        Some(other) => {
+            return BridgeSetup::NeedsSetup(format!(
+                "SaveVault may not create its virtual pad (/dev/uinput: {}).",
+                other.trim_start_matches("error:").trim()
+            ));
+        }
+        None => return BridgeSetup::Unavailable("The bridge did not report its status.".to_string()),
+    }
+    if count("mice_readable") == 0 {
+        return BridgeSetup::NeedsSetup(if count("mice_denied") > 0 {
+            "SaveVault may not read mouse motion yet.".to_string()
+        } else {
+            "No mouse was found.".to_string()
+        });
+    }
+    BridgeSetup::Ready {
+        keyboards_readable: count("keyboards_readable") > 0,
+    }
+}
+
+/// Asks the bridge whether this user can run it. Fast, creates no device, reads no input.
+pub fn check_bridge_setup() -> BridgeSetup {
+    if !cfg!(target_os = "linux") {
+        return BridgeSetup::Unavailable("Mouse look needs Linux.".to_string());
+    }
+    let Some(bin) = find_mkb_bridge_binary() else {
+        return BridgeSetup::Unavailable(
+            "retroarch-mkb-bridge was not found next to SaveVault or on PATH.".to_string(),
+        );
+    };
+    match Command::new(bin).arg("--check").stdin(Stdio::null()).output() {
+        Ok(out) => parse_bridge_check(&String::from_utf8_lossy(&out.stdout)),
+        Err(err) => BridgeSetup::Unavailable(format!("Could not run retroarch-mkb-bridge: {err}")),
+    }
+}
+
+/// The one-time command that installs the bridge's udev rule. It asks this SaveVault binary for
+/// the rule text, so it works the same from an AppImage and from a system install.
+pub fn udev_install_commands() -> String {
+    // From an AppImage the mount point changes on every launch, so name the AppImage itself.
+    let exe = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "save_game_manager".to_string());
+    format!(
+        "\"{exe}\" --print-udev-rule | sudo tee /etc/udev/rules.d/{file} >/dev/null && \
+         sudo udevadm control --reload-rules && \
+         sudo udevadm trigger --subsystem-match=misc --subsystem-match=input",
+        file = crate::kbm::UDEV_RULE_FILE
+    )
 }
 
 /// Launches `game` in RetroArch using `config.retroarch_binary` (`<cmd...> -L <core_path> <rom_path>`),
@@ -151,6 +247,7 @@ pub fn launch_retroarch_game(
     config_path: &Path,
     config: &AppConfig,
     game: &GameEntry,
+    tie_bridge_to_this_process: bool,
 ) -> Result<u32> {
     let meta = game
         .retroarch
@@ -167,7 +264,7 @@ pub fn launch_retroarch_game(
     if meta.kbm_enabled {
         let reg_path = kbm_profiles_path_for(config_path);
         write_kbm_profiles_registry_at(&reg_path, config)?;
-        ensure_mkb_bridge_running(&reg_path);
+        ensure_mkb_bridge_running(&reg_path, tie_bridge_to_this_process);
     }
 
     let mut words = split_command_words(&config.retroarch_binary);
@@ -184,5 +281,7 @@ pub fn launch_retroarch_game(
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("Failed to launch RetroArch command '{}'", words.join(" ")))?;
-    Ok(child.id())
+    let pid = child.id();
+    reap_in_background(child);
+    Ok(pid)
 }

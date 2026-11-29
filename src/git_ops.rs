@@ -28,6 +28,55 @@ const GITATTRIBUTES_LEGACY: &str = "*.sgm_part.* binary\n*.sav binary\n*.bin bin
 const GITATTRIBUTES: &str = "* -text -diff -merge\n";
 const DEFAULT_HISTORY_LIMIT: usize = 200;
 
+/// Repository-level file recording how many times the history has been compacted.
+///
+/// Compacting rewrites history, which git would normally answer by merging the old and the new
+/// history back together. Every machine compares this number on both sides instead: the side
+/// with the higher generation wins the *shape* of the history, and the other side's saves are
+/// carried over game by game.
+pub const HISTORY_FILE: &str = "sgm_history.json";
+/// The remote commit whose content this repository has fully taken in (set after every
+/// successful integrate and push). It is the common starting point when the two histories no
+/// longer share any commit.
+const SYNC_BASE_REF: &str = "refs/savevault/sync-base";
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HistoryMarker {
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub compacted_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub compacted_by: Option<String>,
+    /// Snapshots older than this were folded into the first snapshot of the history.
+    #[serde(default)]
+    pub kept_since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// How many times the history at `rev` has been compacted (0 for a repository that never was).
+pub fn history_generation(repo_path: &Path, rev: &str) -> u64 {
+    read_file_at(repo_path, rev, Path::new(HISTORY_FILE))
+        .and_then(|raw| serde_json::from_slice::<HistoryMarker>(&raw).ok())
+        .map(|m| m.generation)
+        .unwrap_or(0)
+}
+
+fn set_sync_base(repo_path: &Path, rev: &str) {
+    let _ = git_ok(repo_path, &["update-ref", SYNC_BASE_REF, rev]);
+}
+
+fn sync_base(repo_path: &Path) -> Option<String> {
+    rev_parse(repo_path, SYNC_BASE_REF)
+}
+
+/// Drops everything no branch or reference points at any more and repacks. Only called after a
+/// compaction has fully replaced the old history.
+pub fn prune_unreachable(repo_path: &Path) {
+    let _ = git_ok(repo_path, &["reflog", "expire", "--expire=now", "--all"]);
+    let _ = git_ok(repo_path, &["gc", "--quiet", "--prune=now"]);
+}
+
 fn git_base(repo_path: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path);
@@ -46,6 +95,11 @@ fn git_base(repo_path: &Path) -> Command {
         "core.fsmonitor=false",
         "-c",
         "advice.detachedHead=false",
+        // Give up on a stalled HTTPS transfer instead of hanging the job (and its lock) forever.
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=60",
     ]);
     #[cfg(unix)]
     cmd.args(["-c", "core.hooksPath=/dev/null"]);
@@ -199,6 +253,19 @@ pub fn commit_all_if_changed(repo_path: &Path, message: &str) -> Result<Option<S
 }
 
 /// Name of the checked-out branch (`main` when the repository has no commits yet).
+/// Puts `paths` back to how they are in the last commit, removing anything new under them.
+/// Used when copying a game's saves into the repository failed part-way, so the half-written
+/// folder is not swept into the next snapshot.
+pub fn discard_uncommitted_under(repo_path: &Path, paths: &[PathBuf]) {
+    for path in paths {
+        let rel = path.to_string_lossy();
+        if has_head_commit(repo_path) && path_exists_at(repo_path, "HEAD", path) {
+            let _ = git_ok(repo_path, &["checkout", "HEAD", "--", rel.as_ref()]);
+        }
+        let _ = git_ok(repo_path, &["clean", "-fdq", "--", rel.as_ref()]);
+    }
+}
+
 pub fn current_branch(repo_path: &Path) -> String {
     git_out(repo_path, &["symbolic-ref", "--short", "-q", "HEAD"])
         .filter(|b| !b.is_empty())
@@ -252,17 +319,37 @@ pub fn push_to_remote(repo_path: &Path, auth: &AuthMethod) -> Result<()> {
     }
 
     let branch = current_branch(repo_path);
+    let remote = rev_parse(repo_path, &format!("origin/{branch}"));
+    // After compacting here, the remote still holds the old history and has to be replaced.
+    // The lease makes that fail if another PC uploaded something this PC has not seen yet.
+    let replace_remote = remote.as_deref().is_some_and(|remote_sha| {
+        history_generation(repo_path, "HEAD") > history_generation(repo_path, remote_sha)
+    });
     let mut cmd = git_base(repo_path);
     apply_auth_to_git_command(&mut cmd, auth);
-    cmd.args(["push", "-q", "-u", "origin", &branch]);
+    cmd.args(["push", "-q", "-u"]);
+    if let (true, Some(remote_sha)) = (replace_remote, remote.as_deref()) {
+        cmd.arg(format!("--force-with-lease={branch}:{remote_sha}"));
+    }
+    cmd.args(["origin", &branch]);
     run_git_checked(cmd, "push")?;
+    if let Some(head) = head_commit(repo_path) {
+        set_sync_base(repo_path, &head);
+    }
+    if replace_remote {
+        // The old history is no longer referenced anywhere here: reclaim the space.
+        prune_unreachable(repo_path);
+    }
     Ok(())
 }
 
 /// True when a push error means the remote has commits we do not have yet.
 pub fn is_non_fast_forward_error(message: &str) -> bool {
     let m = message.to_lowercase();
-    m.contains("non-fast-forward") || m.contains("fetch first") || m.contains("[rejected]")
+    m.contains("non-fast-forward")
+        || m.contains("fetch first")
+        || m.contains("[rejected]")
+        || m.contains("stale info")
 }
 
 /// Fetches `origin`. Returns true when the remote has the current branch.
@@ -354,6 +441,162 @@ pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOu
     let Some(theirs) = rev_parse(repo_path, &remote_ref) else {
         return Ok(IntegrationOutcome::default());
     };
+    let outcome = match head_commit(repo_path) {
+        Some(head)
+            if head != theirs
+                && history_generation(repo_path, &head) != history_generation(repo_path, &theirs) =>
+        {
+            integrate_across_compaction(repo_path, machine, &branch, &head, &theirs)?
+        }
+        _ => integrate_shared_history(repo_path, machine)?,
+    };
+    // Whatever happened, everything the remote had is now part of this repository.
+    set_sync_base(repo_path, &theirs);
+    Ok(outcome)
+}
+
+/// Combines this repository with a remote whose history was compacted on one side.
+///
+/// The two histories share no commits, so a git merge would glue the old history back on.
+/// Instead the content is combined game by game against the last state both sides agreed on,
+/// and the result is one ordinary commit on top of whichever side has the newer generation.
+fn integrate_across_compaction(
+    repo_path: &Path,
+    machine: &str,
+    branch: &str,
+    head: &str,
+    theirs: &str,
+) -> Result<IntegrationOutcome> {
+    let mut reset = git_base(repo_path);
+    reset.args(["reset", "-q", "--hard", "HEAD"]);
+    run_git_checked(reset, "reset --hard")?;
+    let mut clean = git_base(repo_path);
+    clean.args(["clean", "-q", "-fd"]);
+    run_git_checked(clean, "clean")?;
+
+    let adopt_theirs = history_generation(repo_path, theirs) > history_generation(repo_path, head);
+    // The last remote state this repository took in. Repositories that synced before this was
+    // recorded fall back to where the remote branch pointed before the fetch.
+    let base = sync_base(repo_path)
+        .or_else(|| rev_parse(repo_path, &format!("origin/{branch}@{{1}}")))
+        .or_else(|| git_out(repo_path, &["merge-base", head, theirs]).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| EMPTY_TREE.to_string());
+
+    let their_changes = diff_name_status(repo_path, &base, theirs)?;
+    let our_units: BTreeSet<String> = diff_name_status(repo_path, &base, head)?
+        .iter()
+        .filter_map(|(_, p)| unit_of_path(p))
+        .collect();
+
+    let mut outcome = IntegrationOutcome {
+        kind: IntegrationKind::Merged,
+        ..Default::default()
+    };
+    let mut conflict_units: BTreeSet<String> = BTreeSet::new();
+    // Their changes to games this side did not touch.
+    let mut take: Vec<String> = Vec::new();
+    let mut remove: Vec<String> = Vec::new();
+    for (status, path) in their_changes {
+        let Some(unit) = unit_of_path(&path) else {
+            continue;
+        };
+        if our_units.contains(&unit) {
+            conflict_units.insert(unit);
+            continue;
+        }
+        outcome.updated_units.insert(unit);
+        if status == 'D' {
+            remove.push(path);
+        } else {
+            take.push(path);
+        }
+    }
+    for unit in conflict_units {
+        let same = git_base(repo_path)
+            .args(["diff", "--quiet", head, theirs, "--", &unit])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !same {
+            outcome.conflicts.push(UnitConflict {
+                unit,
+                their_commit: theirs.to_string(),
+            });
+        }
+    }
+
+    let checkout_from = |rev: &str, paths: &[String]| -> Result<()> {
+        for chunk in paths.chunks(100) {
+            let mut co = git_base(repo_path);
+            co.args(["checkout", "-q", rev, "--"]);
+            co.args(chunk);
+            run_git_checked(co, "checkout files")?;
+        }
+        Ok(())
+    };
+    let remove_paths = |paths: &[String]| -> Result<()> {
+        for chunk in paths.chunks(100) {
+            let mut rm = git_base(repo_path);
+            rm.args(["rm", "-q", "-f", "--ignore-unmatch", "--"]);
+            rm.args(chunk);
+            run_git_checked(rm, "rm files")?;
+        }
+        Ok(())
+    };
+
+    if adopt_theirs {
+        // Move onto the compacted history, then put back every game this PC changed since the
+        // last sync (those snapshots exist nowhere else).
+        let mut co = git_base(repo_path);
+        co.args(["checkout", "-q", "-f", "-B", branch, theirs]);
+        run_git_checked(co, "checkout compacted history")?;
+        if our_units.is_empty() {
+            outcome.kind = IntegrationKind::FastForward;
+        } else {
+            let mut ours_take = Vec::new();
+            let mut ours_remove = Vec::new();
+            for (status, path) in diff_name_status(repo_path, theirs, head)? {
+                if unit_of_path(&path).is_some_and(|u| our_units.contains(&u)) {
+                    // Relative to their tree, 'D' means the file is absent on this PC.
+                    if status == 'D' {
+                        ours_remove.push(path);
+                    } else {
+                        ours_take.push(path);
+                    }
+                }
+            }
+            checkout_from(head, &ours_take)?;
+            remove_paths(&ours_remove)?;
+            commit_all_if_changed(
+                repo_path,
+                &format!("Carry over this PC's saves after the history was compacted\n\nMachine: {machine}"),
+            )?;
+        }
+        // The old history now hangs off nothing here; its saves live on in the commits above.
+        prune_unreachable(repo_path);
+    } else {
+        // This PC compacted; the remote still has the old history plus something new. Take the
+        // new saves as an ordinary snapshot; the next upload replaces the remote history.
+        if take.is_empty() && remove.is_empty() {
+            outcome.kind = IntegrationKind::LocalAhead;
+        } else {
+            checkout_from(theirs, &take)?;
+            remove_paths(&remove)?;
+            commit_all_if_changed(
+                repo_path,
+                &format!("Combine saves from the cloud\n\nMachine: {machine}"),
+            )?;
+        }
+    }
+    Ok(outcome)
+}
+
+fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
+    let branch = current_branch(repo_path);
+    let remote_ref = format!("origin/{branch}");
+    let Some(theirs) = rev_parse(repo_path, &remote_ref) else {
+        return Ok(IntegrationOutcome::default());
+    };
 
     let Some(head) = head_commit(repo_path) else {
         // Fresh local repository: adopt the remote history as-is.
@@ -404,7 +647,6 @@ pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOu
     }
 
     // Diverged (or unrelated histories): combine per profile folder.
-    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     let base_rev = base.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
     let their_changes = diff_name_status(repo_path, &base_rev, &theirs)?;
     let our_units: BTreeSet<String> = diff_name_status(repo_path, &base_rev, &head)?
@@ -650,6 +892,15 @@ pub fn extract_path_at(repo_path: &Path, rev: &str, relative_path: &Path, dst_di
         .spawn()
         .context("Failed to run git archive")?;
     let stdout = child.stdout.take().context("git archive produced no output")?;
+    // Collect stderr on its own thread. Reading the two pipes one after the other can deadlock:
+    // git blocks writing whichever pipe is full while this side waits on the other one.
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
 
     let prefix = PathBuf::from(&rel);
     let mut archive = tar::Archive::new(stdout);
@@ -690,11 +941,11 @@ pub fn extract_path_at(repo_path: &Path, rev: &str, relative_path: &Path, dst_di
         Err(e) => unpack_err = Some(anyhow::Error::from(e)),
     }
 
-    let mut stderr = String::new();
-    if let Some(mut s) = child.stderr.take() {
-        let _ = s.read_to_string(&mut stderr);
-    }
+    // The tar reader stops at the end-of-archive marker, but git still has padding to write.
+    // Drain it, or git blocks on a full pipe (pipes can be as small as 4 KiB) and never exits.
+    let _ = std::io::copy(&mut archive.into_inner(), &mut std::io::sink());
     let status = child.wait()?;
+    let stderr = stderr_reader.and_then(|t| t.join().ok()).unwrap_or_default();
     if let Some(e) = unpack_err {
         return Err(e.context("Failed to unpack snapshot"));
     }
@@ -753,4 +1004,189 @@ mod tests {
         );
         assert!(is_non_fast_forward_error("! [rejected] main -> main (fetch first)"));
     }
+}
+
+// ---- History compaction ----------------------------------------------------------------
+
+/// What [`compact_history`] did.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionReport {
+    /// Snapshots folded into the first snapshot of the new history.
+    pub removed_snapshots: usize,
+    /// Snapshots that are still there individually.
+    pub kept_snapshots: usize,
+    /// Complete copy of the repository as it was, restorable with `git clone <file>`.
+    pub backup_bundle: PathBuf,
+    pub generation: u64,
+    /// Old commit id -> its replacement, for everything that survived.
+    pub remap: std::collections::HashMap<String, String>,
+}
+
+struct RawCommit {
+    hash: String,
+    parents: Vec<String>,
+    author: (String, String, String),
+    committer: (String, String, String),
+    message: String,
+}
+
+fn read_commits(repo_path: &Path, range: &[&str]) -> Result<Vec<RawCommit>> {
+    let mut cmd = git_base(repo_path);
+    cmd.args([
+        "log",
+        "--topo-order",
+        "--reverse",
+        "--format=%H%x1f%P%x1f%ct%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%B%x1e",
+    ]);
+    cmd.args(range);
+    let raw = run_git_checked(cmd, "log")?;
+    let mut out = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_start_matches('\n');
+        if record.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = record.splitn(10, '\x1f').collect();
+        if f.len() < 10 {
+            continue;
+        }
+        out.push(RawCommit {
+            hash: f[0].to_string(),
+            parents: f[1].split_whitespace().map(str::to_string).collect(),
+            author: (f[3].to_string(), f[4].to_string(), f[5].to_string()),
+            committer: (f[6].to_string(), f[7].to_string(), f[8].to_string()),
+            message: f[9].trim_end().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Creates a commit with `original`'s tree, message, author and dates on top of `parents`.
+fn recommit(repo_path: &Path, original: &RawCommit, parents: &[String]) -> Result<String> {
+    let mut cmd = git_base(repo_path);
+    cmd.arg("commit-tree").arg(format!("{}^{{tree}}", original.hash));
+    for parent in parents {
+        cmd.arg("-p").arg(parent);
+    }
+    cmd.arg("-m").arg(&original.message);
+    cmd.env("GIT_AUTHOR_NAME", &original.author.0)
+        .env("GIT_AUTHOR_EMAIL", &original.author.1)
+        .env("GIT_AUTHOR_DATE", &original.author.2)
+        .env("GIT_COMMITTER_NAME", &original.committer.0)
+        .env("GIT_COMMITTER_EMAIL", &original.committer.1)
+        .env("GIT_COMMITTER_DATE", &original.committer.2);
+    Ok(run_git_checked(cmd, "commit-tree")?.trim().to_string())
+}
+
+/// Folds every snapshot older than `cutoff` into one starting snapshot, keeping the pinned
+/// ones (`is_pinned(commit id, message)`) and everything newer exactly as they were.
+///
+/// Nothing is lost by this call: before the history is touched, the whole repository is
+/// written to a bundle file in `backup_dir`. Returns `None` when there is nothing to fold.
+pub fn compact_history(
+    repo_path: &Path,
+    cutoff: chrono::DateTime<chrono::Utc>,
+    machine: &str,
+    backup_dir: &Path,
+    is_pinned: &dyn Fn(&str, &str) -> bool,
+) -> Result<Option<CompactionReport>> {
+    let Some(head) = head_commit(repo_path) else {
+        return Ok(None);
+    };
+    let mut reset = git_base(repo_path);
+    reset.args(["reset", "-q", "--hard", "HEAD"]);
+    run_git_checked(reset, "reset --hard")?;
+
+    // The newest snapshot on the main line that is older than the cutoff becomes the start of
+    // the new history; its files are exactly what the folded snapshots led up to.
+    let mut first_parent = git_base(repo_path);
+    first_parent.args(["log", "--first-parent", "--format=%H %ct", &head]);
+    let base = run_git_checked(first_parent, "log --first-parent")?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(_, time)| time.trim().parse::<i64>().is_ok_and(|t| t < cutoff.timestamp()))
+        .map(|(hash, _)| hash.to_string());
+    let Some(base) = base else {
+        return Ok(None);
+    };
+
+    let old = read_commits(repo_path, &[&base])?;
+    let pinned: Vec<&RawCommit> = old
+        .iter()
+        .filter(|c| c.hash != base && is_pinned(&c.hash, &c.message))
+        .collect();
+    let removed = old.len().saturating_sub(1 + pinned.len());
+    if removed == 0 {
+        return Ok(None);
+    }
+    let kept = read_commits(repo_path, &[&format!("{base}..{head}")])?;
+
+    // Safety net first: a single file holding every snapshot as it is now.
+    fs::create_dir_all(backup_dir)
+        .with_context(|| format!("Failed to create {}", backup_dir.display()))?;
+    let bundle = backup_dir.join(format!(
+        "history-before-compaction-{}.bundle",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+    ));
+    let mut bundle_cmd = git_base(repo_path);
+    bundle_cmd.args(["bundle", "create", "-q"]).arg(&bundle).arg("HEAD");
+    run_git_checked(bundle_cmd, "bundle create")?;
+    if fs::metadata(&bundle).map(|m| m.len()).unwrap_or(0) == 0 {
+        bail!("The safety copy of the history could not be written; nothing was changed.");
+    }
+
+    let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut tip: Option<String> = None;
+    for commit in pinned {
+        let new = recommit(repo_path, commit, tip.as_slice())?;
+        remap.insert(commit.hash.clone(), new.clone());
+        tip = Some(new);
+    }
+    let base_commit = old.iter().find(|c| c.hash == base).context("base snapshot vanished")?;
+    let new_base = recommit(repo_path, base_commit, tip.as_slice())?;
+    remap.insert(base.clone(), new_base.clone());
+
+    for commit in &kept {
+        let mut parents: Vec<String> = Vec::new();
+        for parent in &commit.parents {
+            // A parent that was folded away is now represented by the new starting snapshot.
+            let mapped = remap.get(parent).cloned().unwrap_or_else(|| new_base.clone());
+            if !parents.contains(&mapped) {
+                parents.push(mapped);
+            }
+        }
+        let new = recommit(repo_path, commit, &parents)?;
+        remap.insert(commit.hash.clone(), new);
+    }
+    let new_head = remap.get(&head).cloned().context("new history has no tip")?;
+
+    let generation = history_generation(repo_path, &head) + 1;
+    let mut move_branch = git_base(repo_path);
+    move_branch.args(["reset", "-q", "--hard", &new_head]);
+    run_git_checked(move_branch, "move branch to compacted history")?;
+    let marker = HistoryMarker {
+        generation,
+        compacted_at: Some(chrono::Utc::now()),
+        compacted_by: Some(machine.to_string()),
+        kept_since: Some(cutoff),
+    };
+    fs::write(repo_path.join(HISTORY_FILE), serde_json::to_string_pretty(&marker)?)?;
+    commit_all_if_changed(
+        repo_path,
+        &format!(
+            "Compact history older than {}\n\nMachine: {machine}",
+            cutoff.format("%Y-%m-%d")
+        ),
+    )?;
+    if !has_origin_remote(repo_path) {
+        // With a remote, the old history is still referenced until the upload replaces it.
+        prune_unreachable(repo_path);
+    }
+    Ok(Some(CompactionReport {
+        removed_snapshots: removed,
+        kept_snapshots: remap.len(),
+        backup_bundle: bundle,
+        generation,
+        remap,
+    }))
 }

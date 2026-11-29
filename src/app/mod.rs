@@ -354,6 +354,8 @@ pub struct SaveGameManagerApp {
     kbm_dirty_game_id: Option<String>,
     kbm_dirty_default: bool,
     kbm_last_live_sync: Instant,
+    /// Cached result of `retroarch-mkb-bridge --check`; `None` until the Controls tab asks.
+    bridge_setup: Option<crate::retroarch::BridgeSetup>,
     add_root_kind: RootKind,
     exclude_buffer: Option<(String, String)>,
     suggestions: HashMap<String, Detection>,
@@ -373,6 +375,8 @@ pub struct SaveGameManagerApp {
     save_editor: SaveEditorState,
 
     warnings: Vec<LargeFileWarning>,
+    /// Whole folders tracked by more than one game (recomputed whenever the settings are saved).
+    shared_folders: Vec<crate::sync_engine::SharedSaveFolder>,
     status_message: String,
     is_error_status: bool,
 
@@ -400,10 +404,21 @@ pub struct SaveGameManagerApp {
     first_frame: bool,
     applied_theme: Option<ThemeMode>,
     unpushed: usize,
-    overlay_mode: bool,
-    overlay_compact: bool,
-    overlay_ipc: Option<crate::overlay::OverlayIpcServer>,
-    overlay_hotkey_capturing: Option<u8>,
+    /// Held by the one SaveVault window that runs automatic work; see [`Self::owns_background`].
+    background_lock: Option<fs::File>,
+    /// RetroArch settings of every game when the running job started, to tell edits made
+    /// during the job apart from the job's own stale copy.
+    job_base_retroarch: HashMap<String, Option<crate::models::RetroArchGameMeta>>,
+    /// Cross-window job lock, held from job start until its result is merged and saved.
+    job_lock: Option<fs::File>,
+    /// Settings > History: age (days) beyond which snapshots are folded, and whether the user
+    /// has been asked to confirm.
+    compact_keep_days: u32,
+    compact_confirming: bool,
+    /// Import > Ludusavi: chosen backup folder and the games found in it with their match here.
+    ludusavi_folder: Option<PathBuf>,
+    ludusavi_games: Vec<(crate::ludusavi_import::LudusaviGame, Option<String>)>,
+    ludusavi_error: Option<String>,
     config_mtime: Option<SystemTime>,
     /// Developer aid: capture the window to a PPM file and exit (see `SAVEVAULT_SCREENSHOT`).
     capture: Option<CaptureRequest>,
@@ -509,26 +524,12 @@ fn human_bytes(bytes: u64) -> String {
 impl SaveGameManagerApp {
     /// Initializes the GUI app, loads persisted settings, and starts background services.
     pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        Self::new_with_mode(cc, start_minimized, false)
-    }
-
-    /// Initializes either the full desktop GUI (`overlay_mode = false`) or the always-on-top
-    /// in-game screen overlay (`overlay_mode = true`).
-    pub fn new_with_mode(
-        cc: &eframe::CreationContext<'_>,
-        start_minimized: bool,
-        overlay_mode: bool,
-    ) -> Self {
         let config_path = default_config_path();
+        // A broken settings file is moved aside, never overwritten by the defaults below.
+        let (config, load_problem) = crate::config::load_config_or_archive(&config_path);
         let config_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
-        let (config, load_msg, is_err) = match load_config(&config_path) {
-            Ok(cfg) => (cfg, "Ready.".to_string(), false),
-            Err(err) => (
-                crate::config::default_config(),
-                format!("Could not read your settings, using defaults: {err}"),
-                true,
-            ),
-        };
+        let is_err = load_problem.is_some();
+        let load_msg = load_problem.unwrap_or_else(|| "Ready.".to_string());
 
         theme::apply_jizihub_theme(&cc.egui_ctx, config.theme_mode);
 
@@ -537,23 +538,7 @@ impl SaveGameManagerApp {
             &initial_probes,
             &crate::watcher::ProcessLister::new().cmdlines(),
         );
-        let selected_game_id = if overlay_mode {
-            initial_running
-                .iter()
-                .next()
-                .cloned()
-                .or_else(|| {
-                    config
-                        .games
-                        .iter()
-                        .filter(|g| !g.is_placeholder())
-                        .max_by_key(|g| g.sync_state.last_played_at.or(g.last_synced_at))
-                        .map(|g| g.id.clone())
-                })
-                .or_else(|| config.games.first().map(|g| g.id.clone()))
-        } else {
-            config.games.first().map(|g| g.id.clone())
-        };
+        let selected_game_id = config.games.first().map(|g| g.id.clone());
         let custom_minutes_buffer = match config.global_sync_rate {
             SyncRate::EveryMinutes(m) => m.max(1),
             _ => 30,
@@ -605,6 +590,7 @@ impl SaveGameManagerApp {
             kbm_dirty_game_id: None,
             kbm_dirty_default: false,
             kbm_last_live_sync: Instant::now() - Duration::from_secs(1),
+            bridge_setup: None,
             add_root_kind: RootKind::Saves,
             exclude_buffer: None,
             suggestions: HashMap::new(),
@@ -620,6 +606,7 @@ impl SaveGameManagerApp {
             import_state,
             save_editor: SaveEditorState::default(),
             warnings: Vec::new(),
+            shared_folders: Vec::new(),
             status_message: load_msg.clone(),
             is_error_status: is_err,
             logs: Vec::new(),
@@ -642,10 +629,14 @@ impl SaveGameManagerApp {
             first_frame: true,
             applied_theme,
             unpushed: 0,
-            overlay_mode,
-            overlay_compact: overlay_mode,
-            overlay_ipc: None,
-            overlay_hotkey_capturing: None,
+            background_lock: crate::instance::try_lock(crate::instance::BACKGROUND_OWNER),
+            job_base_retroarch: HashMap::new(),
+            job_lock: None,
+            compact_keep_days: 90,
+            compact_confirming: false,
+            ludusavi_folder: None,
+            ludusavi_games: Vec::new(),
+            ludusavi_error: None,
             config_mtime,
             capture: std::env::var_os("SAVEVAULT_SCREENSHOT").map(|p| CaptureRequest {
                 path: PathBuf::from(p),
@@ -685,41 +676,24 @@ impl SaveGameManagerApp {
             "startup",
             format!("SaveVault {} started. {load_msg}", env!("CARGO_PKG_VERSION")),
         );
+        app.shared_folders = crate::sync_engine::shared_save_folders(&app.config);
         app.refresh_ssh_preview();
         app.refresh_selected_game_files();
         app.refresh_cloud_facts();
 
-        if overlay_mode {
-            app.db = SaveDb::load_from_dir(&default_db_dir())
-                .ok()
-                .flatten()
-                .map(Arc::new);
-            app.db_checked = true;
-            app.refresh_live_states();
-            app.refresh_timeline();
-            let wake_ctx = cc.egui_ctx.clone();
-            app.overlay_ipc = crate::overlay::OverlayIpcServer::start(Box::new(move || {
-                wake_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                wake_ctx.request_repaint();
-            }));
-        } else {
-            if app.config.overlay_enabled {
-                let _ = crate::overlay::sync_os_overlay_hotkey(true, &app.config.overlay_hotkey);
+        // Load (and if allowed refresh) the save location database, then look for games.
+        app.start_db_load();
+        if app.config.onboarding_done {
+            app.pending.push(Pending::Scan);
+            let due = app.startup_ids();
+            if !due.is_empty() {
+                app.pending.push(Pending::Sync {
+                    not_before: Instant::now(),
+                    ids: due,
+                    title: "Startup check".to_string(),
+                });
             }
-            // Load (and if allowed refresh) the save location database, then look for games.
-            app.start_db_load();
-            if app.config.onboarding_done {
-                app.pending.push(Pending::Scan);
-                let due = app.startup_ids();
-                if !due.is_empty() {
-                    app.pending.push(Pending::Sync {
-                        not_before: Instant::now(),
-                        ids: due,
-                        title: "Startup check".to_string(),
-                    });
-                }
-                app.startup_sync_has_run = true;
-            }
+            app.startup_sync_has_run = true;
         }
         app
     }
@@ -748,6 +722,7 @@ impl SaveGameManagerApp {
         if let Some(w) = &self.watcher {
             w.update_config(&self.config);
         }
+        self.shared_folders = crate::sync_engine::shared_save_folders(&self.config);
         self.refresh_cloud_facts();
     }
 
@@ -756,17 +731,10 @@ impl SaveGameManagerApp {
             || self.kbm_dirty_game_id.is_some()
             || self.kbm_dirty_default
             || self.kbm_rebind.is_some()
-            || self.overlay_hotkey_capturing.is_some()
         {
             return;
         }
-        let disk_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
-        if disk_mtime.is_some()
-            && disk_mtime != self.config_mtime
-            && let Ok(fresh) = load_config(&self.config_path)
-        {
-            self.config = fresh;
-            self.config_mtime = disk_mtime;
+        if self.reload_config_if_changed_on_disk() {
             if self
                 .selected_game_id
                 .as_deref()
@@ -802,9 +770,10 @@ impl SaveGameManagerApp {
             self.set_status(format!("Saved in app, but RetroArch .cfg failed: {err}"), true);
         }
         self.persist_config();
-        if ensure_bridge {
+        // Only a running game needs the bridge now; otherwise it is started with the game.
+        if ensure_bridge && self.running.contains(game_id) {
             let reg_path = crate::retroarch::kbm_profiles_path_for(&self.config_path);
-            crate::retroarch::ensure_mkb_bridge_running(&reg_path);
+            crate::retroarch::ensure_mkb_bridge_running(&reg_path, true);
         }
     }
 
@@ -812,7 +781,7 @@ impl SaveGameManagerApp {
         let Some(game) = self.config.games.iter().find(|g| g.id == game_id).cloned() else {
             return;
         };
-        match crate::retroarch::launch_retroarch_game(&self.config_path, &self.config, &game) {
+        match crate::retroarch::launch_retroarch_game(&self.config_path, &self.config, &game, true) {
             Ok(pid) => {
                 self.set_status(
                     format!("Launched {} in RetroArch (PID {pid}).", game.name),
@@ -981,6 +950,22 @@ impl SaveGameManagerApp {
             return false;
         }
         let title = title.into();
+        // One job at a time across every SaveVault window: they share the repository.
+        let Some(job_lock) = crate::instance::try_lock(crate::instance::JOB) else {
+            self.set_status(
+                format!("{title}: another SaveVault window is busy. Try again in a moment."),
+                true,
+            );
+            return false;
+        };
+        // Pick up anything that window saved before working from our copy.
+        self.reload_config_if_changed_on_disk();
+        self.job_base_retroarch = self
+            .config
+            .games
+            .iter()
+            .map(|g| (g.id.clone(), g.retroarch.clone()))
+            .collect();
         let mut cfg = self.config.clone();
         let (tx, rx) = mpsc::channel();
         let ctx = JobCtx {
@@ -1003,12 +988,51 @@ impl SaveGameManagerApp {
                 result,
             });
         });
+        self.job_lock = Some(job_lock);
+        true
+    }
+
+    /// True for the single SaveVault window that runs automatic work (snapshots after a play
+    /// session, scheduled sync). Two SaveVault windows can be open at once; without this both
+    /// would react to the same game closing. Ownership moves to a surviving window
+    /// when the owner exits.
+    fn owns_background(&mut self) -> bool {
+        if self.background_lock.is_none() {
+            self.background_lock = crate::instance::try_lock(crate::instance::BACKGROUND_OWNER);
+        }
+        self.background_lock.is_some()
+    }
+
+    /// Replaces the in-memory config with the file on disk if another window saved it.
+    /// Returns true when a reload happened.
+    fn reload_config_if_changed_on_disk(&mut self) -> bool {
+        let disk_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
+        if disk_mtime.is_none() || disk_mtime == self.config_mtime {
+            return false;
+        }
+        let Ok(fresh) = load_config(&self.config_path) else {
+            return false;
+        };
+        self.config = fresh;
+        self.config_mtime = disk_mtime;
         true
     }
 
     /// Takes the fields a job may have changed, keeping settings the user may have edited
     /// in the meantime.
-    fn merge_job_config(&mut self, job: AppConfig) {
+    fn merge_job_config(&mut self, mut job: AppConfig) {
+        // Settings saved by another window while the job ran win over our older copy.
+        self.reload_config_if_changed_on_disk();
+        // RetroArch / KBM settings edited during the job (here or in that window) must not be
+        // rolled back by the job's stale copy of the game list.
+        let base = std::mem::take(&mut self.job_base_retroarch);
+        for g in &mut job.games {
+            if let Some(current) = self.config.games.iter().find(|c| c.id == g.id)
+                && base.get(&g.id).is_some_and(|before| *before != current.retroarch)
+            {
+                g.retroarch = current.retroarch.clone();
+            }
+        }
         self.config.games = job.games;
         self.config.save_state_labels = job.save_state_labels;
         self.config.separate_folder_per_provider = job.separate_folder_per_provider;
@@ -1057,6 +1081,8 @@ impl SaveGameManagerApp {
                     if let Some(cfg) = config {
                         self.merge_job_config(*cfg);
                     }
+                    // Merged and saved: other windows may work on the repository again.
+                    self.job_lock = None;
                     match result {
                         Ok(out) => {
                             self.handle_payload(out.payload);
@@ -1081,6 +1107,7 @@ impl SaveGameManagerApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.busy = false;
+                    self.job_lock = None;
                     keep = false;
                     break;
                 }
@@ -1270,6 +1297,16 @@ impl SaveGameManagerApp {
                     if let Some(name) = self.config.games.iter().find(|g| g.id == game_id).map(|g| g.name.clone()) {
                         self.push_log(LogLevel::Info, "watch", format!("{name} started."));
                     }
+                    // A RetroArch game with mouse look was started outside SaveVault: bring up
+                    // the bridge for this session (it exits again with RetroArch).
+                    let wants_bridge = self.config.games.iter().any(|g| {
+                        g.id == game_id && g.retroarch.as_ref().is_some_and(|m| m.kbm_enabled)
+                    });
+                    if wants_bridge {
+                        let reg_path = crate::retroarch::kbm_profiles_path_for(&self.config_path);
+                        let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
+                        crate::retroarch::ensure_mkb_bridge_running(&reg_path, true);
+                    }
                     self.running.insert(game_id);
                 }
                 WatchEvent::Session(SessionEvent::Ended { game_id, started_at }) => {
@@ -1285,7 +1322,9 @@ impl SaveGameManagerApp {
                             d.source != DetectionSource::Manual && d.confidence < AUTO_ENABLE_CONFIDENCE
                         });
                     let not_before = Instant::now() + POST_SESSION_DELAY;
-                    if unsure {
+                    if !self.owns_background() {
+                        // Another SaveVault window handles the automatic snapshot.
+                    } else if unsure {
                         self.pending.push(Pending::Learn {
                             not_before,
                             game_id,
@@ -1311,6 +1350,11 @@ impl SaveGameManagerApp {
         if self.busy {
             return;
         }
+        if crate::instance::is_locked(crate::instance::JOB) {
+            // Another window is working on the repository; keep the queue and look again soon.
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
         let now = Instant::now();
         let ready = self.pending.iter().position(|p| match p {
             Pending::Sync { not_before, .. } | Pending::Learn { not_before, .. } => *not_before <= now,
@@ -1330,6 +1374,9 @@ impl SaveGameManagerApp {
             return;
         }
         self.last_periodic_check = Instant::now();
+        if !self.owns_background() {
+            return;
+        }
         // Schedules apply to local snapshots too; the cloud is only used when enabled.
         let mut probe = self.config.clone();
         probe.sync_enabled = true;
@@ -1420,7 +1467,7 @@ impl SaveGameManagerApp {
 
     fn start_db_load(&mut self) {
         let allow_download = self.config.auto_update_detection_db;
-        self.run_job("Loading save location database", move |_, ctx| {
+        let started = self.run_job("Loading save location database", move |_, ctx| {
             let dir = default_db_dir();
             let mut note = String::new();
             if allow_download {
@@ -1439,6 +1486,11 @@ impl SaveGameManagerApp {
                 payload: JobPayload::Db(db),
             })
         });
+        if !started && !self.busy {
+            // Another window is busy: use the database already on disk instead of waiting.
+            self.db = SaveDb::load_from_dir(&default_db_dir()).ok().flatten().map(Arc::new);
+            self.db_checked = true;
+        }
     }
 
     fn start_db_update(&mut self) {
@@ -1611,6 +1663,7 @@ impl SaveGameManagerApp {
                 .ok_or_else(|| anyhow::anyhow!("Game not found"))?;
             create_safety_backup(cfg, &game, "before undo")?;
             let n = restore_roots_zip(&zip, &game.active_roots())?;
+            crate::registry::apply_to_registry(&game)?;
             Ok(JobOutput::with(
                 format!("Put back {n} file(s) from the safety backup."),
                 JobPayload::Refresh,
@@ -1664,6 +1717,98 @@ impl SaveGameManagerApp {
                 message,
                 payload: JobPayload::Refresh,
             })
+        });
+    }
+
+    /// Folds snapshots older than `keep_days` (labelled ones are kept) after a full safety copy.
+    fn start_compact_history(&mut self, keep_days: u32) {
+        let use_remote = self.cloud_enabled();
+        self.run_job("Compacting snapshot history", move |cfg, _| {
+            let message = match crate::sync_engine::compact_snapshot_history(cfg, keep_days, use_remote)? {
+                None => format!("Nothing to compact: no unlabelled snapshots are older than {keep_days} days."),
+                Some(s) => {
+                    let cloud = match (s.uploaded, &s.upload_error) {
+                        (Some(true), _) => " The cloud copy was replaced; other PCs follow on their next sync.".to_string(),
+                        (Some(false), Some(err)) => format!(" Uploading failed ({err}); it will be retried on the next sync."),
+                        _ => String::new(),
+                    };
+                    format!(
+                        "Folded {} old snapshot(s); {} remain. Repository: {} -> {}. A full copy of the old history is in {} (delete it to free the space).{cloud}",
+                        s.removed_snapshots,
+                        s.kept_snapshots,
+                        human_bytes(s.repository_bytes_before),
+                        human_bytes(s.repository_bytes_after),
+                        s.backup_file.display()
+                    )
+                }
+            };
+            Ok(JobOutput::with(message, JobPayload::Refresh))
+        });
+    }
+
+    /// Lists the games in the chosen Ludusavi backup folder and pairs each with a tracked game.
+    fn refresh_ludusavi_folder(&mut self) {
+        self.ludusavi_games.clear();
+        self.ludusavi_error = None;
+        let Some(folder) = self.ludusavi_folder.clone() else {
+            return;
+        };
+        match crate::ludusavi_import::list_games(&folder) {
+            Ok(found) => {
+                for game in found {
+                    let wanted = crate::detect::db::title_key_variants(&game.name);
+                    let tracked = self
+                        .config
+                        .games
+                        .iter()
+                        .find(|g| {
+                            !g.is_placeholder()
+                                && crate::detect::db::title_key_variants(&g.name).iter().any(|k| wanted.contains(k))
+                        })
+                        .map(|g| g.id.clone());
+                    self.ludusavi_games.push((game, tracked));
+                }
+                if self.ludusavi_games.is_empty() {
+                    self.ludusavi_error =
+                        Some("No Ludusavi backups in that folder (it should contain one folder per game with a mapping.yaml).".to_string());
+                }
+            }
+            Err(err) => self.ludusavi_error = Some(format!("{err:#}")),
+        }
+    }
+
+    /// Lays a Ludusavi backup over a tracked game's saves (after a safety zip) and snapshots it.
+    fn start_ludusavi_import(&mut self, backup_dir: PathBuf, game_id: String) {
+        if self.running.contains(&game_id) {
+            self.set_status("That game is running. Close it first, or it will overwrite the imported saves.", true);
+            return;
+        }
+        let use_remote = self.cloud_enabled();
+        self.run_job("Importing from Ludusavi", move |cfg, ctx| {
+            let outcome = crate::ludusavi_import::import_into_game(cfg, &backup_dir, &game_id)?;
+            let progress = |level: LogLevel, msg: &str| ctx.log(level, "import", msg);
+            let synced = sync_games(
+                cfg,
+                std::slice::from_ref(&game_id),
+                SyncOptions {
+                    label: Some("Imported from Ludusavi"),
+                    use_remote,
+                    progress: Some(&progress),
+                    ..Default::default()
+                },
+            )?;
+            let left_out = if outcome.unmatched.is_empty() {
+                String::new()
+            } else {
+                format!(" {} file(s) fit none of this game's folders and were left out.", outcome.unmatched.len())
+            };
+            Ok(JobOutput::with(
+                format!(
+                    "Imported {} file(s) from Ludusavi. The previous files are in the safety backups.{left_out}",
+                    outcome.restored
+                ),
+                JobPayload::Sync(synced),
+            ))
         });
     }
 
@@ -1871,7 +2016,6 @@ impl SaveGameManagerApp {
                     }
                 }
 
-                let mut toggle_overlay_clicked = false;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let protectable: Vec<String> = self
                         .config
@@ -1886,24 +2030,11 @@ impl SaveGameManagerApp {
                     {
                         self.start_sync(protectable, None, "Back up everything".to_string(), false);
                     }
-                    if !self.overlay_mode
-                        && outline_orange_button(ui, pal, true, "Overlay")
-                            .on_hover_text(format!(
-                                "Toggle the in-game screen overlay ({})",
-                                self.config.overlay_hotkey
-                            ))
-                            .clicked()
-                    {
-                        toggle_overlay_clicked = true;
-                    }
                     if self.busy {
                         ui.label(egui::RichText::new(&self.busy_title).small().color(pal.accent_text));
                         ui.spinner();
                     }
                 });
-                if toggle_overlay_clicked && let Err(err) = crate::overlay::toggle_overlay_command() {
-                    self.set_status(format!("Failed to toggle overlay: {err}"), true);
-                }
             });
 
             ui.add_space(4.0);
@@ -1958,160 +2089,34 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn render_overlay_top_bar(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        let mut quick_backup: Option<(String, String)> = None;
-        let mut next_selected: Option<String> = None;
-        let mut toggle_compact = false;
-        let mut close_overlay = false;
-
-        glass_frame_3(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let brand = ui.horizontal(|ui| {
-                    paint_logo_mark(ui, pal);
-                    ui.label(egui::RichText::new(APP_NAME).strong().size(15.0).color(pal.text_1));
-                    render_badge(ui, pal, "OVERLAY", true);
-                    render_badge(ui, pal, &self.config.overlay_hotkey, false);
-                });
-                let brand_drag = ui.interact(
-                    brand.response.rect,
-                    ui.scope_id().with("overlay_brand_drag"),
-                    egui::Sense::drag(),
-                );
-                if brand_drag.drag_started_by(egui::PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-
-                ui.separator();
-
-                let selected_label = match self.selected_game() {
-                    Some(g) if self.running.contains(&g.id) => format!("[PLAYING] {}", g.name),
-                    Some(g) => g.name.clone(),
-                    None => "Select a game...".to_string(),
-                };
-                let mut sorted_games: Vec<(String, String, &'static str, bool)> = self
-                    .config
-                    .games
-                    .iter()
-                    .map(|g| {
-                        (
-                            g.id.clone(),
-                            g.name.clone(),
-                            g.provider.display_name(),
-                            self.running.contains(&g.id),
-                        )
-                    })
-                    .collect();
-                sorted_games.sort_by(|a, b| b.3.cmp(&a.3).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-
-                egui::ComboBox::from_id_salt("overlay_game_selector")
-                    .selected_text(selected_label)
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for (id, name, provider, is_running) in sorted_games {
-                            let label = if is_running {
-                                format!("[PLAYING] {name}")
-                            } else {
-                                format!("{name} ({provider})")
-                            };
-                            let active = self.selected_game_id.as_deref() == Some(id.as_str());
-                            if ui.selectable_label(active, label).clicked() {
-                                next_selected = Some(id);
-                            }
-                        }
-                    });
-
-                if let Some(game) = self.selected_game()
-                    && !game.is_placeholder()
-                    && accent_button(ui, pal, !self.busy, "Back up now").clicked()
-                {
-                    quick_backup = Some((game.id.clone(), game.name.clone()));
-                }
-
-                let right_reserved = 215.0;
-                let drag_width = (ui.available_width() - right_reserved).max(16.0);
-                let spacer = ui.allocate_response(egui::vec2(drag_width, 26.0), egui::Sense::drag());
-                if spacer.drag_started_by(egui::PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if outline_orange_button(ui, pal, true, "Hide (Esc)").clicked() {
-                        close_overlay = true;
-                    }
-                    let view_label = if self.overlay_compact {
-                        "Full App View"
-                    } else {
-                        "Compact HUD"
-                    };
-                    if ui.button(view_label).clicked() {
-                        toggle_compact = true;
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.set_width(ui.available_width());
-                if !self.running.is_empty() {
-                    render_badge(ui, pal, &format!("{} PLAYING", self.running.len()), true);
-                }
-                if self.busy {
-                    ui.spinner();
-                    ui.label(egui::RichText::new(&self.busy_title).small().color(pal.accent_text));
-                }
-                let status_color = if self.is_error_status { pal.error_fg } else { pal.ok_fg };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.status_message).small().color(status_color))
-                            .truncate(),
-                    )
-                    .on_hover_text(&self.status_message);
-                });
-            });
-        });
-
-        if let Some(id) = next_selected {
-            self.select_game(id);
-        }
-        if let Some((id, name)) = quick_backup {
-            self.start_sync(vec![id], None, format!("Back up {name}"), false);
-        }
-        if toggle_compact {
-            self.overlay_compact = !self.overlay_compact;
-        }
-        if close_overlay {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
-
-    fn render_overlay_compact_body(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        self.render_warnings_banner(ui, pal);
-        let avail = ui.available_size();
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_min_size(egui::vec2((avail.x - 34.0).max(200.0), (avail.y - 34.0).max(160.0)));
-            if self.selected_game().is_some() {
-                self.render_game_detail(ui, pal);
-            } else {
-                ui.heading("No games tracked yet");
-                ui.label(
-                    egui::RichText::new("Scan for installed games or open the full view to add a game.")
-                        .color(pal.text_2),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if accent_button(ui, pal, !self.busy, "Find games now").clicked() {
-                        self.start_scan(false);
-                    }
-                    if ui.button("Full App View").clicked() {
-                        self.overlay_compact = false;
-                    }
-                });
-            }
-        });
-    }
-
     fn render_warnings_banner(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        if !self.shared_folders.is_empty() {
+            egui::Frame::new()
+                .fill(pal.accent_soft)
+                .stroke(egui::Stroke::new(1.0, pal.warn_fg))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(
+                        pal.warn_fg,
+                        format!("Games sharing a save folder ({})", self.shared_folders.len()),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "These folders are tracked as a whole by more than one game, so restoring one game would roll the others back too. Open each game's Folders tab and limit it to its own files.",
+                        )
+                        .small(),
+                    );
+                    for shared in &self.shared_folders {
+                        ui.label(
+                            egui::RichText::new(format!("- {}: {}", shared.folder.display(), shared.games.join(", ")))
+                                .small(),
+                        );
+                    }
+                });
+            ui.add_space(6.0);
+        }
         if self.warnings.is_empty() {
             return;
         }
@@ -2125,7 +2130,7 @@ impl SaveGameManagerApp {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         pal.warn_fg,
-                        format!("Very large save files ({})", self.warnings.len()),
+                        format!("Files that need a look ({})", self.warnings.len()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Dismiss").clicked() {
@@ -2347,12 +2352,23 @@ impl SaveGameManagerApp {
 
 impl eframe::App for SaveGameManagerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.overlay_mode {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            let pal = theme::palette(self.config.theme_mode);
-            egui::Rgba::from(pal.bg_canvas).to_array()
-        }
+        let pal = theme::palette(self.config.theme_mode);
+        egui::Rgba::from(pal.bg_canvas).to_array()
+    }
+
+    /// Everything that must keep happening whether or not the window is on screen: finishing
+    /// jobs, reacting to games starting and closing, scheduled snapshots.
+    ///
+    /// eframe calls this before every `ui`, and also on its own while the window is hidden
+    /// (minimized, on another workspace, behind a fullscreen game). `ui` is not called then, so
+    /// nothing here may depend on painting.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_jobs(ctx);
+        self.poll_watcher();
+        self.pump_pending(ctx);
+        self.check_periodic_sync();
+        // Keep ticking so delayed work and the watcher are serviced while idle.
+        ctx.request_repaint_after(Duration::from_secs(2));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2368,93 +2384,26 @@ impl eframe::App for SaveGameManagerApp {
             }
         }
 
-        self.poll_jobs(&ctx);
-        self.poll_watcher();
-        self.pump_pending(&ctx);
-        self.check_periodic_sync();
-        // Keep ticking so delayed work and the watcher are serviced while idle.
-        ctx.request_repaint_after(Duration::from_secs(2));
-
-        if self.overlay_mode {
-            if self
-                .overlay_ipc
-                .as_ref()
-                .is_some_and(|ipc| ipc.close_requested())
-            {
-                if !self.busy {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                }
-            }
-            let capturing = self.kbm_rebind.is_some() || self.overlay_hotkey_capturing.is_some();
-            if !capturing
-                && !ctx.egui_wants_keyboard_input()
-                && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    || crate::overlay::overlay_hotkey_pressed_in_egui(
-                        &ctx,
-                        &self.config.overlay_hotkey,
-                    ))
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-
         let pal = theme::palette(self.config.theme_mode);
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            if self.overlay_mode {
-                let opacity = self.config.overlay_opacity.clamp(0.55, 1.0);
-                let bg_alpha = (opacity * 255.0).round() as u8;
-                let outer_bg = egui::Color32::from_rgba_unmultiplied(
-                    pal.bg_canvas.r(),
-                    pal.bg_canvas.g(),
-                    pal.bg_canvas.b(),
-                    bg_alpha,
-                );
-                egui::Frame::new()
-                    .fill(outer_bg)
-                    .stroke(egui::Stroke::new(1.5, pal.accent_border))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        self.render_overlay_top_bar(ui, &pal);
-                        ui.add_space(6.0);
+            paint_ambient_backdrop(ui, &pal);
 
-                        if self.overlay_compact {
-                            self.render_overlay_compact_body(ui, &pal);
-                        } else {
-                            self.render_top_bar(ui, &pal);
-                            ui.add_space(8.0);
-                            match self.active_tab {
-                                AppTab::Games => self.render_games_tab(ui, &pal),
-                                AppTab::SaveEditor => self.render_save_editor_tab(ui, &pal),
-                                AppTab::Import => self.render_import_tab(ui, &pal),
-                                AppTab::Logs => self.render_logs_tab(ui, &pal),
-                                AppTab::Settings => self.render_settings_tab(ui, &pal),
-                            }
-                        }
-                    });
-            } else {
-                paint_ambient_backdrop(ui, &pal);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.render_top_bar(ui, &pal);
+                    ui.add_space(8.0);
 
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        self.render_top_bar(ui, &pal);
-                        ui.add_space(8.0);
-
-                        match self.active_tab {
-                            AppTab::Games => self.render_games_tab(ui, &pal),
-                            AppTab::SaveEditor => self.render_save_editor_tab(ui, &pal),
-                            AppTab::Import => self.render_import_tab(ui, &pal),
-                            AppTab::Logs => self.render_logs_tab(ui, &pal),
-                            AppTab::Settings => self.render_settings_tab(ui, &pal),
-                        }
-                    });
-            }
+                    match self.active_tab {
+                        AppTab::Games => self.render_games_tab(ui, &pal),
+                        AppTab::SaveEditor => self.render_save_editor_tab(ui, &pal),
+                        AppTab::Import => self.render_import_tab(ui, &pal),
+                        AppTab::Logs => self.render_logs_tab(ui, &pal),
+                        AppTab::Settings => self.render_settings_tab(ui, &pal),
+                    }
+                });
         });
 
         self.render_remove_game_prompt(&ctx, &pal);
@@ -2491,34 +2440,5 @@ pub fn run(start_minimized: bool) -> Result<()> {
         Box::new(move |cc| Ok(Box::new(SaveGameManagerApp::new(cc, start_minimized)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI: {e}"))?;
-    Ok(())
-}
-
-/// Opens SaveVault as an always-on-top, translucent in-game screen overlay (`--overlay`).
-pub fn run_overlay() -> Result<()> {
-    crate::autostart::ensure_linux_desktop_integration();
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("SaveVault Overlay")
-            .with_app_id("savevault-overlay")
-            .with_icon(Arc::new(build_app_icon()))
-            .with_always_on_top()
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_inner_size([860.0, 560.0])
-            .with_min_inner_size([640.0, 380.0]),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "SaveVault Overlay",
-        native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(SaveGameManagerApp::new_with_mode(
-                cc, false, true,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to launch overlay GUI: {e}"))?;
     Ok(())
 }

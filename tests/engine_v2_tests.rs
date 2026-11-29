@@ -872,7 +872,7 @@ fn legacy_config_is_migrated_with_backup_and_secrets_leave_the_config_file() {
     fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
 
     let cfg = load_config(&path).unwrap();
-    assert_eq!(cfg.schema_version, 2);
+    assert_eq!(cfg.schema_version, save_game_manager::models::CONFIG_SCHEMA_VERSION);
     assert!(cfg.onboarding_done, "existing setups skip first-run");
     assert!(!cfg.machine_name.is_empty());
     assert!(cfg.safety_backups && cfg.backup_on_game_exit && cfg.auto_update_detection_db);
@@ -926,4 +926,470 @@ fn git_credentials_travel_in_the_environment_and_only_to_github() {
     let value = envs.iter().find(|(k, _)| k == "GIT_CONFIG_VALUE_0").unwrap();
     assert!(value.1.starts_with("Authorization: Basic "));
     assert!(!value.1.contains("ghp_topsecret"), "token is encoded, not literal");
+}
+
+#[cfg(unix)]
+#[test]
+fn one_unreadable_game_does_not_stop_the_others_from_being_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let good = tmp.path().join("good");
+    let bad = tmp.path().join("bad");
+    write(&good.join("slot1.sav"), "fine");
+    write(&bad.join("a_first.sav"), "copied before the failure");
+    write(&bad.join("z_locked.sav"), "cannot be read");
+    cfg.games.push(game("Bad Game", bad.clone()));
+    cfg.games.push(game("Good Game", good));
+    fs::set_permissions(bad.join("z_locked.sav"), fs::Permissions::from_mode(0o000)).unwrap();
+    // Running as root ignores file modes; the scenario cannot be set up then.
+    if fs::read(bad.join("z_locked.sav")).is_ok() {
+        return;
+    }
+
+    let ids = ["steam:bad_game".to_string(), "steam:good_game".to_string()];
+    let outcome = sync_games(&mut cfg, &ids, SyncOptions::default()).expect("the pass itself succeeds");
+
+    assert_eq!(outcome.uploaded, vec!["steam:good_game"], "the healthy game is saved");
+    let (id, why) = outcome.skipped.first().expect("the failing game is reported");
+    assert_eq!(id, "steam:bad_game");
+    assert!(why.contains("could not be saved"), "{why}");
+    // The half-copied folder of the failing game is not committed.
+    assert!(!cfg.local_repo_path.join("steam/bad_game/a_first.sav").exists());
+    assert_eq!(list_snapshots(&cfg, "steam:good_game", "", 10).unwrap().len(), 1);
+    assert!(list_snapshots(&cfg, "steam:bad_game", "", 10).unwrap().is_empty());
+
+    // Once the file is readable again the game is picked up normally.
+    fs::set_permissions(bad.join("z_locked.sav"), fs::Permissions::from_mode(0o644)).unwrap();
+    let retry = sync_games(&mut cfg, &ids, SyncOptions::default()).unwrap();
+    assert_eq!(retry.uploaded, vec!["steam:bad_game"]);
+}
+
+#[test]
+fn broken_settings_and_secrets_are_kept_aside_never_overwritten() {
+    use save_game_manager::config::{load_config_or_archive, url_has_credentials};
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.json");
+
+    // A settings file that cannot be parsed is moved aside; the app starts on defaults.
+    fs::write(&path, "{ this is not json").unwrap();
+    let (cfg, note) = load_config_or_archive(&path);
+    assert!(note.expect("the user is told").contains("kept as"));
+    assert!(cfg.games.is_empty());
+    assert!(!path.exists(), "the broken file is no longer where a save would overwrite it");
+    let kept: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.unreadable-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read_to_string(kept[0].path()).unwrap(), "{ this is not json");
+
+    // A remote URL carrying a token is stored with the secrets, not in config.json.
+    let mut cfg = machine(tmp.path(), "solo", None);
+    cfg.custom_remote_url = Some("https://me:s3cret-token@git.example.org/saves.git".to_string());
+    assert!(url_has_credentials(cfg.custom_remote_url.as_deref().unwrap()));
+    assert!(!url_has_credentials("https://git.example.org/saves.git"));
+    assert!(!url_has_credentials("git@github.com:me/saves.git"));
+    save_config(&path, &cfg).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("s3cret-token"));
+    assert_eq!(load_config(&path).unwrap().custom_remote_url, cfg.custom_remote_url);
+
+    // An unreadable secrets file is kept aside instead of being deleted by the next save.
+    let secrets = tmp.path().join("secrets.json");
+    fs::write(&secrets, "garbage").unwrap();
+    let loaded = load_config(&path).unwrap();
+    assert_eq!(loaded.custom_remote_url, None);
+    save_config(&path, &loaded).unwrap();
+    let kept_secrets = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("secrets.json.unreadable-"));
+    assert!(kept_secrets);
+}
+
+// ---- History compaction -----------------------------------------------------------------
+
+fn git_in(repo: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn snapshot(cfg: &mut AppConfig, id: &str, file: &Path, content: &str, label: Option<&str>, remote: bool) {
+    write(file, content);
+    sync_games(
+        cfg,
+        &[id.to_string()],
+        SyncOptions {
+            use_remote: remote,
+            label,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn pause_past_one_second() -> chrono::DateTime<chrono::Utc> {
+    // Commit times have one-second resolution; step clearly over a boundary on both sides.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let now = chrono::Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    now
+}
+
+#[test]
+fn compacting_folds_old_snapshots_and_keeps_labelled_and_recent_ones() {
+    use save_game_manager::sync_engine::compact_snapshot_history_before;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let dir = tmp.path().join("saves");
+    let file = dir.join("slot.sav");
+    cfg.games.push(game("Long Game", dir.clone()));
+    let id = "steam:long_game";
+
+    snapshot(&mut cfg, id, &file, "v1 before the boss", Some("Before boss"), false);
+    snapshot(&mut cfg, id, &file, "v2", None, false);
+    snapshot(&mut cfg, id, &file, "v3", None, false);
+    let v2_hash = list_snapshots(&cfg, id, "", 50).unwrap()[1].commit_hash.clone();
+    let cutoff = pause_past_one_second();
+    snapshot(&mut cfg, id, &file, "v4", None, false);
+    snapshot(&mut cfg, id, &file, "v5 newest", None, false);
+    assert_eq!(list_snapshots(&cfg, id, "", 50).unwrap().len(), 5);
+
+    // Nothing is old enough: nothing happens.
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(30);
+    assert!(compact_snapshot_history_before(&mut cfg, long_ago, false).unwrap().is_none());
+
+    let summary = compact_snapshot_history_before(&mut cfg, cutoff, false)
+        .unwrap()
+        .expect("there is old history to fold");
+    assert!(summary.removed_snapshots >= 1, "the unlabelled v2 is folded away");
+    assert!(summary.backup_file.is_file());
+    assert_eq!(summary.uploaded, None);
+
+    // The timeline keeps the labelled snapshot, the starting point (v3) and everything newer.
+    let after = list_snapshots(&cfg, id, "", 50).unwrap();
+    assert_eq!(after.len(), 4);
+    let oldest = after.last().unwrap();
+    assert_eq!(oldest.label.as_deref(), Some("Before boss"));
+
+    // The folded snapshot is really gone from the repository...
+    let repo = cfg.local_repo_path.clone();
+    assert!(!git_in(&repo, &["cat-file", "-e", &format!("{v2_hash}^{{commit}}")]).0);
+    // ...but not from the safety copy made beforehand.
+    let restored = tmp.path().join("from-bundle");
+    assert!(Command::new("git").arg("clone").arg("-q").arg(&summary.backup_file).arg(&restored).status().unwrap().success());
+    assert!(git_in(&restored, &["cat-file", "-e", &format!("{v2_hash}^{{commit}}")]).0);
+
+    // Old and new snapshots can still be restored, and work continues normally.
+    rollback_game_to_commit(&mut cfg, id, &oldest.commit_hash, false).unwrap();
+    assert_eq!(read(&file), "v1 before the boss");
+    rollback_game_to_commit(&mut cfg, id, &after[0].commit_hash, false).unwrap();
+    assert_eq!(read(&file), "v5 newest");
+    snapshot(&mut cfg, id, &file, "v6 after compaction", None, false);
+    assert_eq!(read(&cfg.local_repo_path.join("steam/long_game/slot.sav")), "v6 after compaction");
+
+    // Compacting again with nothing new to fold is a no-op.
+    assert!(compact_snapshot_history_before(&mut cfg, cutoff, false).unwrap().is_none());
+}
+
+#[test]
+fn other_pcs_switch_to_the_compacted_history_and_keep_their_unsent_saves() {
+    use save_game_manager::sync_engine::compact_snapshot_history_before;
+    let tmp = TempDir::new().unwrap();
+    let remote = bare_remote(tmp.path());
+    let mut desk = machine(tmp.path(), "desk", Some(&remote));
+    let mut laptop = machine(tmp.path(), "laptop", Some(&remote));
+    let (desk_a, desk_b) = (tmp.path().join("desk/a"), tmp.path().join("desk/b"));
+    let (lap_a, lap_b) = (tmp.path().join("laptop/a"), tmp.path().join("laptop/b"));
+    desk.games.push(game("Alpha", desk_a.clone()));
+    desk.games.push(game("Beta", desk_b.clone()));
+    laptop.games.push(game("Alpha", lap_a.clone()));
+    laptop.games.push(game("Beta", lap_b.clone()));
+
+    // Shared starting point.
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 1", None, true);
+    snapshot(&mut desk, "steam:beta", &desk_b.join("s.sav"), "beta 1", None, true);
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 2", None, true);
+    sync(&mut laptop, "steam:alpha");
+    sync(&mut laptop, "steam:beta");
+    assert_eq!(read(&lap_a.join("s.sav")), "alpha 2");
+    let old_root = git_in(&desk.local_repo_path, &["rev-list", "--max-parents=0", "HEAD"]).1;
+
+    // The laptop plays Beta offline; the desk plays Alpha, then compacts and uploads.
+    snapshot(&mut laptop, "steam:beta", &lap_b.join("s.sav"), "beta 2 from the laptop", None, false);
+    let cutoff = pause_past_one_second();
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 3 from the desk", None, true);
+    let summary = compact_snapshot_history_before(&mut desk, cutoff, true).unwrap().unwrap();
+    assert_eq!(summary.uploaded, Some(true), "{:?}", summary.upload_error);
+    let desk_history = git_in(&desk.local_repo_path, &["rev-list", "HEAD"]).1;
+    assert!(!desk_history.contains(&old_root), "the desk no longer has the old history");
+
+    // The laptop syncs: it moves onto the compacted history, gets the desk's Alpha, keeps its Beta.
+    let out = sync_games(
+        &mut laptop,
+        &["steam:alpha".to_string(), "steam:beta".to_string()],
+        SyncOptions { use_remote: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
+    assert_eq!(read(&lap_a.join("s.sav")), "alpha 3 from the desk");
+    assert_eq!(read(&lap_b.join("s.sav")), "beta 2 from the laptop");
+    let lap_history = git_in(&laptop.local_repo_path, &["rev-list", "HEAD"]).1;
+    assert!(!lap_history.contains(&old_root), "the old history was not glued back on");
+    assert!(out.pushed_to_remote, "{:?}", out.push_error);
+
+    // And the desk receives the laptop's Beta through an ordinary sync, still without old history.
+    sync(&mut desk, "steam:beta");
+    assert_eq!(read(&desk_b.join("s.sav")), "beta 2 from the laptop");
+    let remote_history = git_in(&remote, &["rev-list", "--all"]).1;
+    assert!(!remote_history.contains(&old_root), "the cloud copy holds only the compacted history");
+}
+
+#[test]
+fn compaction_does_not_overwrite_saves_uploaded_meanwhile_by_another_pc() {
+    use save_game_manager::sync_engine::compact_snapshot_history_before;
+    let tmp = TempDir::new().unwrap();
+    let remote = bare_remote(tmp.path());
+    let mut desk = machine(tmp.path(), "desk", Some(&remote));
+    let mut laptop = machine(tmp.path(), "laptop", Some(&remote));
+    let (desk_a, desk_b) = (tmp.path().join("desk/a"), tmp.path().join("desk/b"));
+    let (lap_a, lap_b) = (tmp.path().join("laptop/a"), tmp.path().join("laptop/b"));
+    desk.games.push(game("Alpha", desk_a.clone()));
+    desk.games.push(game("Beta", desk_b.clone()));
+    laptop.games.push(game("Alpha", lap_a.clone()));
+    laptop.games.push(game("Beta", lap_b.clone()));
+
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 1", None, true);
+    snapshot(&mut desk, "steam:beta", &desk_b.join("s.sav"), "beta 1", None, true);
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 2", None, true);
+    sync(&mut laptop, "steam:alpha");
+    sync(&mut laptop, "steam:beta");
+    let old_root = git_in(&desk.local_repo_path, &["rev-list", "--max-parents=0", "HEAD"]).1;
+    let cutoff = pause_past_one_second();
+
+    // The desk compacts without reaching the cloud (offline)...
+    assert_eq!(compact_snapshot_history_before(&mut desk, cutoff, false).unwrap().unwrap().uploaded, None);
+    // ...while the laptop uploads a new Beta on top of the old history.
+    snapshot(&mut laptop, "steam:beta", &lap_b.join("s.sav"), "beta 2 uploaded by the laptop", None, true);
+
+    // Back online, the desk must take the laptop's Beta before replacing the cloud history.
+    let out = sync_games(
+        &mut desk,
+        &["steam:alpha".to_string(), "steam:beta".to_string()],
+        SyncOptions { use_remote: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
+    assert!(out.pushed_to_remote, "{:?}", out.push_error);
+    assert_eq!(read(&desk_b.join("s.sav")), "beta 2 uploaded by the laptop");
+    assert!(!git_in(&remote, &["rev-list", "--all"]).1.contains(&old_root));
+
+    // The laptop then follows onto the compacted history with nothing lost.
+    sync(&mut laptop, "steam:alpha");
+    assert_eq!(read(&lap_b.join("s.sav")), "beta 2 uploaded by the laptop");
+    assert!(!git_in(&laptop.local_repo_path, &["rev-list", "HEAD"]).1.contains(&old_root));
+}
+
+// ---- Registry saves ---------------------------------------------------------------------
+
+/// Points SaveVault's own data folder at a temporary place for this test binary.
+fn isolated_data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("savevault-test-data-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Set once, before any thread of this binary reads it for registry staging.
+        unsafe { std::env::set_var("SAVEVAULT_DATA_DIR", &dir) };
+        dir
+    })
+    .clone()
+}
+
+const PREFIX_USER_REG: &str = "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n\n[Software\\\\Elsewhere] 1700000001\n\"Other\"=\"untouched\"\n\n[Software\\\\Vendor\\\\RegGame] 1700000002\n\"Level\"=dword:00000003\n\n";
+
+#[test]
+fn registry_saves_in_a_wine_prefix_are_snapshotted_and_restored() {
+    let data = isolated_data_dir();
+    let tmp = TempDir::new().unwrap();
+    let prefix = tmp.path().join("pfx");
+    fs::create_dir_all(prefix.join("drive_c")).unwrap();
+    fs::write(prefix.join("user.reg"), PREFIX_USER_REG).unwrap();
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "file save 1");
+
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let mut entry = game("Reg Game", saves.clone());
+    entry.prefix_dir = Some(prefix.clone());
+    entry.registry_keys = vec!["HKEY_CURRENT_USER/Software/Vendor/RegGame".to_string()];
+    save_game_manager::registry::ensure_registry_root(&mut entry);
+    assert!(entry.extra_roots.iter().any(|r| r.id == "registry" && r.path.starts_with(&data)));
+    cfg.games.push(entry);
+    let id = "steam:reg_game";
+
+    // The first snapshot holds the game's registry keys next to its files.
+    let first = sync(&mut cfg, id);
+    assert_eq!(first.uploaded, vec![id]);
+    let stored = cfg.local_repo_path.join("steam/reg_game").join(ROOTS_DIR).join("registry/user.reg.sections");
+    let stored_text = read(&stored);
+    assert!(stored_text.contains("\"Level\"=dword:00000003"));
+    assert!(!stored_text.contains("Elsewhere"), "only this game's keys are stored");
+    let first_commit = list_snapshots(&cfg, id, "", 10).unwrap()[0].commit_hash.clone();
+
+    // Playing changes only the registry: that alone is a new snapshot.
+    fs::write(prefix.join("user.reg"), PREFIX_USER_REG.replace("00000003", "00000009")).unwrap();
+    let second = sync(&mut cfg, id);
+    assert_eq!(second.uploaded, vec![id], "a registry-only change is noticed");
+    assert!(read(&stored).contains("00000009"));
+
+    // Going back to the first snapshot rewinds the registry keys of the game, nothing else.
+    rollback_game_to_commit(&mut cfg, id, &first_commit, false).unwrap();
+    let live = read(&prefix.join("user.reg"));
+    assert!(live.contains("\"Level\"=dword:00000003"));
+    assert!(live.contains("\"Other\"=\"untouched\""));
+    assert_eq!(read(&saves.join("slot.sav")), "file save 1");
+}
+
+// ---- Title matching and secondary manifests ---------------------------------------------
+
+#[test]
+fn nearly_identical_titles_match_but_ambiguous_or_short_ones_do_not() {
+    let db = SaveDb::from_manifest_yaml(
+        br#"
+Hollow Knight:
+  files:
+    <winLocalAppDataLow>/Team Cherry/Hollow Knight: { tags: [save] }
+"Hollow Knight: Silksong":
+  files:
+    <winLocalAppDataLow>/Team Cherry/Silksong: { tags: [save] }
+Final Fantasy VI:
+  files:
+    <winDocuments>/FF6: { tags: [save] }
+Final Fantasy VIII:
+  files:
+    <winDocuments>/FF8: { tags: [save] }
+Doom:
+  files:
+    <base>/saves: { tags: [save] }
+"#,
+    )
+    .unwrap();
+    let title = |name: &str| db.by_title_fuzzy(name).map(|g| g.title.clone());
+
+    // A typo or a dropped letter still finds the game.
+    assert_eq!(title("Hollow Knigth").as_deref(), Some("Hollow Knight"));
+    assert_eq!(title("Holow Knight").as_deref(), Some("Hollow Knight"));
+    // Two different games are about equally close: no guess is made.
+    assert_eq!(title("Final Fantasy VII"), None);
+    // Too short to tell apart from other four-letter titles.
+    assert_eq!(title("Room"), None);
+    // Nothing remotely like it.
+    assert_eq!(title("Completely Different Game"), None);
+}
+
+#[test]
+fn a_manifest_shipped_with_the_game_says_where_its_saves_are() {
+    let tmp = TempDir::new().unwrap();
+    let install = tmp.path().join("games/Indie Thing");
+    write(&install.join("userdata/profile1.dat"), "progress");
+    write(&install.join("bin/game.bin"), "x");
+    write(
+        &install.join(".ludusavi.yaml"),
+        "Indie Thing:\n  files:\n    <base>/userdata:\n      tags: [save]\n",
+    );
+    let mut entry = game("Indie Thing", PathBuf::new());
+    entry.install_dir = Some(install.clone());
+    entry.provider = Provider::Other;
+
+    // No main database at all: the game's own manifest is enough.
+    let det = detect_game(&entry, None);
+    assert_eq!(det.info.source, DetectionSource::Database);
+    assert_eq!(det.saves.first().map(|r| r.path.clone()), Some(install.join("userdata")));
+
+    // And it wins over a main database entry that points somewhere else.
+    let main = SaveDb::from_manifest_yaml(b"Indie Thing:\n  files:\n    <base>/wrong: { tags: [save] }\n").unwrap();
+    let det = detect_game(&entry, Some(&main));
+    assert_eq!(det.saves.first().map(|r| r.path.clone()), Some(install.join("userdata")));
+}
+
+#[test]
+fn games_tracking_the_same_whole_folder_are_reported() {
+    use save_game_manager::sync_engine::shared_save_folders;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let shared = tmp.path().join("emulator/saves");
+    write(&shared.join("a.sav"), "a");
+    let own = tmp.path().join("own");
+    write(&own.join("x.sav"), "x");
+
+    cfg.games.push(game("First", shared.clone()));
+    cfg.games.push(game("Second", shared.clone()));
+    cfg.games.push(game("Third", own));
+    let found = shared_save_folders(&cfg);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].folder.ends_with("emulator/saves"));
+    assert_eq!(found[0].games, ["First (Steam)", "Second (Steam)"]);
+
+    // Limiting one of them to its own files resolves it.
+    cfg.games[1].sync_selection = SyncSelectionMode::SelectedFiles(vec!["second_*".to_string()]);
+    assert!(shared_save_folders(&cfg).is_empty());
+
+    // The same game owned on two stores, set to share saves, is intended.
+    cfg.games[1].sync_selection = SyncSelectionMode::EntireFolder;
+    cfg.games[1].name = "First".to_string();
+    cfg.games[1].game_slug = "first".to_string();
+    cfg.games[1].id = "gog:first".to_string();
+    cfg.games[1].provider = Provider::Gog;
+    cfg.games[0].sync_across_providers = true;
+    cfg.games[1].sync_across_providers = true;
+    assert!(shared_save_folders(&cfg).is_empty());
+}
+
+// ---- Symbolic links ---------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn symbolic_links_in_a_save_folder_are_followed_without_looping() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    let elsewhere = tmp.path().join("other-drive");
+    write(&saves.join("plain.sav"), "plain 1");
+    write(&elsewhere.join("linked.sav"), "linked file 1");
+    write(&elsewhere.join("slots/slot1.sav"), "linked folder 1");
+    symlink(elsewhere.join("linked.sav"), saves.join("linked.sav")).unwrap();
+    symlink(elsewhere.join("slots"), saves.join("slots")).unwrap();
+    symlink(&saves, saves.join("loop")).unwrap(); // points back at its own parent
+    symlink(tmp.path().join("gone"), saves.join("broken.sav")).unwrap();
+    cfg.games.push(game("Linky", saves.clone()));
+    let id = "steam:linky";
+
+    // Everything reachable is saved once; the loop and the dead link do not hang or abort.
+    let first = sync(&mut cfg, id);
+    assert_eq!(first.uploaded, vec![id]);
+    let stored = cfg.local_repo_path.join("steam/linky");
+    assert_eq!(read(&stored.join("plain.sav")), "plain 1");
+    assert_eq!(read(&stored.join("linked.sav")), "linked file 1");
+    assert_eq!(read(&stored.join("slots/slot1.sav")), "linked folder 1");
+    assert!(!stored.join("loop").exists(), "the loop is not descended into");
+    assert!(!stored.join("broken.sav").exists());
+    assert!(
+        first.warnings.iter().any(|w| w.message.contains("no longer exists")),
+        "the dead link is reported: {:?}",
+        first.warnings.iter().map(|w| &w.message).collect::<Vec<_>>()
+    );
+    let first_commit = list_snapshots(&cfg, id, "", 10).unwrap()[0].commit_hash.clone();
+
+    // A change behind a link is noticed like any other.
+    write(&elsewhere.join("slots/slot1.sav"), "linked folder 2 (longer)");
+    write(&elsewhere.join("linked.sav"), "linked file 2 (longer)");
+    assert_eq!(sync(&mut cfg, id).uploaded, vec![id]);
+
+    // Restoring writes through the links: the real files change, the links stay links.
+    rollback_game_to_commit(&mut cfg, id, &first_commit, false).unwrap();
+    assert_eq!(read(&elsewhere.join("linked.sav")), "linked file 1");
+    assert_eq!(read(&elsewhere.join("slots/slot1.sav")), "linked folder 1");
+    assert!(fs::symlink_metadata(saves.join("linked.sav")).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(saves.join("slots")).unwrap().file_type().is_symlink());
 }

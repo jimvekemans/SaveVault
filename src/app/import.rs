@@ -22,6 +22,8 @@ impl SaveGameManagerApp {
                                 let start_y = ui.cursor().top();
                                 self.render_import_reinstate_card(ui, pal);
                                 ui.add_space(8.0);
+                                self.render_import_ludusavi_card(ui, pal);
+                                ui.add_space(8.0);
                                 let used_h = (ui.cursor().top() - start_y).max(0.0);
                                 let online_min_inner_h = (panel_h - used_h - 34.0).max(220.0);
                                 self.render_import_online_save_card(ui, pal, Some(online_min_inner_h));
@@ -44,10 +46,90 @@ impl SaveGameManagerApp {
                 .show(ui, |ui| {
                     self.render_import_reinstate_card(ui, pal);
                     ui.add_space(10.0);
+                    self.render_import_ludusavi_card(ui, pal);
+                    ui.add_space(10.0);
                     self.render_import_shared_repo_card(ui, pal, 360.0);
                     ui.add_space(10.0);
                     self.render_import_online_save_card(ui, pal, None);
                 });
+        }
+    }
+
+    /// Bring saves over from a Ludusavi backup folder.
+    fn render_import_ludusavi_card(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        let mut pick = false;
+        let mut import: Option<(PathBuf, String)> = None;
+        glass_frame_1(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Move over from Ludusavi");
+                render_badge(ui, pal, "BACKUP FOLDER", false);
+            });
+            ui.small(
+                egui::RichText::new(
+                    "Pick the folder Ludusavi backs up into. The newest saves of a game are laid over that game's save folders here; what is there now is zipped first and nothing is deleted.",
+                )
+                .color(pal.text_3),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose Ludusavi backup folder...").clicked() {
+                    pick = true;
+                }
+                if let Some(folder) = &self.ludusavi_folder {
+                    ui.label(egui::RichText::new(folder.display().to_string()).monospace().small().color(pal.text_2));
+                }
+            });
+            if let Some(err) = &self.ludusavi_error {
+                ui.label(egui::RichText::new(err).small().color(pal.warn_fg));
+            }
+            for (game, tracked) in &self.ludusavi_games {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&game.name).color(pal.text_1));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} file(s), {}{}",
+                            game.files,
+                            human_bytes(game.bytes),
+                            game.latest.map(|t| format!(", {}", t.format("%Y-%m-%d"))).unwrap_or_default()
+                        ))
+                        .small()
+                        .color(pal.text_3),
+                    );
+                    match tracked {
+                        Some(id) => {
+                            let name = self
+                                .config
+                                .games
+                                .iter()
+                                .find(|g| &g.id == id)
+                                .map(|g| format!("{} ({})", g.name, g.provider.display_name()))
+                                .unwrap_or_else(|| id.clone());
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Import").small())
+                                .on_hover_text(format!("Into {name}"))
+                                .clicked()
+                            {
+                                import = Some((game.dir.clone(), id.clone()));
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new("no game with this name is tracked here")
+                                    .small()
+                                    .color(pal.text_3),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        if pick && let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.ludusavi_folder = Some(folder);
+            self.refresh_ludusavi_folder();
+        }
+        if let Some((dir, id)) = import {
+            self.start_ludusavi_import(dir, id);
         }
     }
 

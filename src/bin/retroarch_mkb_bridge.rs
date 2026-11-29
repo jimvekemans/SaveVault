@@ -3,8 +3,6 @@
 use anyhow::{Context, Result, bail};
 use save_game_manager::retroarch::{default_kbm_profiles_path, ensure_playlist_item};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "linux")]
 #[path = "../kbm/evdev.rs"]
@@ -15,29 +13,35 @@ mod evdev;
 mod bridge;
 
 #[cfg(target_os = "linux")]
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "linux")]
 extern "C" fn handle_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::Relaxed);
+    bridge::STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn print_help() {
     println!(
         "\
-retroarch-mkb-bridge - Multi-game RetroArch Mouse & Keyboard bridge
+retroarch-mkb-bridge - mouse-look bridge for RetroArch (mouse motion -> right analog stick)
 
 USAGE:
-    retroarch-mkb-bridge --watch [--profiles <path>]
+    retroarch-mkb-bridge --attach [--wait-secs <n>] [--owner-pid <pid>] [--profiles <path>]
     retroarch-mkb-bridge --active [--game <id-or-rom>] [--profiles <path>]
+    retroarch-mkb-bridge --check
     retroarch-mkb-bridge --self-test
+    retroarch-mkb-bridge --print-udev-rule
     retroarch-mkb-bridge --ensure-playlist <lpl> <rom> <label> <core_path> <core_name> [db_name]
 
 Modes:
-    --watch             Watch running RetroArch processes, select each game's KBM profile, and live hot-reload changes
-    --active            Activate virtual Mouse+KB controller immediately
-    --self-test         Verify /dev/uinput creation, axis ranges (-32767..32767 / -1..1), and look math
-    --ensure-playlist   Ensure a ROM item exists in a RetroArch JSON .lpl playlist"
+    --attach            Wait (default 20 s) for RetroArch to run a game with a KBM profile, translate
+                        while that RetroArch runs, then exit. SaveVault starts this for you.
+                        With --owner-pid it also stops when that process (SaveVault) exits.
+                        The virtual pad exists only while such a game is loaded.
+    --active            Translate immediately until interrupted (for testing)
+    --check             Report whether /dev/uinput and a mouse are accessible; changes nothing
+    --self-test         Create the virtual pad briefly and verify its axes and look math
+    --print-udev-rule   Print the udev rule that grants the access --check looks for
+    --ensure-playlist   Ensure a ROM item exists in a RetroArch JSON .lpl playlist
+
+The bridge reads mice only. It opens keyboards solely for profiles that enabled key combos."
     );
 }
 
@@ -45,6 +49,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--print-udev-rule") {
+        print!("{}", save_game_manager::kbm::UDEV_RULE);
         return Ok(());
     }
 
@@ -73,26 +82,50 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        use bridge::{BridgeMode, run_bridge, self_test};
+        use bridge::{BridgeMode, print_check, run_bridge, self_test};
 
         if args.iter().any(|a| a == "--self-test") {
             return self_test();
         }
+        if args.iter().any(|a| a == "--check") {
+            if !print_check() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
 
-        let mut watch = true;
+        let mut attach = true;
+        let mut wait_secs: u64 = 20;
         let mut game_filter: Option<String> = None;
         let mut profiles_path = default_kbm_profiles_path();
+        let mut owner_pid: Option<u32> = None;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
-                "--watch" => watch = true,
-                "--active" => watch = false,
+                // `--watch` was the old always-on daemon; it now behaves like `--attach`.
+                "--attach" | "--watch" => attach = true,
+                "--active" => attach = false,
                 "--game" => {
                     let val = args
                         .get(i + 1)
                         .context("--game requires a game id or ROM name")?;
                     game_filter = Some(val.clone());
-                    watch = false;
+                    attach = false;
+                    i += 1;
+                }
+                "--wait-secs" => {
+                    wait_secs = args
+                        .get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .context("--wait-secs requires a number of seconds")?;
+                    i += 1;
+                }
+                "--owner-pid" => {
+                    owner_pid = Some(
+                        args.get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .context("--owner-pid requires a process id")?,
+                    );
                     i += 1;
                 }
                 "--profiles" => {
@@ -107,24 +140,18 @@ fn main() -> Result<()> {
             i += 1;
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_watcher = stop.clone();
         unsafe {
             libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
             libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
         }
-        std::thread::spawn(move || {
-            while !STOP_REQUESTED.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            stop_watcher.store(true, Ordering::Relaxed);
-        });
 
-        let mode = if watch {
-            BridgeMode::Watch
+        let mode = if attach {
+            BridgeMode::Attach {
+                wait: std::time::Duration::from_secs(wait_secs),
+            }
         } else {
-            BridgeMode::ActiveAll(game_filter)
+            BridgeMode::Manual(game_filter)
         };
-        run_bridge(mode, &profiles_path, stop)
+        run_bridge(mode, &profiles_path, owner_pid)
     }
 }

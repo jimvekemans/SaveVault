@@ -133,6 +133,7 @@ pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
         configs: Vec::new(),
         mod_sources: Vec::new(),
         alternatives: Vec::new(),
+        registry_keys: Vec::new(),
     }
 }
 

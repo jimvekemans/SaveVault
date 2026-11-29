@@ -361,14 +361,46 @@ pub fn reassemble_from_manifest(
     let mut parts = manifest.chunks.clone();
     parts.sort_by_key(|p| p.index);
 
-    let out = File::create(dst_file)
-        .with_context(|| format!("Failed to create restored file {}", dst_file.display()))?;
+    // Rebuild next to the destination and only swap it in once every hash matches, so a
+    // damaged chunk can never leave a half-written or corrupt save where the game looks for it.
+    // A save file that is a symbolic link is restored into its target; replacing the link
+    // itself with a regular file would silently detach the two.
+    let resolved;
+    let dst_file = if dst_file.is_symlink() {
+        resolved = fs::canonicalize(dst_file).unwrap_or_else(|_| dst_file.to_path_buf());
+        resolved.as_path()
+    } else {
+        dst_file
+    };
+    let tmp_name = format!(
+        ".{}.sgm_restore_tmp",
+        dst_file.file_name().and_then(|n| n.to_str()).unwrap_or("restored")
+    );
+    let tmp_file = dst_file.with_file_name(tmp_name);
+    let result = reassemble_into(&parts, manifest, parts_dir, &tmp_file).and_then(|()| {
+        fs::rename(&tmp_file, dst_file)
+            .with_context(|| format!("Failed to move restored file into place: {}", dst_file.display()))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_file);
+    }
+    result
+}
+
+fn reassemble_into(
+    parts: &[ChunkPartInfo],
+    manifest: &ChunkManifest,
+    parts_dir: &Path,
+    out_path: &Path,
+) -> Result<()> {
+    let out = File::create(out_path)
+        .with_context(|| format!("Failed to create restored file {}", out_path.display()))?;
     let mut writer = BufWriter::new(out);
     let mut full_hasher = Sha256::new();
     let mut total_written: u64 = 0;
     let mut buf = [0u8; STREAM_BUF_SIZE];
 
-    for part in &parts {
+    for part in parts {
         let part_path = parts_dir.join(&part.part_file_name);
         let part_file = File::open(&part_path)
             .with_context(|| format!("Missing chunk part {}", part_path.display()))?;
@@ -412,4 +444,48 @@ pub fn reassemble_from_manifest(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_damaged_chunk_never_replaces_the_live_file() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("big.sav");
+        let stored = tmp.path().join("repo");
+        fs::create_dir_all(&stored).unwrap();
+        let original: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &original).unwrap();
+        // Threshold 1 KiB, chunks of 1 KiB: the file is split into five verified parts.
+        copy_or_split_file(&src, &stored, "big.sav", 1024, 1024, true).unwrap();
+        let manifest: ChunkManifest =
+            serde_json::from_str(&fs::read_to_string(stored.join(manifest_file_name("big.sav"))).unwrap())
+                .unwrap();
+        assert!(manifest.chunks.len() >= 4);
+
+        // Healthy parts restore the exact file.
+        let live = tmp.path().join("live/big.sav");
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::write(&live, b"current progress").unwrap();
+        reassemble_from_manifest(&manifest, &stored, &live).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), original);
+
+        // Damage one part: the restore fails and the file the game uses is left as it was.
+        fs::write(&live, b"current progress").unwrap();
+        let part = stored.join(&manifest.chunks[2].part_file_name);
+        let mut bytes = fs::read(&part).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&part, bytes).unwrap();
+        assert!(reassemble_from_manifest(&manifest, &stored, &live).is_err());
+        assert_eq!(fs::read(&live).unwrap(), b"current progress");
+        let leftovers: Vec<_> = fs::read_dir(live.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temporary file is left behind: {leftovers:?}");
+    }
 }

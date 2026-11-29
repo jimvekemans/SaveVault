@@ -592,16 +592,54 @@ pub fn render_kbm_profile_editor(
     glass_frame_2(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.strong("RetroArch Hotkeys & Key Combos");
-            render_badge(ui, pal, "CHORD SUPPORT", true);
+            ui.strong("RetroArch Hotkeys");
+            if profile.capture_keyboard {
+                render_badge(ui, pal, "KEY COMBOS ON", true);
+            }
         });
         ui.small(
             egui::RichText::new(
-                "Bind single keys (e.g. Grave/Tilde, F2) or key combos (e.g. LAlt+F, LAlt+S, LCtrl+Space). \
-                 Holding a combo suppresses underlying in-game single-key actions automatically and hot-reloads live during gameplay.",
+                "Each hotkey is a normal RetroArch key binding: one key and/or one mouse button. \
+                 SaveVault only reads your mouse; RetroArch handles the keys itself, so they work \
+                 only while the game window has focus.",
             )
             .color(pal.text_3),
         );
+        ui.add_space(4.0);
+        if ui
+            .checkbox(
+                &mut profile.capture_keyboard,
+                "Read the keyboard for key combos (e.g. LAlt+F)",
+            )
+            .on_hover_text(
+                "Off (recommended): hotkeys are single keys bound in RetroArch.\n\
+                 On: the bridge also reads every keyboard while the game runs so hotkeys can be \
+                 multi-key combos. This needs the optional keyboard line in the udev rule, which \
+                 lets every program in your session read keystrokes, and combos then also fire \
+                 while another window has focus.",
+            )
+            .changed()
+        {
+            outcome.changed = true;
+            outcome.commit = true;
+        }
+        if profile.capture_keyboard {
+            ui.small(
+                egui::RichText::new(
+                    "Keyboard capture is on: the bridge reads all keyboards while this game runs, \
+                     even when another window is focused.",
+                )
+                .color(pal.warn_fg),
+            );
+        } else if profile.has_combo_hotkeys() {
+            ui.small(
+                egui::RichText::new(
+                    "Some hotkeys below are key combos. They are inactive until keyboard capture \
+                     is switched on; replace them with single keys to keep it off.",
+                )
+                .color(pal.warn_fg),
+            );
+        }
         ui.add_space(4.0);
 
         let mut hk_category = "";

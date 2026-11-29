@@ -32,11 +32,27 @@ or a reinstall resolves the right folder on its own.
 
 Launchers scanned: **Steam** (all library folders, Proton prefixes, non-Steam shortcuts),
 **Heroic** (GOG, Epic, Amazon, sideloaded apps, with their Wine prefixes), **Legendary**,
-**GOG**, **Epic Games Launcher**, **Lutris**, **Bottles**. Anything else can be added by hand.
+**GOG**, **Epic Games Launcher** (classic and the new one), **Lutris**, **Bottles**,
+**Faugus Launcher**, and on Windows the **EA app**, **Ubisoft Connect** and the
+**Microsoft Store / Xbox app**. Anything else can be added by hand.
 
 Only confident results are protected automatically; guesses are listed as "Check location"
 with one click to confirm or pick another folder. Games you removed are remembered and not
 offered again.
+
+A title that is spelled slightly differently from the database (a typo, a dropped letter) is
+still matched; when two games are about equally close, or the title is very short, SaveVault
+does not guess. A game can also ship its own `.ludusavi.yaml` in its install folder (the same
+format Ludusavi uses); that file then says where its saves are and wins over the database.
+
+**Registry saves.** Some Windows games keep progress in the registry instead of files. For
+those, SaveVault exports just the game's keys into a small folder of its own and tracks that
+like any save folder; after a restore the keys are written back. In a Wine / Proton prefix
+only the game's sections of `user.reg` / `system.reg` are touched.
+
+**Symbolic links** inside a save folder are followed, and a restore writes through them.
+A link whose target is gone is reported. When two games track the same whole folder, SaveVault
+warns, because restoring one would roll back the other.
 
 ### Snapshots, timeline, restore
 
@@ -95,6 +111,40 @@ downloaded saves (`.zip`, `.tar`, `.tar.gz`), export of a game's saves as a zip,
 viewer/editor (JSON, config formats, hex + strings for binaries), activity log, light / dark
 theme, start-at-login.
 
+### RetroArch: mouse look and keyboard controls
+
+For RetroArch games SaveVault can write a per-game control override and turn mouse motion into
+the right analog stick, so console shooters play with mouse and keyboard.
+
+- **Keys, mouse buttons and hotkeys are ordinary RetroArch bindings.** SaveVault writes them into
+  a fenced block of the game's override file; RetroArch reads the keyboard itself, only while its
+  window has focus.
+- **Mouse motion goes through a small helper, `retroarch-mkb-bridge`.** It creates a virtual pad
+  ("SaveVault Mouse Look") and drives its right stick. SaveVault starts it when a game with mouse
+  look starts and it exits with RetroArch or when you close SaveVault, whichever comes first;
+  nothing keeps running in the background. The virtual pad exists only while such a game is
+  loaded, so it never shows up as a phantom controller in other games. While the mouse is still
+  the bridge sleeps.
+- **It reads mice only.** Keyboards are never opened unless you switch on *Read the keyboard for
+  key combos* for a game, which exists for multi-key RetroArch hotkeys such as `LAlt+F`.
+
+One-time setup (Linux): the bridge needs permission to create the virtual pad and to read mouse
+motion. The Controls tab shows the exact command when it is missing; it is equivalent to
+
+```sh
+save_game_manager --print-udev-rule | sudo tee /etc/udev/rules.d/69-savevault-uinput.rules >/dev/null
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=misc --subsystem-match=input
+```
+
+The rule grants `/dev/uinput` and mouse devices to the logged-in user and deliberately excludes
+anything that can type. The optional key-combo mode needs one more line in that file (shipped
+commented out) which lets every program in your session read keystrokes; leave it off unless
+you accept that.
+
+Aim presets: the *Black (PS2)* preset was calibrated against the running game. The other named
+presets are starting points that have not been measured in-game.
+
 ---
 
 ## Command line
@@ -114,7 +164,51 @@ save_game_manager                     open the desktop app
   --new-profile <GAME> <NAME>         create an empty profile
   --switch-profile <GAME> <PROFILE>   swap the live saves to another profile
   --reinstate [REPO_OR_PATH]          rebuild games and saves from a repository
+  --wrap <GAME> -- <command...>       newest saves here, run the game, snapshot when it closes
+  --import-ludusavi <FOLDER> [...]    list / import backups made by Ludusavi
+  --compact-history <DAYS>            fold snapshots older than DAYS into one (labelled ones stay)
+  --json                              JSON on stdout for --status, --sync*, --history, --restore, --wrap
+  --launch <GAME>                     start a RetroArch game with its control profile
+  --print-udev-rule                   print the udev rule mouse look needs
 ```
+
+Exit codes: `0` done, `1` error, `2` unknown option, `3` done but something needs you (a save
+conflict, a failed upload, or a game that could not be saved). Commands that change the config
+or the repository wait for a running SaveVault window or another command to finish first.
+
+### Using it from a launcher
+
+`--wrap` makes any launcher keep saves current without the desktop app running. In Steam, set a
+game's launch options to:
+
+```text
+save_game_manager --wrap "<game name or id>" -- %command%
+```
+
+SaveVault brings newer saves from the repository, starts the game, waits for it to close and
+takes a snapshot. A sync problem never stops the game from starting; it is reported and the
+command exits with code 3 afterwards.
+
+### Keeping the repository small
+
+Snapshots are kept forever by default. *Settings > History size* (or `--compact-history <days>`)
+folds everything older than the chosen age into a single starting snapshot. Snapshots you gave
+a label always stay, as does everything newer. Before anything changes, the complete history is
+written to one file in `history_backups/` next to the repository (`git clone <file>` brings it
+back; delete it to actually free the space). With a cloud copy the shortened history replaces
+it, and your other PCs switch over on their next sync, keeping any saves they had not uploaded.
+
+### Moving from Ludusavi
+
+The same import is in the app under *Import & Restore > Move over from Ludusavi*.
+
+`--import-ludusavi <folder>` reads a Ludusavi backup folder (plain folders or zip, full and
+differential backups) and shows which tracked game each backup belongs to. Importing lays the
+newest saves over that game's folders, after a safety zip of what is there, and records a
+snapshot. Ludusavi stores the path a file had on the machine that made the backup; SaveVault
+matches it to the game's folders here by their trailing folder names, so a backup made on
+Windows lands in the right place inside a Proton prefix. Files that fit no tracked folder are
+listed and left out. Zip backups compressed with bzip2 or zstd are not readable yet.
 
 ---
 
@@ -213,6 +307,11 @@ For UI checks without a screenshot tool: `SAVEVAULT_SCREENSHOT=<file.ppm>` (opti
 `SAVEVAULT_VIEW=games:timeline` and `SAVEVAULT_SELECT=<game id>`) renders the window, writes
 the frame and exits.
 
+## Licence
+
+SaveVault is released under the [MIT licence](./LICENSE). It includes material adapted from
+Ludusavi and uses the Ludusavi manifest; see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+
 ## Known limits
 
 - Developed and verified on Linux. The Windows and macOS code paths compile from the same
@@ -220,4 +319,13 @@ the frame and exits.
 - The GitHub token is stored in a user-only file, not in the OS keyring.
 - The save location database cannot know every game; unknown games rely on the smart scan or
   on learning from a play session.
-- Registry-based saves (a few older Windows games) are not captured.
+- Registry saves are exported per game from Wine / Proton prefixes (tested) and through the
+  Windows `reg` tool on Windows (not yet run on a real Windows install).
+- The EA app, Ubisoft Connect and Microsoft Store readers are built from those launchers'
+  folder layouts and tested against made-up folders, not real installs.
+- History is only shortened when you ask (Settings > History size, or `--compact-history`).
+  Every PC that shares the repository must run a SaveVault version that knows about compaction;
+  an older one would merge the old history back in.
+- `--wrap` is command-line only.
+- Mouse look is Linux-only and relies on RetroArch's `udev` or `sdl2` joypad driver. Keeping the
+  virtual pad on port 1 while a real controller is connected needs RetroArch 1.17 or newer.

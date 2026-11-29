@@ -1,6 +1,6 @@
 use crate::models::{
     AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform, Provider,
-    SyncRate, ThemeMode, default_overlay_hotkey, default_overlay_opacity, default_retroarch_binary,
+    SyncRate, ThemeMode, default_retroarch_binary,
 };
 use crate::providers::{default_provider_libraries, scan_provider_libraries};
 use anyhow::{Context, Result};
@@ -59,14 +59,15 @@ pub fn default_config() -> AppConfig {
         ignored_game_ids: Vec::new(),
         default_kbm_profile: KbmProfile::default(),
         retroarch_binary: default_retroarch_binary(),
-        overlay_enabled: false,
-        overlay_hotkey: default_overlay_hotkey(),
-        overlay_opacity: default_overlay_opacity(),
     }
 }
 
 /// Folder for SaveVault's own data (repository clone, safety backups, detection database).
 pub fn default_data_dir() -> PathBuf {
+    // `SAVEVAULT_DATA_DIR` moves SaveVault's own data (used by the tests and portable setups).
+    if let Some(dir) = std::env::var_os("SAVEVAULT_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("save_game_manager")
@@ -87,6 +88,33 @@ pub fn default_machine_name() -> String {
 struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     github_token: Option<String>,
+    /// A custom remote whose URL embeds a password or token (`https://user:secret@host/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_remote_url: Option<String>,
+}
+
+/// True when `url` carries a password or token in its user-info part.
+pub fn url_has_credentials(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority
+        .rsplit_once('@')
+        .is_some_and(|(user_info, _)| user_info.contains(':'))
+}
+
+/// Moves a file that could not be read or parsed out of the way instead of letting the next
+/// save overwrite it. Returns where it went.
+pub fn archive_unreadable(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let target = path.with_file_name(format!("{name}.unreadable-{stamp}"));
+    fs::rename(path, &target).ok()?;
+    Some(target)
 }
 
 fn secrets_path_for(config_path: &Path) -> PathBuf {
@@ -96,6 +124,9 @@ fn secrets_path_for(config_path: &Path) -> PathBuf {
 /// Removes credentials from `cfg`, returning them for separate storage.
 fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
     let mut store = SecretStore::default();
+    if cfg.custom_remote_url.as_deref().is_some_and(url_has_credentials) {
+        store.custom_remote_url = cfg.custom_remote_url.take();
+    }
     match &mut cfg.auth {
         AuthMethod::PersonalAccessToken { token, .. } => {
             if !token.trim().is_empty() {
@@ -121,6 +152,9 @@ fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
 }
 
 fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
+    if cfg.custom_remote_url.is_none() {
+        cfg.custom_remote_url = store.custom_remote_url;
+    }
     let Some(tok) = store.github_token else {
         return;
     };
@@ -199,6 +233,29 @@ fn migrate_loaded_config(cfg: &mut AppConfig) -> bool {
             // curated by hand: newly found games are offered, not added silently.
             cfg.onboarding_done = true;
             cfg.auto_track_new_games = false;
+        }
+        if cfg.schema_version < 3 {
+            // Keyboard capture by the mouse-look bridge became opt-in. Profiles that already
+            // use key combos keep working; an untouched default template moves to the new
+            // single-key hotkeys so future games start without keyboard capture.
+            if cfg.default_kbm_profile.hotkeys == crate::kbm::keys::legacy_combo_default_hotkeys() {
+                cfg.default_kbm_profile.hotkeys = crate::kbm::keys::default_kbm_hotkeys();
+            }
+            // Faugus Launcher support arrived with this version: add its folders to setups
+            // that were created before it.
+            if Platform::current() == Platform::Linux
+                && let Some(other) = cfg.provider_libraries.iter_mut().find(|l| l.provider == Provider::Other)
+            {
+                for path in crate::providers::faugus_library_paths(&home) {
+                    if !other.library_paths.contains(&path) {
+                        other.library_paths.push(path);
+                    }
+                }
+            }
+            cfg.default_kbm_profile.capture_keyboard = cfg.default_kbm_profile.has_combo_hotkeys();
+            for meta in cfg.games.iter_mut().filter_map(|g| g.retroarch.as_mut()) {
+                meta.kbm_profile.capture_keyboard = meta.kbm_profile.has_combo_hotkeys();
+            }
         }
         cfg.schema_version = CONFIG_SCHEMA_VERSION;
         changed = true;
@@ -294,12 +351,6 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
     if cfg.chunk_size_mb == 0 {
         cfg.chunk_size_mb = 45;
     }
-    if cfg.overlay_hotkey.trim().is_empty() {
-        cfg.overlay_hotkey = default_overlay_hotkey();
-    }
-    if !(0.55..=1.0).contains(&cfg.overlay_opacity) {
-        cfg.overlay_opacity = default_overlay_opacity();
-    }
 
     let old_schema = cfg.schema_version;
     // Inline credentials from older versions are picked up here and moved out on save.
@@ -307,10 +358,18 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
         let mut probe = cfg.clone();
         take_secrets(&mut probe) != SecretStore::default()
     };
-    if let Ok(raw_secrets) = fs::read_to_string(secrets_path_for(path))
-        && let Ok(store) = serde_json::from_str::<SecretStore>(&raw_secrets)
-    {
-        put_secrets(&mut cfg, store);
+    let secrets_path = secrets_path_for(path);
+    if secrets_path.exists() {
+        match fs::read_to_string(&secrets_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SecretStore>(&raw).ok())
+        {
+            Some(store) => put_secrets(&mut cfg, store),
+            // Keep the file: the next save would otherwise delete or replace it for good.
+            None => {
+                archive_unreadable(&secrets_path);
+            }
+        }
     }
 
     let migrated = migrate_loaded_config(&mut cfg);
@@ -328,6 +387,27 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
         let _ = save_config(path, &cfg);
     }
     Ok(cfg)
+}
+
+/// Loads the configuration for the desktop app, which must start even when the file is broken.
+///
+/// A config that exists but cannot be read is moved aside (never overwritten) and defaults are
+/// used. The second value is a message for the user when that happened.
+pub fn load_config_or_archive(path: &Path) -> (AppConfig, Option<String>) {
+    match load_config(path) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => {
+            let kept = archive_unreadable(path);
+            let note = match kept {
+                Some(kept) => format!(
+                    "Could not read your settings ({err:#}). The file was kept as {} and SaveVault started with defaults.",
+                    kept.display()
+                ),
+                None => format!("Could not read your settings, using defaults: {err:#}"),
+            };
+            (default_config(), Some(note))
+        }
+    }
 }
 
 /// Persists `AppConfig` as pretty-printed JSON (atomically, user-readable only). Credentials

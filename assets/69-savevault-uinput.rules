@@ -1,7 +1,20 @@
-# Grant the logged-in desktop session access to /dev/uinput and input event nodes
-# so `retroarch-mkb-bridge` can translate mouse and keyboard input into a virtual gamepad.
-# Install with:
-#   sudo install -m 644 assets/69-savevault-uinput.rules /etc/udev/rules.d/69-savevault-uinput.rules
-#   sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+# SaveVault mouse-look bridge (retroarch-mkb-bridge)
+#
+# Lets the logged-in desktop user
+#   1. create the virtual "SaveVault Mouse Look" pad through /dev/uinput, and
+#   2. read motion from mice.
+# Keyboards and anything else that can type are deliberately NOT included, so installing this
+# rule does not let programs in your session read what you type.
+#
+# Install:
+#   save_game_manager --print-udev-rule | sudo tee /etc/udev/rules.d/69-savevault-uinput.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=misc --subsystem-match=input
+# Remove:
+#   sudo rm /etc/udev/rules.d/69-savevault-uinput.rules && sudo udevadm control --reload-rules
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
-KERNEL=="event*", SUBSYSTEM=="input", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_KEYBOARD}!="1", TAG+="uaccess"
+
+# OPTIONAL, off by default: key combos for RetroArch hotkeys ("Read the keyboard for key combos"
+# in SaveVault). Uncommenting the next line lets EVERY program running as you read all
+# keystrokes, including passwords. Leave it commented unless you accept that.
+#SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"

@@ -42,7 +42,8 @@ pub fn remote_url_for_auth(owner: &str, repo_name: &str, auth: &AuthMethod) -> O
 pub fn git_ssh_command_for_key(private_key_path: &Path) -> String {
     let escaped = private_key_path.display().to_string().replace('"', "\\\"");
     format!(
-        "ssh -i \"{escaped}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+        "ssh -i \"{escaped}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+         -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
     )
 }
 
@@ -65,16 +66,39 @@ pub fn generate_ssh_keypair(private_key_path: &Path, passphrase: &str) -> Result
         }
     }
 
-    let output = Command::new("ssh-keygen")
-        .arg("-t")
+    let mut cmd = Command::new("ssh-keygen");
+    cmd.arg("-t")
         .arg("ed25519")
         .arg("-f")
         .arg(private_key_path)
-        .arg("-N")
-        .arg(passphrase)
         .arg("-C")
         .arg("save_game_manager")
         .arg("-q")
+        .stdin(std::process::Stdio::null());
+
+    // A process's arguments are visible to every user on the machine, so a passphrase must not
+    // travel on the command line. ssh-keygen asks an "askpass" helper instead; the helper reads
+    // the passphrase from this process's environment, which only the same user can see.
+    #[cfg(unix)]
+    let _askpass_dir = if passphrase.is_empty() {
+        cmd.arg("-N").arg("");
+        None
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().context("Failed to create a private temporary directory")?;
+        let helper = dir.path().join("askpass.sh");
+        fs::write(&helper, "#!/bin/sh\nprintf '%s\\n' \"$SAVEVAULT_SSH_PASSPHRASE\"\n")
+            .context("Failed to write the passphrase helper")?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+        cmd.env("SSH_ASKPASS", &helper)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("SAVEVAULT_SSH_PASSPHRASE", passphrase);
+        Some(dir)
+    };
+    #[cfg(not(unix))]
+    cmd.arg("-N").arg(passphrase);
+
+    let output = cmd
         .output()
         .context("Failed to execute ssh-keygen. Ensure OpenSSH is installed.")?;
 
@@ -263,4 +287,45 @@ pub fn upload_ssh_public_key_to_github(token: &str, title: &str, public_key: &st
         .send_json(&body)
         .map_err(|e| anyhow::anyhow!("Failed to upload SSH public key to GitHub: {e}"))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod keygen_tests {
+    use super::*;
+
+    fn ssh_keygen_available() -> bool {
+        Command::new("ssh-keygen").arg("-?").output().is_ok()
+    }
+
+    /// The passphrase must protect the key, yet never appear in ssh-keygen's arguments.
+    #[test]
+    fn passphrase_is_applied_without_being_passed_as_an_argument() {
+        if !ssh_keygen_available() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key = tmp.path().join("id_test");
+        let public = generate_ssh_keypair(&key, "correct horse battery").unwrap();
+        assert!(public.starts_with("ssh-ed25519 "));
+
+        let unlock = |pass: &str| {
+            Command::new("ssh-keygen")
+                .args(["-y", "-P", pass, "-f"])
+                .arg(&key)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(unlock("correct horse battery"), "key opens with the chosen passphrase");
+        assert!(!unlock(""), "key is not left unprotected");
+        assert!(!unlock("wrong"));
+
+        // An empty passphrase still produces a usable, unprotected key.
+        let plain = tmp.path().join("id_plain");
+        generate_ssh_keypair(&plain, "").unwrap();
+        assert!(
+            Command::new("ssh-keygen").args(["-y", "-P", "", "-f"]).arg(&plain).output().unwrap().status.success()
+        );
+    }
 }

@@ -1167,7 +1167,18 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
     let cfg_written = apply_kbm_profile_to_retroarch(&black).unwrap().unwrap();
     let cfg_txt = fs::read_to_string(&cfg_written).unwrap();
     assert!(cfg_txt.contains("input_player1_l3 = \"f\""));
+    // Without keyboard capture a key combo cannot be bound, and nothing is routed through the
+    // virtual pad's buttons.
+    assert!(cfg_txt.contains("input_toggle_fast_forward = \"nul\""));
+    assert!(!cfg_txt.contains("input_toggle_fast_forward_btn"));
+    assert!(cfg_txt.contains("input_save_state = \"f2\""));
+
+    // Opting in routes hotkeys (including combos) through virtual pad buttons 12..27.
+    black.retroarch.as_mut().unwrap().kbm_profile.capture_keyboard = true;
+    apply_kbm_profile_to_retroarch(&black).unwrap().unwrap();
+    let cfg_txt = fs::read_to_string(&cfg_written).unwrap();
     assert!(cfg_txt.contains("input_toggle_fast_forward_btn = \"13\""));
+    assert!(cfg_txt.contains("input_save_state = \"nul\""));
 
     let mut cfg = make_test_config(tmp.path());
     cfg.default_kbm_profile.mouse_sensitivity = 1400.0;

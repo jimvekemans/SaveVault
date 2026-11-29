@@ -9,6 +9,7 @@
 //! Every result carries a confidence and a one-sentence reason so the UI can explain
 //! itself and only auto-enable what it is sure about.
 
+pub mod title;
 pub mod db;
 pub mod heuristics;
 pub mod mods;
@@ -57,6 +58,7 @@ pub fn measure_root(path: &Path, include: &[String], exclude: &[String]) -> Root
     excludes.extend(crate::pattern::BUILTIN_EXCLUDES);
     let filter = PathFilter::new(include, &excludes);
     for entry in WalkDir::new(path)
+        .follow_links(true)
         .into_iter()
         .filter_map(|e| e.ok())
         .take(MEASURE_LIMIT)
@@ -105,6 +107,8 @@ pub struct Detection {
     pub mod_sources: Vec<crate::models::ModSource>,
     /// Other plausible folders the user can pick from when confidence is low.
     pub alternatives: Vec<heuristics::Candidate>,
+    /// Windows registry keys the database lists for this game.
+    pub registry_keys: Vec<String>,
 }
 
 impl Detection {
@@ -135,6 +139,26 @@ pub fn lookup_db_game<'a>(game: &GameEntry, db: &'a SaveDb) -> Option<&'a DbGame
                 .and_then(|n| n.to_str())
                 .and_then(|n| db.by_install_dir_name(n))
         })
+        // Last resort: a title that is nearly the same (never for a short or ambiguous one).
+        .or_else(|| db.by_title_fuzzy(&game.name))
+}
+
+/// File name of a manifest a game (or a mod) ships in its own install folder to say where its
+/// saves are. Same format as the main database; `<base>` means the install folder.
+pub const SECONDARY_MANIFEST_FILE: &str = ".ludusavi.yaml";
+
+/// Loads the secondary manifest from `game`'s install folder, if it has one.
+pub fn load_secondary_manifest(game: &GameEntry) -> Option<SaveDb> {
+    let path = game.install_dir.as_deref()?.join(SECONDARY_MANIFEST_FILE);
+    let raw = std::fs::read(path).ok()?;
+    SaveDb::from_manifest_yaml(&raw).ok()
+}
+
+/// The database entry to use for `game`: its own secondary manifest wins over the main database.
+fn db_entry_for<'a>(game: &GameEntry, db: Option<&'a SaveDb>, secondary: Option<&'a SaveDb>) -> Option<&'a DbGame> {
+    secondary
+        .and_then(|own| own.entry_for_single_game(&game.name))
+        .or_else(|| db.and_then(|d| lookup_db_game(game, d)))
 }
 
 fn store_matches(constraint: Option<&str>, provider: Provider) -> bool {
@@ -313,10 +337,48 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
     if game.provider == Provider::RetroArch && game.retroarch.is_some() {
         return crate::retroarch::detect_retroarch_roots(game);
     }
+    let secondary = load_secondary_manifest(game);
+    let mut det = detect_game_files(game, db, secondary.as_ref());
+    let Some(entry) = db_entry_for(game, db, secondary.as_ref()).filter(|e| !e.registry.is_empty()) else {
+        return det;
+    };
+    det.registry_keys = entry.registry.clone();
+    // A game with no save files at all, only registry keys: its exported keys are the saves.
+    if det.saves.is_empty() {
+        let mut probe = game.clone();
+        probe.registry_keys = det.registry_keys.clone();
+        if crate::registry::supported(&probe) {
+            let staging = crate::registry::staging_dir(&probe);
+            det.saves = vec![DetectedRoot {
+                kind: RootKind::Saves,
+                id_hint: None,
+                label_hint: Some("Registry".to_string()),
+                stats: measure_root(&staging, &[], &[]),
+                path: staging,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                template: None,
+            }];
+            det.info = DetectionInfo {
+                source: DetectionSource::Database,
+                confidence: 97,
+                reason: format!(
+                    "\"{}\" keeps its saves in the Windows registry; SaveVault exports those keys.",
+                    entry.title
+                ),
+                database_title: Some(entry.title.clone()),
+            };
+        }
+    }
+    det
+}
+
+/// Save folders of `game` (everything except registry keys).
+fn detect_game_files(game: &GameEntry, db: Option<&SaveDb>, secondary: Option<&SaveDb>) -> Detection {
 
     let ctx = PathContext::for_game(game);
     let mod_sources = mods::suggest_mod_sources(game, &ctx);
-    let db_entry = db.and_then(|d| lookup_db_game(game, d));
+    let db_entry = db_entry_for(game, db, secondary);
 
     let (db_saves, db_configs) = db_entry
         .map(|e| roots_from_db(e, game, &ctx))
@@ -340,6 +402,7 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
             configs: db_configs.into_iter().filter(|r| r.stats.files > 0).collect(),
             mod_sources,
             alternatives: Vec::new(),
+            registry_keys: Vec::new(),
         };
     }
 
@@ -356,6 +419,7 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
             configs: Vec::new(),
             mod_sources,
             alternatives: Vec::new(),
+            registry_keys: Vec::new(),
         };
     }
 
@@ -383,6 +447,7 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
             configs: Vec::new(),
             mod_sources,
             alternatives: guesses.into_iter().skip(1).take(4).collect(),
+            registry_keys: Vec::new(),
         };
     }
 
@@ -399,6 +464,7 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
             configs: Vec::new(),
             mod_sources,
             alternatives: guesses.into_iter().take(4).collect(),
+            registry_keys: Vec::new(),
         };
     }
 
@@ -425,6 +491,7 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
             configs: Vec::new(),
             mod_sources,
             alternatives: guesses.into_iter().skip(1).take(4).collect(),
+            registry_keys: Vec::new(),
         };
     }
 
@@ -466,7 +533,12 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, include_config: bo
     if game.mod_sources.is_empty() {
         game.mod_sources = det.mod_sources.clone();
     }
+    if !det.registry_keys.is_empty() {
+        game.registry_keys = det.registry_keys.clone();
+    }
     if manual {
+        // The folder was chosen by hand; registry keys are still looked after next to it.
+        crate::registry::ensure_registry_root(game);
         return;
     }
     let Some(primary) = det.saves.first() else {
@@ -552,6 +624,7 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, include_config: bo
         });
     }
     game.extra_roots = roots;
+    crate::registry::ensure_registry_root(game);
 }
 
 /// True when `det` points somewhere else than what the game currently tracks, and is
@@ -635,6 +708,11 @@ pub fn merge_scan_results(config: &mut AppConfig, scanned: Vec<(GameEntry, Detec
             }
             if existing.mod_sources.is_empty() {
                 existing.mod_sources = found.mod_sources.clone();
+            }
+            // Games tracked before registry support existed pick their keys up on a rescan.
+            if existing.registry_keys.is_empty() && !det.registry_keys.is_empty() {
+                existing.registry_keys = det.registry_keys.clone();
+                crate::registry::ensure_registry_root(existing);
             }
             if existing.retroarch.is_none() && found.retroarch.is_some() {
                 existing.retroarch = found.retroarch.clone();

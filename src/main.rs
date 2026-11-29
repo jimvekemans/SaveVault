@@ -12,6 +12,54 @@ use save_game_manager::sync_engine::{
 };
 use save_game_manager::watcher::{ProcessLister, probes_for, running_games};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// `--json`: print one JSON document on stdout instead of text (progress goes to stderr).
+static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn json_output() -> bool {
+    JSON_OUTPUT.load(Ordering::Relaxed)
+}
+
+/// Exit code for "it ran, but something needs you": a save conflict, a failed upload, or a
+/// game that could not be saved. Scripts can tell this apart from success (0) and errors (1).
+const EXIT_NEEDS_ATTENTION: i32 = 3;
+
+fn print_json(value: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()));
+}
+
+/// Commands that change the config or the repository take the same lock as the desktop app, so
+/// a CLI run (cron, a launcher wrapper) can never work on the repository at the same time.
+fn job_lock() -> Result<std::fs::File> {
+    use save_game_manager::instance::{JOB, try_lock};
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut told = false;
+    loop {
+        if let Some(lock) = try_lock(JOB) {
+            return Ok(lock);
+        }
+        if Instant::now() >= deadline {
+            bail!("SaveVault is busy in another window or command. Try again when it has finished.");
+        }
+        if !told {
+            eprintln!("Waiting for another SaveVault job to finish...");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// True when the sync left something the user has to look at.
+fn needs_attention(outcome: &SyncOutcome) -> bool {
+    !outcome.conflicts.is_empty()
+        || outcome.push_error.is_some()
+        || outcome
+            .skipped
+            .iter()
+            .any(|(_, why)| why.contains("could not be"))
+}
 
 fn print_help() {
     println!(
@@ -27,10 +75,6 @@ GENERAL:
     -h, --help                        Show this help
     -V, --version                     Show the version
         --minimized                   Open the desktop app minimized (used for autostart)
-        --overlay                     Open SaveVault as an always-on-top in-game screen overlay
-        --toggle-overlay              Toggle the in-game screen overlay on or off (used by the OS hotkey)
-        --enable-overlay [HOTKEY]     Enable the in-game overlay and register its hotkey with the OS
-        --disable-overlay             Disable the in-game overlay and remove its OS hotkey
         --status                      Show settings and every tracked game with its state
 
 DETECTION:
@@ -38,6 +82,7 @@ DETECTION:
         --detect                      Same as --scan but only prints what it would do
         --protect <GAME_OR_PROVIDER>  Track matching scanned game(s) (e.g. 'retroarch' or 'elden')
         --launch <GAME>               Launch a RetroArch game directly with its KBM profile
+        --print-udev-rule             Print the udev rule mouse look needs (install it once with sudo)
         --update-db                   Download / refresh the save location database now
         --import-db <manifest.yaml>   Build the save location database from a local manifest file
 
@@ -48,9 +93,28 @@ BACKUP & SYNC:
         --pull                        Fetch the cloud catalog and list games saved on other PCs
         --reinstate [REPO_OR_PATH]    Rebuild games and saves from a repository after a reset
 
+HISTORY SIZE:
+        --compact-history <DAYS>      Fold snapshots older than DAYS into one starting snapshot
+                                      (labelled snapshots are kept; a full copy is saved first)
+
+MOVING FROM LUDUSAVI:
+        --import-ludusavi <FOLDER>    List the games in a Ludusavi backup folder
+        --import-ludusavi <FOLDER> <LUDUSAVI_GAME> [GAME]
+                                      Lay that backup's newest saves over a tracked game's save
+                                      folders (current files are zipped first, nothing is deleted)
+
+AUTOMATION:
+        --wrap <GAME> -- <command...> Bring the newest saves here, run the game, snapshot when it closes
+                                      (Steam launch options: save_game_manager --wrap <GAME> -- %command%)
+        --json                        With --status, --sync*, --history, --restore, --wrap: print JSON
+                                      (progress goes to stderr). Exit code 3 = needs your attention
+                                      (conflict, failed upload, or a game that could not be saved).
+
 HISTORY & PROFILES:
         --history <GAME>              List a game's snapshots
-        --restore <GAME> <SNAPSHOT>   Restore a snapshot (a safety zip of current files is kept)
+        --restore <GAME> <SNAPSHOT> [--force]
+                                      Restore a snapshot (a safety zip of current files is kept);
+                                      refused while the game is running unless --force
         --profiles <GAME>             List a game's save profiles
         --new-profile <GAME> <NAME>   Create an empty profile (a fresh character / playthrough)
         --switch-profile <GAME> <PROFILE>
@@ -109,6 +173,41 @@ fn find_game_id(cfg: &AppConfig, needle: &str) -> Result<String> {
 
 fn print_status() -> Result<()> {
     let (config_path, cfg) = load()?;
+    if json_output() {
+        let running = running_games(&probes_for(&cfg.games), &ProcessLister::new().cmdlines());
+        let games: Vec<serde_json::Value> = cfg
+            .games
+            .iter()
+            .map(|g| {
+                let live = (!g.is_placeholder()).then(|| live_state(&cfg, g));
+                serde_json::json!({
+                    "id": g.id,
+                    "name": g.name,
+                    "provider": g.provider.slug(),
+                    "enabled": g.enabled,
+                    "located": !g.is_placeholder(),
+                    "running": running.contains(&g.id),
+                    "state": game_health(g, running.contains(&g.id), live.as_ref()).label(),
+                    "files": live.as_ref().map(|l| l.files).unwrap_or(0),
+                    "save_dir": g.save_dir,
+                    "active_profile": g.active_profile,
+                    "conflict": g.sync_state.conflict.is_some(),
+                    "last_synced_at": g.last_synced_at,
+                    "last_sync_status": g.last_sync_status,
+                })
+            })
+            .collect();
+        print_json(&serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "machine": cfg.machine_name,
+            "config": config_path,
+            "repository": cfg.local_repo_path,
+            "sync_enabled": cfg.sync_enabled,
+            "shared_save_folders": save_game_manager::sync_engine::shared_save_folders(&cfg),
+            "games": games,
+        }));
+        return Ok(());
+    }
     println!("SaveVault {} on {}", env!("CARGO_PKG_VERSION"), Platform::current().display_name());
     println!("This PC: {}", cfg.machine_name);
     println!("Config: {}", config_path.display());
@@ -123,10 +222,6 @@ fn print_status() -> Result<()> {
     println!(
         "Snapshot when a game closes: {} | safety backups: {} (keep {})",
         cfg.backup_on_game_exit, cfg.safety_backups, cfg.safety_backup_keep
-    );
-    println!(
-        "In-game overlay: {}",
-        save_game_manager::overlay::describe_os_overlay_status(&cfg)
     );
     match load_db() {
         Some(db) => println!(
@@ -181,6 +276,14 @@ fn print_status() -> Result<()> {
             "      repository folder: {}",
             repo_subpath_for_game(g, cfg.separate_folder_per_provider).display()
         );
+    }
+    let shared = save_game_manager::sync_engine::shared_save_folders(&cfg);
+    if !shared.is_empty() {
+        println!("\nWARNING: these folders are tracked as a whole by more than one game;");
+        println!("restoring one of the games would roll the others back too. Limit each game to its own files:");
+        for s in &shared {
+            println!("  - {}: {}", s.folder.display(), s.games.join(", "));
+        }
     }
     let multi = find_multi_provider_groups(&cfg.games);
     if !multi.is_empty() {
@@ -252,6 +355,13 @@ fn run_scan(dry_run: bool) -> Result<()> {
 }
 
 fn print_outcome(outcome: &SyncOutcome, cfg: &AppConfig) {
+    if json_output() {
+        print_json(&serde_json::json!({
+            "needs_attention": needs_attention(outcome),
+            "outcome": outcome,
+        }));
+        return;
+    }
     let name = |id: &String| {
         cfg.games
             .iter()
@@ -294,14 +404,25 @@ fn print_outcome(outcome: &SyncOutcome, cfg: &AppConfig) {
 }
 
 fn run_sync(ids_for: impl Fn(&AppConfig) -> Result<Vec<String>>) -> Result<()> {
+    let _lock = job_lock()?;
     let (config_path, mut cfg) = load()?;
     let ids = ids_for(&cfg)?;
     if ids.is_empty() {
-        println!("No games due for sync.");
+        if json_output() {
+            print_json(&serde_json::json!({ "needs_attention": false, "outcome": SyncOutcome::default() }));
+        } else {
+            println!("No games due for sync.");
+        }
         return Ok(());
     }
     let running = running_games(&probes_for(&cfg.games), &ProcessLister::new().cmdlines());
-    let progress = |_level, msg: &str| println!("{msg}");
+    let progress = |_level, msg: &str| {
+        if json_output() {
+            eprintln!("{msg}");
+        } else {
+            println!("{msg}");
+        }
+    };
     let use_remote = cfg.sync_enabled;
     let result = sync_games(
         &mut cfg,
@@ -315,8 +436,232 @@ fn run_sync(ids_for: impl Fn(&AppConfig) -> Result<Vec<String>>) -> Result<()> {
     );
     // State changed by the pass is kept even when a later step failed.
     save_config(&config_path, &cfg)?;
-    print_outcome(&result?, &cfg);
+    let outcome = result?;
+    print_outcome(&outcome, &cfg);
+    if needs_attention(&outcome) {
+        std::process::exit(EXIT_NEEDS_ATTENTION);
+    }
     Ok(())
+}
+
+/// `--import-ludusavi <FOLDER>` lists the games in a Ludusavi backup folder and which tracked
+/// game each would go to. `--import-ludusavi <FOLDER> <LUDUSAVI_GAME> [GAME]` imports one.
+fn run_import_ludusavi(args: &[String]) -> Result<()> {
+    use save_game_manager::detect::db::title_key_variants;
+    use save_game_manager::ludusavi_import::{import_into_game, list_games, plan_import};
+
+    let folder = PathBuf::from(arg(args, 1, "Ludusavi backup folder")?);
+    let found = list_games(&folder)?;
+    let (config_path, mut cfg) = load()?;
+    // A tracked game "matches" when one of its title keys equals one of the backup's.
+    let tracked_for = |name: &str| -> Option<String> {
+        let wanted = title_key_variants(name);
+        cfg.games
+            .iter()
+            .find(|g| title_key_variants(&g.name).iter().any(|k| wanted.contains(k)))
+            .map(|g| g.id.clone())
+    };
+
+    let Some(which) = args.get(2) else {
+        if json_output() {
+            let rows: Vec<serde_json::Value> = found
+                .iter()
+                .map(|g| serde_json::json!({ "backup": g, "tracked_game": tracked_for(&g.name) }))
+                .collect();
+            print_json(&serde_json::json!({ "games": rows }));
+            return Ok(());
+        }
+        if found.is_empty() {
+            println!("No Ludusavi backups found in {} (looked for folders with a mapping.yaml).", folder.display());
+            return Ok(());
+        }
+        println!("{} game(s) in {}:", found.len(), folder.display());
+        for g in &found {
+            let target = match tracked_for(&g.name) {
+                Some(id) => format!("-> {id}"),
+                None => "(no tracked game with this name)".to_string(),
+            };
+            println!(
+                "  {:<40} {:>4} file(s) {:>10}  {}  {target}",
+                g.name,
+                g.files,
+                format!("{} KB", g.bytes.div_ceil(1024)),
+                g.latest.map(|t| t.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+            );
+        }
+        println!("\nImport one with: --import-ludusavi <FOLDER> <LUDUSAVI_GAME> [GAME]");
+        return Ok(());
+    };
+
+    let wanted = which.to_lowercase();
+    let source = found
+        .iter()
+        .find(|g| g.name.to_lowercase() == wanted)
+        .or_else(|| found.iter().find(|g| g.name.to_lowercase().contains(&wanted)))
+        .with_context(|| format!("No Ludusavi backup named '{which}' in {}", folder.display()))?;
+    let id = match args.get(3).filter(|a| !a.starts_with("--")) {
+        Some(needle) => find_game_id(&cfg, needle)?,
+        None => tracked_for(&source.name).with_context(|| {
+            format!("No tracked game is called '{}'. Name the target game as a third argument.", source.name)
+        })?,
+    };
+    let running = running_games(&probes_for(&cfg.games), &ProcessLister::new().cmdlines());
+    if running.contains(&id) {
+        bail!("That game is running. Close it first, or it will overwrite the imported saves.");
+    }
+    let target = cfg.games.iter().find(|g| g.id == id).context("game vanished")?;
+    let plan = plan_import(&source.dir, target)?;
+    if !json_output() {
+        println!(
+            "Importing \"{}\" into {}: {} file(s) fit, {} do not.",
+            source.name,
+            target.name,
+            plan.matched.len(),
+            plan.unmatched.len()
+        );
+        for path in plan.unmatched.iter().take(20) {
+            println!("  left out  {path}");
+        }
+    }
+    let outcome = import_into_game(&cfg, &source.dir, &id)?;
+    // Record the imported state as a snapshot so it shows up in the timeline.
+    let use_remote = cfg.sync_enabled;
+    let sync = sync_games(
+        &mut cfg,
+        std::slice::from_ref(&id),
+        SyncOptions {
+            use_remote,
+            label: Some("Imported from Ludusavi"),
+            ..Default::default()
+        },
+    );
+    save_config(&config_path, &cfg)?;
+    if json_output() {
+        print_json(&serde_json::json!({ "import": outcome, "snapshot": sync.as_ref().ok() }));
+    } else {
+        println!(
+            "Imported {} file(s).{}",
+            outcome.restored,
+            match &outcome.safety_backup {
+                Some(zip) => format!(" The files that were there before are in {}.", zip.display()),
+                None => String::new(),
+            }
+        );
+    }
+    sync?;
+    Ok(())
+}
+
+/// Polls until `game_id` is no longer running (two misses in a row), for launchers that start
+/// the game and return at once. Gives up waiting for it to appear after `appear`.
+fn wait_for_game_exit(cfg: &AppConfig, game_id: &str, appear: Duration) {
+    let probes = probes_for(&cfg.games);
+    let mut lister = ProcessLister::new();
+    let started = Instant::now();
+    let mut seen = false;
+    let mut misses = 0u8;
+    loop {
+        let running = running_games(&probes, &lister.cmdlines()).contains(game_id);
+        if running {
+            seen = true;
+            misses = 0;
+        } else {
+            misses += 1;
+            if (seen && misses >= 2) || (!seen && started.elapsed() >= appear) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// `--wrap <GAME> -- <command...>`: bring the newest saves here, run the game, snapshot after.
+///
+/// Meant for a launcher's "launch options" (Steam: `save_game_manager --wrap <GAME> --
+/// %command%`), so saves are current before play and protected after, without the desktop app
+/// running. Nothing here may stop the game from starting: sync problems are reported and the
+/// game is launched anyway.
+fn run_wrap(args: &[String]) -> Result<i32> {
+    let split = args
+        .iter()
+        .position(|a| a == "--")
+        .context("Usage: --wrap <GAME> -- <command> [args...]")?;
+    let needle = args.get(1).filter(|_| split == 2).context("Usage: --wrap <GAME> -- <command> [args...]")?;
+    let command = &args[split + 1..];
+    if command.is_empty() {
+        bail!("Usage: --wrap <GAME> -- <command> [args...]");
+    }
+
+    let sync_one = |phase: &str, skip_running_check: bool| -> Option<(AppConfig, String, SyncOutcome)> {
+        let lock = job_lock().map_err(|e| eprintln!("SaveVault ({phase}): {e:#}")).ok()?;
+        let (config_path, mut cfg) = load().map_err(|e| eprintln!("SaveVault ({phase}): {e:#}")).ok()?;
+        let id = find_game_id(&cfg, needle)
+            .map_err(|e| eprintln!("SaveVault ({phase}): {e:#}"))
+            .ok()?;
+        let running = if skip_running_check {
+            Default::default()
+        } else {
+            running_games(&probes_for(&cfg.games), &ProcessLister::new().cmdlines())
+        };
+        let progress = |_level, msg: &str| eprintln!("SaveVault: {msg}");
+        let use_remote = cfg.sync_enabled;
+        let result = sync_games(
+            &mut cfg,
+            std::slice::from_ref(&id),
+            SyncOptions {
+                use_remote,
+                progress: Some(&progress),
+                running,
+                ..Default::default()
+            },
+        );
+        let _ = save_config(&config_path, &cfg);
+        drop(lock);
+        match result {
+            Ok(outcome) => Some((cfg, id, outcome)),
+            Err(e) => {
+                eprintln!("SaveVault ({phase}): {e:#}");
+                None
+            }
+        }
+    };
+
+    let before = sync_one("before launch", false);
+    if let Some((_, _, outcome)) = &before
+        && !outcome.conflicts.is_empty()
+    {
+        eprintln!(
+            "SaveVault: this PC and the cloud both have new saves for this game. Nothing was overwritten; open SaveVault to choose."
+        );
+    }
+
+    let status = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .status()
+        .with_context(|| format!("Failed to start '{}'", command[0]))?;
+    // Some launchers hand over to the real game and return at once; wait for the game itself.
+    if let Some((cfg, id, _)) = &before {
+        wait_for_game_exit(cfg, id, Duration::from_secs(20));
+    }
+
+    let after = sync_one("after play", true);
+    let attention = [&before, &after]
+        .into_iter()
+        .flatten()
+        .any(|(_, _, outcome)| needs_attention(outcome));
+    if json_output() {
+        print_json(&serde_json::json!({
+            "game_exit_code": status.code(),
+            "needs_attention": attention,
+            "before": before.as_ref().map(|(_, _, o)| o),
+            "after": after.as_ref().map(|(_, _, o)| o),
+        }));
+    }
+    Ok(match status.code() {
+        Some(0) | None if attention => EXIT_NEEDS_ATTENTION,
+        Some(code) => code,
+        None => 1,
+    })
 }
 
 fn run_reinstate(source: Option<&str>) -> Result<()> {
@@ -344,38 +689,56 @@ fn run_cli(args: &[String]) -> Result<bool> {
     let Some(flag) = args.first().map(String::as_str) else {
         return Ok(false);
     };
+    // Held for the whole command by everything that writes the config or the repository.
+    // (`--sync*` and `--wrap` take it themselves, the latter only around its two syncs.)
+    let _lock = match flag {
+        "--scan" | "--protect" | "--restore" | "--new-profile" | "--switch-profile" | "--reinstate"
+        | "--pull" | "--import-ludusavi" | "--compact-history" => Some(job_lock()?),
+        _ => None,
+    };
     match flag {
+        "--wrap" => std::process::exit(run_wrap(args)?),
+        "--import-ludusavi" => run_import_ludusavi(args)?,
+        "--compact-history" => {
+            let days: u32 = arg(args, 1, "number of days to keep")?
+                .parse()
+                .context("--compact-history needs a whole number of days, for example 90")?;
+            let (config_path, mut cfg) = load()?;
+            let use_remote = cfg.sync_enabled;
+            let result = save_game_manager::sync_engine::compact_snapshot_history(&mut cfg, days, use_remote);
+            save_config(&config_path, &cfg)?;
+            let summary = result?;
+            if json_output() {
+                print_json(&serde_json::json!({ "compacted": summary }));
+            } else {
+                match &summary {
+                    None => println!("Nothing to compact: no unlabelled snapshots are older than {days} days."),
+                    Some(s) => {
+                        println!(
+                            "Folded {} old snapshot(s); {} remain. Repository: {} KB -> {} KB.",
+                            s.removed_snapshots,
+                            s.kept_snapshots,
+                            s.repository_bytes_before / 1024,
+                            s.repository_bytes_after / 1024
+                        );
+                        println!("A full copy of the old history is in {}", s.backup_file.display());
+                        println!("(restore it with `git clone <that file>`; delete it to free the space).");
+                        match (s.uploaded, &s.upload_error) {
+                            (Some(true), _) => println!("The cloud copy was replaced. Other PCs follow on their next sync."),
+                            (Some(false), Some(err)) => println!("Uploading failed and will be retried on the next sync: {err}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if summary.is_some_and(|s| s.uploaded == Some(false)) {
+                std::process::exit(EXIT_NEEDS_ATTENTION);
+            }
+        }
         "-h" | "--help" => print_help(),
         "-V" | "--version" => println!("SaveVault {}", env!("CARGO_PKG_VERSION")),
-        "--minimized" | "--overlay" => return Ok(false),
-        "--toggle-overlay" => {
-            save_game_manager::overlay::toggle_overlay_command()?;
-        }
-        "--enable-overlay" => {
-            let (config_path, mut cfg) = load()?;
-            if let Some(raw_hotkey) = args.get(1) {
-                let normalized = save_game_manager::overlay::normalize_overlay_hotkey(raw_hotkey)
-                    .with_context(|| {
-                        format!(
-                            "Invalid hotkey '{raw_hotkey}'. Examples: LAlt+LShift+S, LCtrl+F10, Super+Grave"
-                        )
-                    })?;
-                cfg.overlay_hotkey = normalized;
-            }
-            cfg.overlay_enabled = true;
-            save_config(&config_path, &cfg)?;
-            let status =
-                save_game_manager::overlay::sync_os_overlay_hotkey(true, &cfg.overlay_hotkey)?;
-            println!("{}", status.message);
-        }
-        "--disable-overlay" => {
-            let (config_path, mut cfg) = load()?;
-            cfg.overlay_enabled = false;
-            save_config(&config_path, &cfg)?;
-            let status =
-                save_game_manager::overlay::sync_os_overlay_hotkey(false, &cfg.overlay_hotkey)?;
-            println!("{}", status.message);
-        }
+        "--minimized" => return Ok(false),
+        "--print-udev-rule" => print!("{}", save_game_manager::kbm::UDEV_RULE),
         "--status" => print_status()?,
         "--scan" => run_scan(false)?,
         "--detect" => run_scan(true)?,
@@ -389,12 +752,10 @@ fn run_cli(args: &[String]) -> Result<bool> {
                 let matches = g.id.to_lowercase().contains(&needle)
                     || g.name.to_lowercase().contains(&needle)
                     || g.provider.slug() == needle;
-                if matches {
-                    if !cfg.games.iter().any(|e| e.id == g.id) {
-                        cfg.ignored_game_ids.retain(|id| id != &g.id);
-                        added.push(g.id.clone());
-                        cfg.games.push(g);
-                    }
+                if matches && !cfg.games.iter().any(|e| e.id == g.id) {
+                    cfg.ignored_game_ids.retain(|id| id != &g.id);
+                    added.push(g.id.clone());
+                    cfg.games.push(g);
                 }
             }
             save_config(&config_path, &cfg)?;
@@ -405,7 +766,7 @@ fn run_cli(args: &[String]) -> Result<bool> {
             let (config_path, cfg) = load()?;
             let id = find_game_id(&cfg, needle)?;
             let game = cfg.games.iter().find(|g| g.id == id).context("game vanished")?;
-            let pid = save_game_manager::retroarch::launch_retroarch_game(&config_path, &cfg, game)?;
+            let pid = save_game_manager::retroarch::launch_retroarch_game(&config_path, &cfg, game, false)?;
             println!("Launched {} in RetroArch (PID {pid}).", game.name);
         }
         "--update-db" => match update_database(&default_db_dir(), true)? {
@@ -443,6 +804,14 @@ fn run_cli(args: &[String]) -> Result<bool> {
             let (_, cfg) = load()?;
             let id = find_game_id(&cfg, arg(args, 1, "game")?)?;
             let game = cfg.games.iter().find(|g| g.id == id).context("game vanished")?;
+            if json_output() {
+                print_json(&serde_json::json!({
+                    "game": game.id,
+                    "profile": game.active_profile,
+                    "snapshots": list_snapshots(&cfg, &id, &game.active_profile, 100)?,
+                }));
+                return Ok(true);
+            }
             println!("{} - profile \"{}\"", game.name, game.profile_name(&game.active_profile));
             for c in list_snapshots(&cfg, &id, &game.active_profile, 100)? {
                 println!(
@@ -459,10 +828,37 @@ fn run_cli(args: &[String]) -> Result<bool> {
             let (config_path, mut cfg) = load()?;
             let id = find_game_id(&cfg, arg(args, 1, "game")?)?;
             let snapshot = arg(args, 2, "snapshot id")?.to_string();
+            let force = args.iter().any(|a| a == "--force");
+            let running = running_games(&probes_for(&cfg.games), &ProcessLister::new().cmdlines());
+            if running.contains(&id) && !force {
+                bail!("That game is running. Close it first (the game would overwrite the restored saves), or pass --force.");
+            }
+            let preview = save_game_manager::sync_engine::preview_restore(&cfg, &id, &snapshot)?;
+            if !json_output() {
+                println!(
+                    "Restoring: {} file(s) replaced, {} brought back, {} removed.",
+                    preview.will_replace.len(),
+                    preview.will_add.len(),
+                    preview.will_remove.len()
+                );
+                for f in preview.will_remove.iter().take(20) {
+                    println!("  removes  {f}");
+                }
+            }
             let use_remote = cfg.sync_enabled;
             let n = rollback_game_to_commit(&mut cfg, &id, &snapshot, use_remote);
             save_config(&config_path, &cfg)?;
-            println!("Restored {} file(s). The previous files are in the safety backups folder.", n?);
+            let n = n?;
+            if json_output() {
+                print_json(&serde_json::json!({
+                    "restored_files": n,
+                    "replaced": preview.will_replace,
+                    "added": preview.will_add,
+                    "removed": preview.will_remove,
+                }));
+            } else {
+                println!("Restored {n} file(s). The previous files are in the safety backups folder.");
+            }
         }
         "--profiles" => {
             let (_, cfg) = load()?;
@@ -528,14 +924,16 @@ fn main() -> Result<()> {
             default_hook(info);
         }));
     }
+    let mut args = args;
+    if let Some(pos) = args.iter().position(|a| a == "--json")
+        && args.iter().position(|a| a == "--").is_none_or(|sep| pos < sep)
+    {
+        args.remove(pos);
+        JSON_OUTPUT.store(true, Ordering::Relaxed);
+    }
     if run_cli(&args)? {
         return Ok(());
     }
-    let first = args.first().map(String::as_str);
-    if first == Some("--overlay") {
-        save_game_manager::app::run_overlay()
-    } else {
-        let minimized = first == Some("--minimized");
-        save_game_manager::app::run(minimized)
-    }
+    let minimized = args.first().map(String::as_str) == Some("--minimized");
+    save_game_manager::app::run(minimized)
 }

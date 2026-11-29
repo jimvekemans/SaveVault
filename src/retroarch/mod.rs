@@ -13,8 +13,9 @@ pub use cfg::{
     resolve_core_for_rom_with_root,
 };
 pub use launch::{
-    ensure_mkb_bridge_running, find_mkb_bridge_binary, is_retroarch_executable_name,
-    launch_retroarch_game, split_command_words,
+    BridgeSetup, check_bridge_setup, ensure_mkb_bridge_running, find_mkb_bridge_binary,
+    is_retroarch_executable_name, launch_retroarch_game, parse_bridge_check, split_command_words,
+    udev_install_commands,
 };
 pub use registry::{
     KBM_PROFILES_FILENAME, KbmGameProfileEntry, KbmProfileRegistry, build_kbm_registry,
@@ -205,6 +206,174 @@ mod tests {
         fs::remove_file(&cfg_file).unwrap();
         assert!(apply_kbm_profile_to_retroarch(&game).unwrap().is_none());
         assert!(!cfg_file.exists());
+    }
+
+    fn kbm_test_game(ra: &std::path::Path, profile: KbmProfile) -> GameEntry {
+        GameEntry {
+            id: "retroarch:testgame".into(),
+            name: "TestGame".into(),
+            game_slug: "testgame".into(),
+            provider: Provider::RetroArch,
+            library_root: Some(ra.to_path_buf()),
+            save_dir: ra.join("saves/ParaLLEl PS2"),
+            retroarch: Some(RetroArchGameMeta {
+                rom_path: ra.join("ROMs/ps2/TestGame.iso"),
+                core_path: PathBuf::from("/usr/lib/libretro/pcsx2_libretro.so"),
+                core_name: "ParaLLEl PS2".into(),
+                kbm_enabled: true,
+                kbm_profile: profile,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn count_key(cfg: &str, key: &str) -> usize {
+        cfg.lines()
+            .filter(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+            .count()
+    }
+
+    #[test]
+    fn default_override_binds_the_stick_and_keeps_every_key_native() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let cfg_file = ra.join("config/ParaLLEl PS2/TestGame.cfg");
+        let game = kbm_test_game(&ra, KbmProfile::default());
+
+        apply_kbm_profile_to_retroarch(&game).unwrap();
+        let out = fs::read_to_string(&cfg_file).unwrap();
+
+        // The virtual pad is preferred on port 1 and its right stick is bound explicitly, so
+        // no autoconfig file has to exist on the user's machine.
+        assert!(out.contains("input_player1_reserved_device = \"5356:0001 SaveVault Mouse Look\""));
+        assert!(out.contains("input_player1_device_reservation_type = \"1\""));
+        assert!(out.contains("input_player1_r_x_plus_axis = \"+2\""));
+        assert!(out.contains("input_player1_r_y_minus_axis = \"-3\""));
+        // Keys, mouse buttons and hotkeys are plain RetroArch bindings.
+        assert!(out.contains("input_player1_l_y_minus = \"w\""));
+        assert!(out.contains("input_player1_r_mbtn = \"1\""));
+        assert!(out.contains("input_exit_emulator = \"escape\""));
+        assert!(!out.contains("_btn = \"12\""), "no hotkey may go through the pad by default");
+        assert!(!KbmProfile::default().has_combo_hotkeys());
+
+        // Re-applying an unchanged profile leaves the file byte-for-byte alone.
+        apply_kbm_profile_to_retroarch(&game).unwrap();
+        assert_eq!(fs::read_to_string(&cfg_file).unwrap(), out);
+    }
+
+    #[test]
+    fn override_survives_retroarch_dropping_its_comment_fence() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let cfg_file = ra.join("config/ParaLLEl PS2/TestGame.cfg");
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        fs::write(&cfg_file, "video_driver = \"vulkan\"\n").unwrap();
+        let mut game = kbm_test_game(&ra, KbmProfile::default());
+        apply_kbm_profile_to_retroarch(&game).unwrap();
+
+        // RetroArch re-saves overrides without comments: the fence is gone, the settings stay.
+        let unfenced: String = fs::read_to_string(&cfg_file)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&cfg_file, &unfenced).unwrap();
+
+        // Changing a binding must replace the stale line, not add a second one.
+        game.retroarch
+            .as_mut()
+            .unwrap()
+            .kbm_profile
+            .set_binding(KbmAction::CrossB, 0, "T".to_string());
+        apply_kbm_profile_to_retroarch(&game).unwrap();
+        let reapplied = fs::read_to_string(&cfg_file).unwrap();
+        assert_eq!(count_key(&reapplied, "input_player1_b"), 1);
+        assert!(reapplied.contains("input_player1_b = \"t\""));
+        assert_eq!(count_key(&reapplied, "input_player1_r_x_plus_axis"), 1);
+        assert!(reapplied.contains("video_driver = \"vulkan\""));
+
+        // Lose the fence again, then disable: exactly SaveVault's lines go, the user's stay.
+        let unfenced: String = reapplied
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&cfg_file, format!("{unfenced}input_player1_turbo = \"h\"\n")).unwrap();
+        game.retroarch.as_mut().unwrap().kbm_enabled = false;
+        apply_kbm_profile_to_retroarch(&game).unwrap();
+        let after = fs::read_to_string(&cfg_file).unwrap();
+        assert!(after.contains("video_driver = \"vulkan\""));
+        assert!(after.contains("input_player1_turbo = \"h\""));
+        assert!(!after.contains("input_player1_b ="));
+        assert!(!after.contains("reserved_device"));
+        assert!(!after.contains("_axis"));
+    }
+
+    #[test]
+    fn upgrading_keeps_combo_users_working_and_new_defaults_capture_free() {
+        use crate::kbm::keys::{default_kbm_hotkeys, legacy_combo_default_hotkeys};
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+
+        let mut old = crate::config::default_config();
+        old.schema_version = 2;
+        old.local_repo_path = tmp.path().join("repo");
+        old.default_kbm_profile.hotkeys = legacy_combo_default_hotkeys();
+        let mut combo_user = kbm_test_game(tmp.path(), KbmProfile::default());
+        combo_user.retroarch.as_mut().unwrap().kbm_profile.hotkeys = legacy_combo_default_hotkeys();
+        let mut plain_user = kbm_test_game(tmp.path(), KbmProfile::default());
+        plain_user.id = "retroarch:plain".into();
+        old.games = vec![combo_user, plain_user];
+        // Written as raw JSON so loading goes through the real migration path.
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+
+        let cfg = crate::config::load_config(&path).unwrap();
+        assert_eq!(cfg.schema_version, crate::models::CONFIG_SCHEMA_VERSION);
+        // A game that relied on combos keeps them (and so keeps keyboard capture)...
+        let combo = cfg.games[0].retroarch.as_ref().unwrap();
+        assert!(combo.kbm_profile.capture_keyboard);
+        assert!(combo.kbm_profile.has_combo_hotkeys());
+        // ...a game without combos is not opted in...
+        assert!(!cfg.games[1].retroarch.as_ref().unwrap().kbm_profile.capture_keyboard);
+        // ...and an untouched default template stops asking for the keyboard.
+        assert_eq!(cfg.default_kbm_profile.hotkeys, default_kbm_hotkeys());
+        assert!(!cfg.default_kbm_profile.capture_keyboard);
+    }
+
+    #[test]
+    fn bridge_check_report_is_turned_into_plain_setup_states() {
+        assert_eq!(
+            parse_bridge_check("uinput=ok\nmice_readable=2\nmice_denied=0\nkeyboards_readable=0\nready=true\n"),
+            BridgeSetup::Ready { keyboards_readable: false }
+        );
+        assert_eq!(
+            parse_bridge_check("uinput=ok\nmice_readable=1\nkeyboards_readable=3\n"),
+            BridgeSetup::Ready { keyboards_readable: true }
+        );
+        assert!(matches!(
+            parse_bridge_check("uinput=error: Permission denied (os error 13)\nmice_readable=1\n"),
+            BridgeSetup::NeedsSetup(msg) if msg.contains("Permission denied")
+        ));
+        assert!(matches!(
+            parse_bridge_check("uinput=ok\nmice_readable=0\nmice_denied=2\n"),
+            BridgeSetup::NeedsSetup(msg) if msg.contains("mouse motion")
+        ));
+        assert!(matches!(parse_bridge_check(""), BridgeSetup::Unavailable(_)));
+    }
+
+    #[test]
+    fn shipped_udev_rule_never_grants_keyboards_by_default() {
+        let active: Vec<&str> = crate::kbm::UDEV_RULE
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(active.len(), 2, "only uinput and mice are granted: {active:?}");
+        assert!(active[0].contains("KERNEL==\"uinput\""));
+        assert!(active[1].contains("ENV{ID_INPUT_MOUSE}==\"1\""));
+        assert!(active[1].contains("ENV{ID_INPUT_KEYBOARD}!=\"1\""));
     }
 
     #[test]

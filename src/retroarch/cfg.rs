@@ -2,8 +2,9 @@
 //! `.cfg` / `.opt` override management.
 
 use crate::config::write_private_atomic;
-use crate::kbm::keys::{KbmAction, RetroArchHotkey, binding_to_retroarch_cfg};
+use crate::kbm::keys::{KbmAction, KbmProfile, RetroArchHotkey, binding_to_retroarch_cfg};
 use crate::kbm::mapping::hotkey_virtual_btn_index;
+use crate::kbm::{VIRTUAL_DEVICE_NAME, VIRTUAL_PRODUCT_ID, VIRTUAL_VENDOR_ID};
 use crate::models::{GameEntry, Platform};
 use anyhow::{Context, Result};
 use std::fs;
@@ -552,10 +553,154 @@ fn sync_opt_axis_scale(opt_path: &Path, force_100: bool) -> Result<()> {
     Ok(())
 }
 
+/// How RetroArch's `udev`/`sdl2` joypad drivers number the virtual pad's right stick: axes are
+/// indexed in `ABS_*` order and the pad exposes `ABS_X`, `ABS_Y`, `ABS_RX`, `ABS_RY`.
+const RIGHT_STICK_AXIS_BINDS: [(&str, &str); 4] = [
+    ("input_player1_r_x_plus_axis", "+2"),
+    ("input_player1_r_x_minus_axis", "-2"),
+    ("input_player1_r_y_plus_axis", "+3"),
+    ("input_player1_r_y_minus_axis", "-3"),
+];
+
+/// RetroArch hotkeys SaveVault does not manage but whose default keys collide with common
+/// in-game bindings (R, K, M, N, ...); unbound while the KBM override is active.
+const COLLIDING_DEFAULT_HOTKEYS: [&str; 11] = [
+    "input_frame_advance",
+    "input_rewind",
+    "input_shader_next",
+    "input_shader_prev",
+    "input_shader_toggle",
+    "input_cheat_index_plus",
+    "input_cheat_index_minus",
+    "input_cheat_toggle",
+    "input_desktop_menu_toggle",
+    "input_netplay_game_watch",
+    "input_netplay_player_chat",
+];
+
+/// First plain keyboard key and first mouse button among `bindings` (RetroArch accepts one of
+/// each per function). Multi-key combos are skipped: RetroArch cannot bind them natively.
+fn native_key_and_mouse(bindings: Option<&Vec<String>>) -> (Option<&'static str>, Option<&'static str>) {
+    let mut key = None;
+    let mut mouse = None;
+    for binding in bindings.into_iter().flatten() {
+        if binding.contains('+') {
+            continue;
+        }
+        if let (is_mouse, Some(mapped)) = binding_to_retroarch_cfg(binding) {
+            if is_mouse {
+                mouse.get_or_insert(mapped);
+            } else {
+                key.get_or_insert(mapped);
+            }
+        }
+    }
+    (key, mouse)
+}
+
+/// The `(key, value)` settings SaveVault writes inside its fenced block for `profile`.
+fn override_settings(profile: &KbmProfile) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut set = |key: &str, value: &str| out.push((key.to_string(), value.to_string()));
+
+    set(
+        "input_auto_mouse_grab",
+        if profile.auto_mouse_grab { "true" } else { "false" },
+    );
+    set("input_player1_analog_dpad_mode", "0");
+    set("menu_disable_right_analog", "true");
+
+    // Mouse look: prefer the bridge's virtual pad on port 1 (RetroArch 1.17+; older versions
+    // ignore these two keys) and bind its right stick explicitly, so no autoconfig file is needed.
+    set("input_player1_device_reservation_type", "1");
+    set(
+        "input_player1_reserved_device",
+        &format!("{VIRTUAL_VENDOR_ID:04x}:{VIRTUAL_PRODUCT_ID:04x} {VIRTUAL_DEVICE_NAME}"),
+    );
+    for (key, axis) in RIGHT_STICK_AXIS_BINDS {
+        set(key, axis);
+    }
+
+    // In-game actions are always native RetroArch keyboard / mouse-button bindings.
+    for &action in KbmAction::all() {
+        let name = format!("input_player1_{}", action_retroarch_cfg_suffix(action));
+        let (key, mouse) = native_key_and_mouse(profile.bindings.get(&action));
+        set(&name, key.unwrap_or("nul"));
+        if let Some(mouse) = mouse {
+            set(&format!("{name}_mbtn"), mouse);
+        }
+    }
+
+    set("input_enable_hotkey", "nul");
+    if profile.capture_keyboard {
+        // Opt-in: the bridge resolves hotkeys (including multi-key combos) and presses virtual
+        // pad buttons 12..27; the raw keys are unbound so nothing fires twice.
+        set("input_enable_hotkey_btn", "nul");
+        for &hk in RetroArchHotkey::all() {
+            let name = hotkey_retroarch_cfg_key(hk);
+            set(name, "nul");
+            set(&format!("{name}_btn"), &hotkey_virtual_btn_index(hk).to_string());
+        }
+    } else {
+        // Default: hotkeys are plain RetroArch key bindings; the bridge never sees the keyboard.
+        for &hk in RetroArchHotkey::all() {
+            let name = hotkey_retroarch_cfg_key(hk);
+            let (key, mouse) = native_key_and_mouse(profile.hotkeys.get(&hk));
+            set(name, key.unwrap_or("nul"));
+            if let Some(mouse) = mouse {
+                set(&format!("{name}_mbtn"), mouse);
+            }
+        }
+    }
+    for name in COLLIDING_DEFAULT_HOTKEYS {
+        set(name, "nul");
+    }
+    out
+}
+
+fn cfg_line_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    trimmed.split_once('=').map(|(key, _)| key.trim())
+}
+
+fn cfg_line_pair(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.trim().split_once('=')?;
+    Some((key.trim(), unquote_cfg_val(value.trim())))
+}
+
+/// Every key SaveVault may write for any profile, in either hotkey mode.
+fn managed_keys() -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    for capture_keyboard in [false, true] {
+        let profile = KbmProfile {
+            capture_keyboard,
+            ..KbmProfile::default()
+        };
+        keys.extend(override_settings(&profile).into_iter().map(|(k, _)| k));
+    }
+    // `_mbtn` lines are only written when bound; they are still ours to replace.
+    for &action in KbmAction::all() {
+        keys.insert(format!("input_player1_{}_mbtn", action_retroarch_cfg_suffix(action)));
+    }
+    for &hk in RetroArchHotkey::all() {
+        let name = hotkey_retroarch_cfg_key(hk);
+        keys.insert(format!("{name}_mbtn"));
+        keys.insert(format!("{name}_btn"));
+    }
+    keys
+}
+
 /// Atomically updates or removes SaveVault's fenced KBM override section in `<stem>.cfg` and
 /// manages `pcsx2_axis_scale1` reversibly in sibling `<stem>.opt` files.
 ///
-/// User lines outside SaveVault's `# --- BEGIN SAVEVAULT KBM OVERRIDE ---` block are always kept.
+/// User lines outside SaveVault's `# --- BEGIN SAVEVAULT KBM OVERRIDE ---` block are kept, except
+/// that while KBM is enabled SaveVault owns the keys it writes (a stale copy elsewhere in the
+/// file would shadow the block). RetroArch drops comments when it re-saves an override from its
+/// own menu, which removes the fence; the block is then recognised by its contents instead, so
+/// re-applying never duplicates it and disabling still removes exactly the lines SaveVault wrote.
 /// Disabling KBM never creates an empty `.cfg` file.
 pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf>> {
     let Some(meta) = game.retroarch.as_ref() else {
@@ -569,13 +714,37 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
     sync_opt_axis_scale(&cfg_path.with_extension("opt"), force_opt_100)?;
 
     let existing = fs::read_to_string(&cfg_path).ok();
+    let settings = override_settings(&meta.kbm_profile);
 
     if !meta.kbm_enabled {
         let Some(raw) = existing else {
             return Ok(None);
         };
-        let remaining = strip_savevault_override_block(&raw);
-        if remaining.is_empty() {
+        let had_fence = raw.lines().any(|l| l.trim() == BEGIN_OVERRIDE_MARKER);
+        let mut remaining = strip_savevault_override_block(&raw);
+        if !had_fence {
+            // Fence lost: drop only lines identical to what SaveVault would have written.
+            let ours: std::collections::BTreeSet<(String, String)> = [false, true]
+                .into_iter()
+                .flat_map(|capture_keyboard| {
+                    override_settings(&KbmProfile {
+                        capture_keyboard,
+                        ..meta.kbm_profile.clone()
+                    })
+                })
+                .collect();
+            remaining.retain(|line| {
+                cfg_line_pair(line)
+                    .is_none_or(|(k, v)| !ours.contains(&(k.to_string(), v.to_string())))
+            });
+        }
+        while remaining.last().is_some_and(|l| l.trim().is_empty()) {
+            remaining.pop();
+        }
+        if remaining == raw.lines().collect::<Vec<_>>() {
+            return Ok(Some(cfg_path));
+        }
+        if remaining.iter().all(|l| l.trim().is_empty()) {
             let _ = fs::remove_file(&cfg_path);
             return Ok(None);
         }
@@ -590,78 +759,29 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
             .with_context(|| format!("Failed to create RetroArch override dir {}", parent.display()))?;
     }
 
-    let mut out = existing
+    let managed = managed_keys();
+    let mut out: Vec<String> = existing
         .as_deref()
         .map(strip_savevault_override_block)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|line| cfg_line_key(line).is_none_or(|key| !managed.contains(key)))
+        .collect();
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
     if !out.is_empty() {
         out.push(String::new());
     }
 
-    let p = &meta.kbm_profile;
     out.push(BEGIN_OVERRIDE_MARKER.to_string());
-    out.push(format!(
-        "input_auto_mouse_grab = \"{}\"",
-        if p.auto_mouse_grab { "true" } else { "false" }
-    ));
-    out.push("input_player1_analog_dpad_mode = \"0\"".to_string());
-    out.push("menu_disable_right_analog = \"true\"".to_string());
-
-    for &action in KbmAction::all() {
-        let suffix = action_retroarch_cfg_suffix(action);
-        let mut key_val: Option<&'static str> = None;
-        let mut mbtn_val: Option<&'static str> = None;
-        if let Some(list) = p.bindings.get(&action) {
-            for b in list {
-                if b.contains('+') {
-                    continue;
-                }
-                let (is_mbtn, mapped) = binding_to_retroarch_cfg(b);
-                if let Some(m) = mapped {
-                    if is_mbtn && mbtn_val.is_none() {
-                        mbtn_val = Some(m);
-                    } else if !is_mbtn && key_val.is_none() {
-                        key_val = Some(m);
-                    }
-                }
-            }
-        }
-        if let Some(kv) = key_val {
-            out.push(format!("input_player1_{suffix} = \"{kv}\""));
-        } else {
-            out.push(format!("input_player1_{suffix} = \"nul\""));
-        }
-        if let Some(mv) = mbtn_val {
-            out.push(format!("input_player1_{suffix}_mbtn = \"{mv}\""));
-        }
-    }
-
-    out.push("input_enable_hotkey = \"nul\"".to_string());
-    out.push("input_enable_hotkey_btn = \"nul\"".to_string());
-    for &hk in RetroArchHotkey::all() {
-        let key_name = hotkey_retroarch_cfg_key(hk);
-        out.push(format!("{key_name} = \"nul\""));
-        out.push(format!("{key_name}_btn = \"{}\"", hotkey_virtual_btn_index(hk)));
-    }
-    for k in [
-        "input_frame_advance",
-        "input_rewind",
-        "input_shader_next",
-        "input_shader_prev",
-        "input_shader_toggle",
-        "input_cheat_index_plus",
-        "input_cheat_index_minus",
-        "input_cheat_toggle",
-        "input_desktop_menu_toggle",
-        "input_netplay_game_watch",
-        "input_netplay_player_chat",
-    ] {
-        out.push(format!("{k} = \"nul\""));
-    }
+    out.extend(settings.iter().map(|(key, value)| format!("{key} = \"{value}\"")));
     out.push(END_OVERRIDE_MARKER.to_string());
 
     let rendered = format!("{}\n", out.join("\n"));
-    write_private_atomic(&cfg_path, rendered.as_bytes())
-        .with_context(|| format!("Failed to write {}", cfg_path.display()))?;
+    if existing.as_deref() != Some(rendered.as_str()) {
+        write_private_atomic(&cfg_path, rendered.as_bytes())
+            .with_context(|| format!("Failed to write {}", cfg_path.display()))?;
+    }
     Ok(Some(cfg_path))
 }

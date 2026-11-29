@@ -6,6 +6,16 @@
 pub mod keys;
 pub mod mapping;
 
+/// Name of the virtual right-stick device created by `retroarch-mkb-bridge`.
+pub const VIRTUAL_DEVICE_NAME: &str = "SaveVault Mouse Look";
+/// Identity on `BUS_VIRTUAL`. These are not USB ids and deliberately match no real controller.
+pub const VIRTUAL_VENDOR_ID: u16 = 0x5356;
+pub const VIRTUAL_PRODUCT_ID: u16 = 0x0001;
+/// The udev rule users install once so the bridge may create its pad and read mouse motion.
+pub const UDEV_RULE: &str = include_str!("../../assets/69-savevault-uinput.rules");
+/// File name the udev rule is installed under in `/etc/udev/rules.d/`.
+pub const UDEV_RULE_FILE: &str = "69-savevault-uinput.rules";
+
 #[cfg(test)]
 mod tests {
     use super::keys::*;
@@ -136,6 +146,70 @@ mod tests {
         let (rx2, ry2) = inv.compute_right_stick(12.0, -4.0);
         assert_eq!(rx2, rx);
         assert_eq!(ry2, -ry);
+    }
+
+    #[test]
+    fn mapper_comes_to_rest_and_late_ticks_do_not_read_as_speed_spikes() {
+        for overhaul in [true, false] {
+            let p = KbmProfile {
+                aiming_overhaul_enabled: overhaul,
+                aiming_preset_id: Some("black_ps2".to_string()),
+                ..Default::default()
+            };
+            let mut st = MouseLookState::from_profile_for_game(&p, "Black (Europe)");
+            for _ in 0..20 {
+                st.compute_right_stick(20.0, 5.0);
+            }
+            assert!(!st.is_at_rest(), "moving mapper must keep ticking (overhaul={overhaul})");
+
+            // Feeding zeros must settle within a bounded time, after which more zero ticks
+            // change nothing: that is what lets the bridge sleep while the mouse is still.
+            let mut settled_after = None;
+            for tick in 0..2000 {
+                st.compute_right_stick(0.0, 0.0);
+                if st.is_at_rest() {
+                    settled_after = Some(tick);
+                    break;
+                }
+            }
+            assert!(settled_after.is_some(), "never came to rest (overhaul={overhaul})");
+            assert_eq!(st.compute_right_stick(0.0, 0.0), (0, 0));
+            assert!(st.is_at_rest());
+        }
+
+        // An on-time tick is passed through untouched (calibration is preserved) ...
+        let p = KbmProfile::default();
+        let mut on_time = MouseLookState::from_profile(&p);
+        let mut plain = MouseLookState::from_profile(&p);
+        assert_eq!(
+            on_time.compute_right_stick_timed(12.0, -4.0, NOMINAL_TICK_SECS),
+            plain.compute_right_stick(12.0, -4.0)
+        );
+        // ... while a tick that ran twice as long with twice the counts is the same hand speed.
+        let mut late = MouseLookState::from_profile(&p);
+        let mut reference = MouseLookState::from_profile(&p);
+        assert_eq!(
+            late.compute_right_stick_timed(24.0, -8.0, NOMINAL_TICK_SECS * 2.0),
+            reference.compute_right_stick(12.0, -4.0)
+        );
+    }
+
+    #[test]
+    fn hotkey_only_resolver_never_emits_in_game_actions() {
+        let mut p = KbmProfile::default();
+        p.set_hotkey(RetroArchHotkey::FastForwardToggle, 0, "LAlt+F".to_string());
+        let mut resolver = ComboResolver::from_profile_hotkeys(&p);
+        let lalt = binding_to_evdev_code("LAlt").unwrap();
+        let f_key = binding_to_evdev_code("F").unwrap();
+        let w_key = binding_to_evdev_code("W").unwrap();
+
+        // F and W are in-game actions: RetroArch binds them natively, the bridge stays out.
+        let state = resolver.resolve(&[f_key, w_key].into_iter().collect());
+        assert!(state.buttons.iter().all(|b| !b));
+        assert_eq!((state.lx, state.ly), (0, 0));
+
+        let state = resolver.resolve(&[lalt, f_key].into_iter().collect());
+        assert!(state.buttons[13]);
     }
 
     #[test]

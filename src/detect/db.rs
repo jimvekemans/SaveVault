@@ -20,7 +20,7 @@ use std::time::Duration;
 
 /// Upstream location of the manifest.
 pub const MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
+    "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml";
 const USER_AGENT: &str = concat!("savevault/", env!("CARGO_PKG_VERSION"));
 const MAX_MANIFEST_BYTES: u64 = 96 * 1024 * 1024;
 const INDEX_FILE: &str = "save_locations.json.gz";
@@ -67,7 +67,11 @@ pub struct DbGame {
     pub install_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default)]
     pub files: Vec<DbFile>,
+    /// Windows registry keys holding saves (`HKEY_CURRENT_USER/Software/...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry: Vec<String>,
 }
 
 /// Bookkeeping stored next to the index.
@@ -83,7 +87,13 @@ pub struct DbMeta {
     pub game_count: usize,
     #[serde(default)]
     pub source_url: String,
+    /// Bumped when the index gains fields, so an older cached index is rebuilt once.
+    #[serde(default)]
+    pub index_version: u32,
 }
+
+/// Version of the index layout written by this build (1 = registry keys are kept).
+const INDEX_VERSION: u32 = 1;
 
 /// In-memory database with lookup indexes.
 #[derive(Debug, Clone, Default)]
@@ -95,7 +105,15 @@ pub struct SaveDb {
     by_name: HashMap<String, usize>,
     by_lutris: HashMap<String, usize>,
     by_install_dir: HashMap<String, Vec<usize>>,
+    /// Normalised titles (and aliases) with the game they belong to, for fuzzy matching.
+    normalized: Vec<(String, usize)>,
 }
+
+/// How alike two normalised titles must be for a fuzzy match. High on purpose: a wrong match
+/// would point SaveVault at another game's save folder.
+const FUZZY_THRESHOLD: f64 = 0.94;
+/// The runner-up must be clearly worse, or the match is ambiguous and dropped.
+const FUZZY_MARGIN: f64 = 0.02;
 
 /// Outcome of `update_database`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +167,8 @@ struct RawGame {
     #[serde(default)]
     files: BTreeMap<String, Option<RawFile>>,
     #[serde(default)]
+    registry: BTreeMap<String, serde::de::IgnoredAny>,
+    #[serde(default)]
     steam: Option<RawId>,
     #[serde(default)]
     gog: Option<RawId>,
@@ -197,6 +217,11 @@ pub fn title_key_variants(name: &str) -> Vec<String> {
     ];
     let base = title_key(name);
     let mut out = vec![base.clone()];
+    // Ludusavi's normalisation handles editions and years this list does not know about.
+    let normalized = title_key(&super::title::normalize_title(name));
+    if !normalized.is_empty() && !out.contains(&normalized) {
+        out.push(normalized);
+    }
     let mut cur = base;
     loop {
         let mut stripped = false;
@@ -245,8 +270,10 @@ impl SaveDb {
                 db.by_lutris.insert(slug.to_lowercase(), idx);
             }
             db.by_name.entry(title_key(&g.title)).or_insert(idx);
+            db.normalized.push((super::title::normalize_title(&g.title), idx));
             for alias in &g.aliases {
                 db.by_name.entry(title_key(alias)).or_insert(idx);
+                db.normalized.push((super::title::normalize_title(alias), idx));
             }
             for dir in &g.install_dirs {
                 db.by_install_dir
@@ -272,16 +299,27 @@ impl SaveDb {
         let raw: BTreeMap<String, RawGame> =
             serde_norway::from_slice(yaml).context("Could not parse the save location manifest")?;
 
+        // An alias may point at another alias; follow the chain to the entry that has files.
+        let resolve = |start: &str| -> String {
+            let mut current = start;
+            for _ in 0..32 {
+                match raw.get(current).and_then(|g| g.alias.as_deref()) {
+                    Some(next) if next != current => current = next,
+                    _ => break,
+                }
+            }
+            current.to_string()
+        };
         let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
         for (title, game) in &raw {
             if let Some(target) = &game.alias {
-                aliases.entry(target.clone()).or_default().push(title.clone());
+                aliases.entry(resolve(target)).or_default().push(title.clone());
             }
         }
 
         let mut games = Vec::new();
         for (title, game) in raw {
-            if game.files.is_empty() {
+            if game.files.is_empty() && game.registry.is_empty() {
                 continue;
             }
             let files: Vec<DbFile> = game
@@ -315,6 +353,7 @@ impl SaveDb {
                 lutris: ids.lutris,
                 install_dirs: game.install_dir.into_keys().collect(),
                 files,
+                registry: game.registry.into_keys().collect(),
             });
         }
         if games.is_empty() {
@@ -354,6 +393,44 @@ impl SaveDb {
             .iter()
             .find_map(|k| self.by_name.get(k))
             .map(|&i| &self.games[i])
+    }
+
+    /// Finds the game whose title is almost, but not exactly, `name` (a typo, a missing
+    /// article, "II" against "2" is *not* close enough). Returns nothing when two different
+    /// games are about equally close.
+    pub fn by_title_fuzzy(&self, name: &str) -> Option<&DbGame> {
+        let wanted = super::title::normalize_title(name);
+        // Short titles are too easy to confuse ("Doom" / "Room").
+        if wanted.chars().count() < 6 {
+            return None;
+        }
+        let mut best: Option<(f64, usize)> = None;
+        let mut runner_up = 0.0f64;
+        for (title, idx) in &self.normalized {
+            let score = super::title::jaro_winkler(&wanted, title);
+            match best {
+                Some((top, top_idx)) if score > top => {
+                    if top_idx != *idx {
+                        runner_up = top;
+                    }
+                    best = Some((score, *idx));
+                }
+                Some((_, top_idx)) if top_idx != *idx && score > runner_up => runner_up = score,
+                None => best = Some((score, *idx)),
+                _ => {}
+            }
+        }
+        let (score, idx) = best?;
+        (score >= FUZZY_THRESHOLD && score - runner_up >= FUZZY_MARGIN).then(|| &self.games[idx])
+    }
+
+    /// The entry for `name` in a small manifest shipped with one game (a "secondary manifest"):
+    /// by title when it matches, otherwise the only entry there is.
+    pub fn entry_for_single_game(&self, name: &str) -> Option<&DbGame> {
+        self.by_title(name).or(match self.games.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        })
     }
 
     /// Looks a game up by its install folder name, only when that name is unambiguous.
@@ -423,7 +500,9 @@ pub fn update_database(dir: &Path, force: bool) -> Result<UpdateOutcome> {
 /// Same as [`update_database`] with an explicit source URL.
 pub fn update_database_from(dir: &Path, url: &str, force: bool) -> Result<UpdateOutcome> {
     let mut meta = read_meta(dir);
-    let have_index = dir.join(INDEX_FILE).is_file();
+    // An index written by an older build lacks newer fields: fetch it afresh once.
+    let outdated = meta.index_version < INDEX_VERSION;
+    let have_index = dir.join(INDEX_FILE).is_file() && !outdated;
 
     if !force
         && have_index
@@ -467,6 +546,7 @@ pub fn update_database_from(dir: &Path, url: &str, force: bool) -> Result<Update
     db.meta.fetched_at = Some(Utc::now());
     db.meta.checked_at = Some(Utc::now());
     db.meta.source_url = url.to_string();
+    db.meta.index_version = INDEX_VERSION;
     db.save_to_dir(dir)?;
     Ok(UpdateOutcome::Updated { games: db.len() })
 }
@@ -479,6 +559,7 @@ pub fn import_manifest_file(yaml_path: &Path, dir: &Path) -> Result<usize> {
     db.meta.fetched_at = Some(Utc::now());
     db.meta.checked_at = Some(Utc::now());
     db.meta.source_url = yaml_path.display().to_string();
+    db.meta.index_version = INDEX_VERSION;
     db.save_to_dir(dir)?;
     Ok(db.len())
 }

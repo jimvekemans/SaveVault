@@ -37,11 +37,19 @@ pub fn slugify_game_name(name: &str) -> String {
     while slug.ends_with('_') {
         slug.pop();
     }
-    if slug.is_empty() {
-        "unnamed_game".to_string()
-    } else {
-        slug
+    if !slug.is_empty() {
+        return slug;
     }
+    // A title with no ASCII letters or digits (many Japanese, Chinese, Korean and Cyrillic
+    // names) must still get a slug of its own: a shared "unnamed_game" would make every such
+    // game collide on the same id and the same folder in the repository.
+    if name.trim().is_empty() {
+        return "unnamed_game".to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(name.trim().to_lowercase().as_bytes());
+    let hex: String = digest.iter().take(5).map(|b| format!("{b:02x}")).collect();
+    format!("game_{hex}")
 }
 
 /// Returns platform-specific default game library paths for the requested provider.
@@ -79,6 +87,7 @@ pub fn default_library_paths(provider: Provider, platform: Platform, home: &Path
         (Provider::EpicGames, Platform::Windows) => vec![
             PathBuf::from(r"C:\Program Files\Epic Games"),
             PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"),
+            home.join("AppData/Local/com.epicgames.eglv2"),
         ],
         (Provider::EpicGames, Platform::MacOs) => vec![
             PathBuf::from("/Users/Shared/Epic Games"),
@@ -109,13 +118,28 @@ pub fn default_library_paths(provider: Provider, platform: Platform, home: &Path
         (Provider::RetroArch, Platform::MacOs) => vec![
             home.join("Library/Application Support/RetroArch"),
         ],
+        (Provider::Ea, Platform::Windows) => vec![
+            PathBuf::from(r"C:\Program Files\EA Games"),
+            PathBuf::from(r"C:\Program Files (x86)\Origin Games"),
+        ],
+        (Provider::Ubisoft, Platform::Windows) => {
+            vec![PathBuf::from(r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher")]
+        }
+        (Provider::Microsoft, Platform::Windows) => vec![PathBuf::from(r"C:\XboxGames")],
+        // On Linux and macOS these launchers only run inside Wine (found through Lutris,
+        // Bottles or Heroic); a folder can still be added by hand.
+        (Provider::Ea | Provider::Ubisoft | Provider::Microsoft, _) => Vec::new(),
         (Provider::RetroArch, Platform::Windows) => vec![
             PathBuf::from(r"C:\RetroArch-Win64"),
         ],
-        (Provider::Other, Platform::Linux) => vec![
-            home.join(".config/heroic/sideload_apps"),
-            home.join(".var/app/com.heroicgameslauncher.hgl/config/heroic/sideload_apps"),
-        ],
+        (Provider::Other, Platform::Linux) => {
+            let mut paths = vec![
+                home.join(".config/heroic/sideload_apps"),
+                home.join(".var/app/com.heroicgameslauncher.hgl/config/heroic/sideload_apps"),
+            ];
+            paths.extend(faugus_library_paths(home));
+            paths
+        }
         (Provider::Other, Platform::MacOs) => {
             vec![home.join("Library/Application Support/heroic/sideload_apps")]
         }
@@ -149,9 +173,16 @@ pub fn scan_provider_libraries(libraries: &[ProviderLibraryConfig]) -> Vec<GameE
             Provider::Lutris => scan_lutris_paths(&lib.library_paths),
             Provider::Bottles => scan_bottles_paths(&lib.library_paths),
             Provider::RetroArch => crate::retroarch::scan_retroarch_paths(&lib.library_paths),
+            Provider::Ea => scan_ea_paths(&lib.library_paths),
+            Provider::Ubisoft => scan_ubisoft_paths(&lib.library_paths),
+            Provider::Microsoft => scan_microsoft_paths(&lib.library_paths),
             Provider::Other => scan_sideload_paths(&lib.library_paths),
         };
         for entry in entries {
+            // A launcher's own bookkeeping folders are not games, whichever folder was scanned.
+            if entry.install_dir.as_deref().is_some_and(is_launcher_metadata_dir) {
+                continue;
+            }
             if seen_ids.insert(entry.id.clone()) {
                 discovered.push(entry);
             }
@@ -765,6 +796,69 @@ fn parse_heroic_gog_installed(content: &str) -> Vec<GameEntry> {
     results
 }
 
+/// Reads the new Epic Games Launcher's library: one JSON object per line in
+/// `installations.jsonl` (the first line is file metadata) and the titles in
+/// `cache/prod/catalog-cache.json`. The layout follows Ludusavi's reader for the same launcher;
+/// games whose title the catalog does not know are skipped, since nothing else names them.
+fn scan_epic_v2_library(root: &Path) -> Vec<GameEntry> {
+    let Ok(installations) = fs::read_to_string(root.join("installations.jsonl")) else {
+        return Vec::new();
+    };
+    let titles: BTreeMap<String, String> = fs::read_to_string(root.join("cache/prod/catalog-cache.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("items").and_then(|v| v.as_object()).cloned())
+        .map(|items| {
+            items
+                .values()
+                .filter_map(|wrapper| {
+                    let item = wrapper.get("item")?;
+                    Some((item.get("id")?.as_str()?.to_string(), item.get("title")?.as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Later lines replace earlier ones for the same item (an install is logged as pending,
+    // then complete).
+    let mut latest: BTreeMap<String, Value> = BTreeMap::new();
+    for line in installations.lines().skip(1) {
+        let Ok(game) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let complete = game.get("complete").and_then(|v| v.as_bool()).unwrap_or(true);
+        let deleted = game.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(id) = game.get("itemId").and_then(|v| v.as_str()) {
+            if complete && !deleted {
+                latest.insert(id.to_string(), game.clone());
+            } else if deleted {
+                latest.remove(id);
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    for (item_id, game) in latest {
+        let Some(title) = titles.get(&item_id) else {
+            continue;
+        };
+        let install = game
+            .get("dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let save_dir = install.as_deref().map(resolve_generic_save_dir).unwrap_or_default();
+        let mut entry = make_game_entry(Provider::EpicGames, title.clone(), Some(item_id), install, save_dir);
+        entry.prefix_dir = game
+            .get("artifactId")
+            .and_then(|v| v.as_str())
+            .map(|artifact| root.join("compat/compatdata").join(artifact).join("pfx"))
+            .filter(|p| p.exists());
+        results.push(entry);
+    }
+    results
+}
+
 fn scan_epic_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
     let mut results = Vec::new();
 
@@ -785,6 +879,13 @@ fn scan_epic_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                     results.extend(parsed);
                 }
             }
+
+        // 1b. The new Epic Games Launcher: `installations.jsonl` plus a catalog with the titles.
+        let epic_v2 = scan_epic_v2_library(root);
+        if !epic_v2.is_empty() {
+            found_manifest = true;
+            results.extend(epic_v2);
+        }
 
         // 2. Epic Games Launcher `.item` manifests
         if let Ok(entries) = fs::read_dir(root) {
@@ -863,6 +964,124 @@ pub fn parse_epic_item_manifest(content: &str) -> Option<GameEntry> {
         Some(install_loc),
         save_dir,
     ))
+}
+
+/// True for the folders Heroic keeps its own data in (settings, store caches, tools). They sit
+/// next to each other in Heroic's config folder and were listed as games when that folder was
+/// given as a library.
+fn is_launcher_metadata_dir(path: &Path) -> bool {
+    const NAMES: [&str; 11] = [
+        "GamesConfig",
+        "store_cache",
+        "gog_store",
+        "legendaryConfig",
+        "nile_config",
+        "sideload_apps",
+        "store",
+        "tools",
+        "icons",
+        "images-cache",
+        "fixes",
+    ];
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    NAMES.contains(&name)
+        && path
+            .parent()
+            .is_some_and(|parent| parent.join("GamesConfig").is_dir() || parent.join("store_cache").is_dir())
+}
+
+/// EA app / Origin library: every game folder carries `__Installer/installerdata.xml`, which
+/// names the game properly (folder names are often shortened).
+fn scan_ea_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
+    let mut results = Vec::new();
+    for root in paths {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let installer = dir.join("__Installer");
+            if !installer.is_dir() {
+                continue;
+            }
+            let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let xml = fs::read_to_string(installer.join("installerdata.xml")).unwrap_or_default();
+            let title = ea_title_from_installer_xml(&xml).unwrap_or(folder);
+            if title.is_empty() {
+                continue;
+            }
+            let content_id = xml_text_between(&xml, "<contentID>", "</contentID>");
+            let save_dir = resolve_generic_save_dir(&dir);
+            results.push(make_game_entry(Provider::Ea, title, content_id, Some(dir), save_dir));
+        }
+    }
+    results
+}
+
+fn xml_text_between(xml: &str, open: &str, close: &str) -> Option<String> {
+    let start = xml.find(open)? + open.len();
+    let end = xml[start..].find(close)? + start;
+    let text = xml[start..end].trim();
+    (!text.is_empty()).then(|| text.replace("&amp;", "&").replace("&apos;", "'").replace("&quot;", "\""))
+}
+
+/// The English title from an EA `installerdata.xml` (`<gameTitle locale="en_US">`), or the
+/// first title listed.
+fn ea_title_from_installer_xml(xml: &str) -> Option<String> {
+    let english = xml
+        .find("<gameTitle locale=\"en_US\">")
+        .map(|i| &xml[i..])
+        .and_then(|rest| xml_text_between(rest, ">", "</gameTitle>"));
+    english.or_else(|| {
+        let rest = &xml[xml.find("<gameTitle")?..];
+        xml_text_between(rest, ">", "</gameTitle>")
+    })
+}
+
+/// Ubisoft Connect: games are folders under `<launcher>/games`; saves live in
+/// `<launcher>/savegames`, which the save database addresses relative to the launcher folder.
+fn scan_ubisoft_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
+    let mut results = Vec::new();
+    for root in paths {
+        // Accept the launcher folder or its `games` folder.
+        let (launcher, games) = if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("games")) {
+            (root.parent().map(Path::to_path_buf), root.clone())
+        } else {
+            (Some(root.clone()), root.join("games"))
+        };
+        let mut found = Vec::new();
+        scan_direct_subdirectories(Provider::Ubisoft, &games, &mut found);
+        for mut entry in found {
+            entry.library_root = launcher.clone();
+            results.push(entry);
+        }
+    }
+    results
+}
+
+/// Microsoft Store / Xbox app: `<library>/<Game>/Content` holds the game.
+fn scan_microsoft_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
+    let mut results = Vec::new();
+    for root in paths {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let content = dir.join("Content");
+            if !content.is_dir() {
+                continue;
+            }
+            let Some(title) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            let save_dir = resolve_generic_save_dir(&content);
+            results.push(make_game_entry(Provider::Microsoft, title, None, Some(content), save_dir));
+        }
+    }
+    results
 }
 
 fn scan_direct_subdirectories(provider: Provider, root: &Path, out: &mut Vec<GameEntry>) {
@@ -1019,9 +1238,58 @@ fn scan_amazon_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
 }
 
 /// Heroic sideloaded apps (`sideload_apps/library.json`).
+/// Where Faugus Launcher keeps its game list (native and Flatpak installs).
+pub fn faugus_library_paths(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".config/faugus-launcher"),
+        home.join(".var/app/io.github.Faugus.faugus-launcher/config/faugus-launcher"),
+    ]
+}
+
+/// Reads Faugus Launcher's `games.json`: a list of `{gameid, title, path, prefix}` where `path`
+/// is the executable (absolute, or relative to the Wine prefix). The file layout follows
+/// Ludusavi's reader for the same launcher; unlike Ludusavi, titles missing from the save
+/// database are kept, because SaveVault can still find their saves by scanning the prefix.
+fn scan_faugus_library(root: &Path) -> Vec<GameEntry> {
+    let Ok(raw) = fs::read_to_string(root.join("games.json")) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(games)) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let text = |game: &Value, key: &str| {
+        game.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut results = Vec::new();
+    for game in &games {
+        let Some(title) = text(game, "title") else {
+            continue;
+        };
+        let prefix = text(game, "prefix").map(PathBuf::from);
+        let exe = text(game, "path").map(PathBuf::from).and_then(|exe| {
+            if exe.is_absolute() {
+                Some(exe)
+            } else {
+                prefix.as_ref().map(|p| p.join(exe))
+            }
+        });
+        let install = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let save_dir = install.as_deref().map(resolve_generic_save_dir).unwrap_or_default();
+        let mut entry = make_game_entry(Provider::Other, title, text(game, "gameid"), install, save_dir);
+        entry.prefix_dir = prefix;
+        results.push(entry);
+    }
+    results
+}
+
 fn scan_sideload_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
     let mut results = Vec::new();
     for root in paths {
+        results.extend(scan_faugus_library(root));
         let Ok(raw) = fs::read_to_string(root.join("library.json")) else {
             continue;
         };
@@ -1071,7 +1339,7 @@ fn scan_lutris_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            if !matches!(path.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
                 continue;
             }
             let Ok(raw) = fs::read_to_string(&path) else {
@@ -1300,4 +1568,137 @@ fn scan_steam_shortcuts(steam_paths: &[PathBuf]) -> Vec<GameEntry> {
         }
     }
     results
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn faugus_games_are_found_including_titles_the_database_does_not_know() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ludusavi/launchers/faugus");
+        let games = scan_sideload_paths(&[fixture]);
+        let by_title = |t: &str| games.iter().find(|g| g.name == t).unwrap_or_else(|| panic!("missing {t}"));
+
+        let exact = by_title("Exact Match");
+        assert_eq!(exact.provider, Provider::Other);
+        assert_eq!(exact.app_id.as_deref(), Some("exact-match"));
+        assert_eq!(exact.install_dir.as_deref(), Some(Path::new("/path/to/game")));
+        assert_eq!(exact.prefix_dir.as_deref(), Some(Path::new("/home/user/Faugus/game-title")));
+
+        // No executable and no prefix: still listed, to be located later.
+        let fuzzy = by_title("fuZZy: MATch™");
+        assert_eq!(fuzzy.install_dir, None);
+        assert_eq!(fuzzy.prefix_dir, None);
+    }
+
+    fn scan_one(provider: Provider, path: PathBuf) -> Vec<GameEntry> {
+        scan_provider_libraries(&[ProviderLibraryConfig {
+            provider,
+            library_paths: vec![path],
+            enabled: true,
+        }])
+    }
+
+    /// SaveVault's launcher readers, run over the launcher fixtures of Ludusavi's test suite.
+    #[test]
+    fn launcher_readers_understand_ludusavis_fixtures() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ludusavi/launchers");
+
+        // New Epic Games Launcher: titles from the catalog, Wine prefix per artifact.
+        let epic = scan_one(Provider::EpicGames, base.join("epic-v2"));
+        let exact = epic.iter().find(|g| g.name == "Exact Match").expect("Epic v2 game");
+        assert_eq!(exact.install_dir.as_deref(), Some(Path::new("/exact")));
+        assert!(exact.prefix_dir.as_ref().is_some_and(|p| p.ends_with("compat/compatdata/exact/pfx")));
+        assert_eq!(epic.len(), 2);
+
+        for (provider, dir) in [
+            (Provider::Gog, "heroic-gog-without-store-cache/gog_store"),
+            (Provider::Gog, "heroic-gog-with-store-cache/gog_store"),
+            (Provider::Other, "heroic-sideload/sideload_apps"),
+            (Provider::EpicGames, "legendary"),
+        ] {
+            let games = scan_one(provider, base.join(dir));
+            assert_eq!(games.len(), 1, "{dir}");
+            assert_eq!(games[0].install_dir.as_deref(), Some(Path::new("/games/game-1")), "{dir}");
+        }
+
+        // Lutris game files may end in .yaml as well as .yml.
+        let lutris = scan_one(Provider::Lutris, base.join("lutris-spec/games"));
+        assert_eq!(lutris.len(), 1);
+        assert_eq!(lutris[0].name, "Windows Game");
+        assert_eq!(
+            lutris[0].install_dir.as_deref(),
+            Some(Path::new("/home/deck/Games/service/windows-game/drive_c/game"))
+        );
+
+        // Pointing a launcher at Heroic's whole config folder must not list its bookkeeping
+        // folders (GamesConfig, store_cache, gog_store) as games.
+        for (provider, dir) in [
+            (Provider::Gog, "heroic-gog-with-store-cache"),
+            (Provider::EpicGames, "heroic-legendary"),
+        ] {
+            let games = scan_one(provider, base.join(dir));
+            assert!(games.is_empty(), "{dir}: {:?}", games.iter().map(|g| &g.name).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn ea_ubisoft_and_microsoft_libraries_are_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // EA app: the proper title comes from installerdata.xml, not the folder name.
+        let ea = tmp.path().join("EA Games");
+        let game = ea.join("ME Legendary");
+        fs::create_dir_all(game.join("__Installer")).unwrap();
+        fs::write(
+            game.join("__Installer/installerdata.xml"),
+            "<DiPManifest><contentIDs><contentID>1234</contentID></contentIDs>\
+             <gameTitles><gameTitle locale=\"de_DE\">Mass Effect DE</gameTitle>\
+             <gameTitle locale=\"en_US\">Mass Effect&apos;s Legendary Edition</gameTitle></gameTitles></DiPManifest>",
+        )
+        .unwrap();
+        fs::create_dir_all(ea.join("Not A Game")).unwrap();
+        let found = scan_one(Provider::Ea, ea);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Mass Effect's Legendary Edition");
+        assert_eq!(found[0].app_id.as_deref(), Some("1234"));
+        assert_eq!(found[0].provider, Provider::Ea);
+
+        // Ubisoft Connect: games under <launcher>/games, saves relative to the launcher folder.
+        let ubi = tmp.path().join("Ubisoft Game Launcher");
+        fs::create_dir_all(ubi.join("games/Anno 1800/bin")).unwrap();
+        fs::create_dir_all(ubi.join("savegames/user/4553")).unwrap();
+        for root in [ubi.clone(), ubi.join("games")] {
+            let found = scan_one(Provider::Ubisoft, root);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].name, "Anno 1800");
+            assert_eq!(found[0].library_root.as_deref(), Some(ubi.as_path()));
+        }
+
+        // Microsoft Store / Xbox app: <library>/<Game>/Content.
+        let xbox = tmp.path().join("XboxGames");
+        fs::create_dir_all(xbox.join("Forza Horizon 5/Content")).unwrap();
+        fs::create_dir_all(xbox.join("GamingServices")).unwrap();
+        let found = scan_one(Provider::Microsoft, xbox.clone());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Forza Horizon 5");
+        assert_eq!(found[0].install_dir.as_deref(), Some(xbox.join("Forza Horizon 5/Content").as_path()));
+
+        // Every provider has a distinct repository folder name.
+        let slugs: BTreeSet<&str> = Provider::all().iter().map(|p| p.slug()).collect();
+        assert_eq!(slugs.len(), Provider::all().len());
+    }
+
+    #[test]
+    fn titles_without_ascii_letters_get_distinct_slugs() {
+        let a = slugify_game_name("東方紅魔郷");
+        let b = slugify_game_name("ゼルダの伝説");
+        assert!(a.starts_with("game_") && b.starts_with("game_"));
+        assert_ne!(a, b, "two such games must not share an id or a repository folder");
+        assert_eq!(a, slugify_game_name("東方紅魔郷"), "stable across runs");
+        // Titles that already produced a slug are unchanged, so existing ids keep working.
+        assert_eq!(slugify_game_name("DARK SOULS™ III"), "dark_souls_iii");
+        assert_eq!(slugify_game_name("   "), "unnamed_game");
+    }
 }

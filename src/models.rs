@@ -16,6 +16,12 @@ pub enum Provider {
     Lutris,
     Bottles,
     RetroArch,
+    /// EA app (formerly Origin).
+    Ea,
+    /// Ubisoft Connect.
+    Ubisoft,
+    /// Microsoft Store / Xbox app.
+    Microsoft,
     /// Standalone installs, sideloaded Heroic apps, non-Steam shortcuts, emulators, and
     /// anything the user added by hand.
     #[default]
@@ -33,6 +39,9 @@ impl Provider {
             Provider::Lutris => "lutris",
             Provider::Bottles => "bottles",
             Provider::RetroArch => "retroarch",
+            Provider::Ea => "ea",
+            Provider::Ubisoft => "ubisoft",
+            Provider::Microsoft => "microsoft",
             Provider::Other => "other",
         }
     }
@@ -47,6 +56,9 @@ impl Provider {
             Provider::Lutris => "Lutris",
             Provider::Bottles => "Bottles",
             Provider::RetroArch => "RetroArch",
+            Provider::Ea => "EA app",
+            Provider::Ubisoft => "Ubisoft Connect",
+            Provider::Microsoft => "Microsoft Store",
             Provider::Other => "Other",
         }
     }
@@ -61,6 +73,9 @@ impl Provider {
             Provider::Lutris,
             Provider::Bottles,
             Provider::RetroArch,
+            Provider::Ea,
+            Provider::Ubisoft,
+            Provider::Microsoft,
             Provider::Other,
         ]
     }
@@ -71,6 +86,9 @@ impl Provider {
             Provider::Steam => Some("steam"),
             Provider::Gog => Some("gog"),
             Provider::EpicGames => Some("epic"),
+            Provider::Ea => Some("ea"),
+            Provider::Ubisoft => Some("uplay"),
+            Provider::Microsoft => Some("microsoft"),
             Provider::Amazon
             | Provider::Lutris
             | Provider::Bottles
@@ -419,6 +437,9 @@ pub struct GameEntry {
     /// Per-game override for "snapshot when the game closes" (`None` = follow global setting).
     #[serde(default)]
     pub backup_on_exit: Option<bool>,
+    /// Windows registry keys this game keeps saves in (from the save database), if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_keys: Vec<String>,
     /// RetroArch launcher, core, save-state, and per-game Mouse & Keyboard override settings.
     #[serde(default)]
     pub retroarch: Option<RetroArchGameMeta>,
@@ -453,6 +474,7 @@ impl Default for GameEntry {
             mod_sources: Vec::new(),
             sync_state: GameSyncState::default(),
             backup_on_exit: None,
+            registry_keys: Vec::new(),
             retroarch: None,
         }
     }
@@ -808,15 +830,6 @@ pub struct AppConfig {
     /// RetroArch binary name or full path used by the RetroArch game launcher.
     #[serde(default = "default_retroarch_binary")]
     pub retroarch_binary: String,
-    /// Whether the in-game screen overlay & OS global shortcut are enabled (off by default).
-    #[serde(default)]
-    pub overlay_enabled: bool,
-    /// Global hotkey combo registered with the OS to toggle the in-game screen overlay.
-    #[serde(default = "default_overlay_hotkey")]
-    pub overlay_hotkey: String,
-    /// Backdrop opacity (0.55..=1.0) for the in-game screen overlay window.
-    #[serde(default = "default_overlay_opacity")]
-    pub overlay_opacity: f32,
 }
 
 fn default_safety_keep() -> u32 {
@@ -825,14 +838,6 @@ fn default_safety_keep() -> u32 {
 
 pub fn default_retroarch_binary() -> String {
     "retroarch".to_string()
-}
-
-pub fn default_overlay_hotkey() -> String {
-    "LAlt+LShift+S".to_string()
-}
-
-pub fn default_overlay_opacity() -> f32 {
-    0.92
 }
 
 impl AppConfig {
@@ -851,4 +856,4 @@ impl AppConfig {
 }
 
 /// Current on-disk configuration schema.
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;

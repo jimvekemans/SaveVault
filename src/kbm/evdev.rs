@@ -10,9 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
-pub const VIRTUAL_DEVICE_NAME: &str = "RetroArch Mouse+KB Controller";
-pub const VIRTUAL_VENDOR_ID: u16 = 0x2DC8;
-pub const VIRTUAL_PRODUCT_ID: u16 = 0x310F;
+pub use save_game_manager::kbm::{VIRTUAL_DEVICE_NAME, VIRTUAL_PRODUCT_ID, VIRTUAL_VENDOR_ID};
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
@@ -28,8 +26,6 @@ pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 pub const ABS_RX: u16 = 0x03;
 pub const ABS_RY: u16 = 0x04;
-pub const ABS_HAT0X: u16 = 0x10;
-pub const ABS_HAT0Y: u16 = 0x11;
 
 pub const BTN_SOUTH: u16 = 0x130;
 pub const BTN_EAST: u16 = 0x131;
@@ -44,7 +40,8 @@ pub const BTN_START: u16 = 0x13b;
 pub const BTN_THUMBL: u16 = 0x13d;
 pub const BTN_THUMBR: u16 = 0x13e;
 
-const BUS_USB: u16 = 0x03;
+/// `BUS_VIRTUAL`: the pad is not a USB device, so it must not borrow a USB vendor id.
+const BUS_VIRTUAL: u16 = 0x06;
 const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
 
 pub const ALL_VIRTUAL_BUTTONS: [u16; 28] = [
@@ -157,9 +154,8 @@ impl UinputGamepad {
             .custom_flags(libc::O_NONBLOCK)
             .open("/dev/uinput")
             .context(
-                "Failed to open /dev/uinput. Ensure the `uinput` kernel module is loaded \
-                 and your user has ACL access (install assets/69-savevault-uinput.rules to \
-                 /etc/udev/rules.d/ with `TAG+=\"uaccess\"` and reload udev).",
+                "Failed to open /dev/uinput. Load the `uinput` kernel module and install the \
+                 SaveVault udev rule (`retroarch-mkb-bridge --print-udev-rule`).",
             )?;
         let fd = OwnedFd::from(file);
         let raw = fd.as_raw_fd();
@@ -191,32 +187,13 @@ impl UinputGamepad {
                 }
             }
 
-            for hat in [ABS_HAT0X, ABS_HAT0Y] {
-                ioctl_checked(raw, UI_SET_ABSBIT, hat as libc::c_int)?;
-                let abs_setup = UinputAbsSetup {
-                    code: hat,
-                    absinfo: InputAbsInfo {
-                        value: 0,
-                        minimum: -1,
-                        maximum: 1,
-                        fuzz: 0,
-                        flat: 0,
-                        resolution: 0,
-                    },
-                };
-                if libc::ioctl(raw, UI_ABS_SETUP, &abs_setup) < 0 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("UI_ABS_SETUP failed for D-pad hat");
-                }
-            }
-
             let mut name_buf = [0u8; 80];
             let bytes = device_name.as_bytes();
             let copy_len = bytes.len().min(79);
             name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
             let setup = UinputSetup {
                 id: InputId {
-                    bustype: BUS_USB,
+                    bustype: BUS_VIRTUAL,
                     vendor: VIRTUAL_VENDOR_ID,
                     product: VIRTUAL_PRODUCT_ID,
                     version: 1,
@@ -286,40 +263,54 @@ fn has_bit(bits: &[u8], code: u16) -> bool {
     bits.get(idx).is_some_and(|b| (b & (1 << bit)) != 0)
 }
 
-pub struct EvdevSource {
-    pub fd: OwnedFd,
+/// What an input event node is, as far as the bridge cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Mouse,
+    Keyboard,
 }
 
-pub fn scan_keyboard_and_mouse_devices() -> Vec<(PathBuf, EvdevSource)> {
+pub struct EvdevSource {
+    pub fd: OwnedFd,
+    pub kind: SourceKind,
+}
+
+fn classify(ev_bits: &[u8], rel_bits: &[u8], key_bits: &[u8]) -> Option<SourceKind> {
+    let types_keys = has_bit(ev_bits, EV_KEY)
+        && has_bit(key_bits, 17) // KEY_W
+        && has_bit(key_bits, 30) // KEY_A
+        && has_bit(key_bits, 31) // KEY_S
+        && has_bit(key_bits, 32); // KEY_D
+    if types_keys {
+        // Anything that can type is a keyboard, even if it also reports pointer motion.
+        return Some(SourceKind::Keyboard);
+    }
+    let is_mouse = has_bit(ev_bits, EV_REL)
+        && has_bit(rel_bits, REL_X)
+        && has_bit(rel_bits, REL_Y)
+        && has_bit(key_bits, 0x110); // BTN_LEFT
+    is_mouse.then_some(SourceKind::Mouse)
+}
+
+/// Opens the input devices the bridge translates: mice always, keyboards only when the active
+/// profile opted into keyboard capture. Devices that can type are never opened otherwise.
+pub fn scan_input_devices(include_keyboards: bool) -> Vec<(PathBuf, EvdevSource)> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir("/dev/input") else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !fname.starts_with("event") {
-            continue;
+    for path in event_nodes() {
+        // Decide from sysfs first so a keyboard is not even opened unless it was asked for.
+        match sysfs_kind(&path) {
+            Some(SourceKind::Mouse) => {}
+            Some(SourceKind::Keyboard) if include_keyboards => {}
+            _ => continue,
         }
         let Ok(file) = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(&path)
         else {
             continue;
         };
         let raw = file.as_raw_fd();
-        let mut name_buf = [0u8; 256];
-        let name_len = unsafe { libc::ioctl(raw, EVIOCGNAME_256, name_buf.as_mut_ptr()) };
-        if name_len > 0 {
-            let cstr = CStr::from_bytes_until_nul(&name_buf).ok();
-            if cstr
-                .and_then(|s| s.to_str().ok())
-                .is_some_and(|name| name == VIRTUAL_DEVICE_NAME)
-            {
-                continue;
-            }
-        }
         let mut ev_bits = [0u8; 32];
         let mut rel_bits = [0u8; 16];
         let mut key_bits = [0u8; 96];
@@ -330,25 +321,107 @@ pub fn scan_keyboard_and_mouse_devices() -> Vec<(PathBuf, EvdevSource)> {
             let _ = libc::ioctl(raw, EVIOCGBIT_REL_16, rel_bits.as_mut_ptr());
             let _ = libc::ioctl(raw, EVIOCGBIT_KEY_96, key_bits.as_mut_ptr());
         }
-        let is_mouse = has_bit(&ev_bits, EV_REL)
-            && has_bit(&rel_bits, REL_X)
-            && has_bit(&rel_bits, REL_Y)
-            && has_bit(&key_bits, 0x110); // BTN_LEFT
-        let is_kbd = has_bit(&ev_bits, EV_KEY)
-            && has_bit(&key_bits, 17) // KEY_W
-            && has_bit(&key_bits, 30) // KEY_A
-            && has_bit(&key_bits, 31) // KEY_S
-            && has_bit(&key_bits, 32); // KEY_D
-        if is_mouse || is_kbd {
-            out.push((
-                path,
-                EvdevSource {
-                    fd: OwnedFd::from(file),
-                },
-            ));
+        let Some(kind) = classify(&ev_bits, &rel_bits, &key_bits) else {
+            continue;
+        };
+        if kind == SourceKind::Keyboard && !include_keyboards {
+            continue;
         }
+        out.push((
+            path,
+            EvdevSource {
+                fd: OwnedFd::from(file),
+                kind,
+            },
+        ));
     }
     out
+}
+
+/// Lists `/dev/input/event*` nodes (names only; nothing is opened).
+pub fn event_nodes() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("/dev/input") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("event"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// Parses a sysfs capability bitmap (`"3 0 0 0 0"`: space separated hex words, most
+/// significant first) into little-endian bytes usable with [`has_bit`].
+fn parse_sysfs_bitmap(raw: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for word in raw.split_whitespace().rev() {
+        let value = u64::from_str_radix(word, 16).unwrap_or(0);
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// Classifies an event node from world-readable sysfs, without opening the device.
+pub fn sysfs_kind(event_node: &std::path::Path) -> Option<SourceKind> {
+    let name = event_node.file_name()?.to_str()?;
+    let caps = PathBuf::from("/sys/class/input").join(name).join("device/capabilities");
+    let read = |file: &str| {
+        fs::read_to_string(caps.join(file))
+            .map(|raw| parse_sysfs_bitmap(&raw))
+            .unwrap_or_default()
+    };
+    classify(&read("ev"), &read("rel"), &read("key"))
+}
+
+/// Result of probing whether this user may run the bridge.
+#[derive(Debug, Default)]
+pub struct AccessReport {
+    pub uinput_error: Option<String>,
+    pub mice_readable: usize,
+    pub mice_denied: usize,
+    pub keyboards_readable: usize,
+    pub keyboards_denied: usize,
+}
+
+impl AccessReport {
+    /// The bridge can do its default (mouse-only) job.
+    pub fn mouse_ready(&self) -> bool {
+        self.uinput_error.is_none() && self.mice_readable > 0
+    }
+}
+
+/// Checks device permissions without creating a virtual device or reading any input.
+pub fn check_access() -> AccessReport {
+    let mut report = AccessReport::default();
+    if let Err(err) = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/uinput")
+    {
+        report.uinput_error = Some(err.to_string());
+    }
+    for path in event_nodes() {
+        let Some(kind) = sysfs_kind(&path) else {
+            continue;
+        };
+        // access(2) asks the kernel about permissions without opening the device.
+        let readable = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+            .unwrap_or(false);
+        match (kind, readable) {
+            (SourceKind::Mouse, true) => report.mice_readable += 1,
+            (SourceKind::Mouse, false) => report.mice_denied += 1,
+            (SourceKind::Keyboard, true) => report.keyboards_readable += 1,
+            (SourceKind::Keyboard, false) => report.keyboards_denied += 1,
+        }
+    }
+    report
 }
 
 /// Verifies the newly registered virtual device node appears with the expected axis ranges and keys.
@@ -388,20 +461,6 @@ pub fn verify_virtual_device_node() -> Result<PathBuf> {
             if info.minimum != -32767 || info.maximum != 32767 {
                 bail!(
                     "unexpected absinfo for axis {axis}: min={} max={}",
-                    info.minimum,
-                    info.maximum
-                );
-            }
-        }
-        for hat in [ABS_HAT0X, ABS_HAT0Y] {
-            let mut info = InputAbsInfo::default();
-            let rc = unsafe { libc::ioctl(raw, eviocgabs(hat), &mut info) };
-            if rc < 0 {
-                bail!("EVIOCGABS failed for hat {hat}");
-            }
-            if info.minimum != -1 || info.maximum != 1 {
-                bail!(
-                    "unexpected absinfo for hat {hat}: min={} max={}",
                     info.minimum,
                     info.maximum
                 );

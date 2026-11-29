@@ -378,7 +378,7 @@ impl RetroArchHotkey {
             | RetroArchHotkey::AudioMute
             | RetroArchHotkey::FpsToggle
             | RetroArchHotkey::ResetGame
-            | RetroArchHotkey::ExitEmulator => "Emulator & Overlay",
+            | RetroArchHotkey::ExitEmulator => "Emulator",
         }
     }
 }
@@ -431,6 +431,31 @@ pub fn default_kbm_bindings() -> BTreeMap<KbmAction, Vec<String>> {
 
 pub fn default_kbm_hotkeys() -> BTreeMap<RetroArchHotkey, Vec<String>> {
     use RetroArchHotkey::*;
+    // Single keys only: these bind natively in RetroArch without the bridge reading the keyboard.
+    BTreeMap::from([
+        (FastForwardHold, vec!["Grave".to_string()]),
+        (FastForwardToggle, Vec::new()),
+        (SlowMotionHold, Vec::new()),
+        (SlowMotionToggle, Vec::new()),
+        (SaveState, vec!["F2".to_string()]),
+        (LoadState, vec!["F4".to_string()]),
+        (StateSlotPlus, vec!["F7".to_string()]),
+        (StateSlotMinus, vec!["F6".to_string()]),
+        (MenuToggle, vec!["F1".to_string()]),
+        (PauseToggle, vec!["F10".to_string()]),
+        (MouseGrabToggle, vec!["F11".to_string()]),
+        (Screenshot, vec!["F8".to_string()]),
+        (AudioMute, vec!["F9".to_string()]),
+        (FpsToggle, vec!["F3".to_string()]),
+        (ResetGame, Vec::new()),
+        (ExitEmulator, vec!["Escape".to_string()]),
+    ])
+}
+
+/// Hotkey defaults shipped before keyboard capture became opt-in (they relied on key combos).
+/// Only used to recognise an untouched old default template during config migration.
+pub fn legacy_combo_default_hotkeys() -> BTreeMap<RetroArchHotkey, Vec<String>> {
+    use RetroArchHotkey::*;
     BTreeMap::from([
         (FastForwardHold, vec!["Grave".to_string()]),
         (FastForwardToggle, vec!["LAlt+F".to_string()]),
@@ -475,6 +500,11 @@ pub struct KbmProfile {
     pub bindings: BTreeMap<KbmAction, Vec<String>>,
     #[serde(default = "default_kbm_hotkeys")]
     pub hotkeys: BTreeMap<RetroArchHotkey, Vec<String>>,
+    /// Opt-in: let `retroarch-mkb-bridge` read keyboard devices so hotkeys can be multi-key
+    /// combos (`LAlt+F`). Off by default: the bridge then only reads mouse motion and every key,
+    /// mouse button and hotkey is a native RetroArch binding.
+    #[serde(default)]
+    pub capture_keyboard: bool,
 }
 
 impl Default for KbmProfile {
@@ -490,6 +520,7 @@ impl Default for KbmProfile {
             auto_mouse_grab: true,
             bindings: default_kbm_bindings(),
             hotkeys: default_kbm_hotkeys(),
+            capture_keyboard: false,
         }
     }
 }
@@ -537,6 +568,11 @@ impl KbmProfile {
     /// Sets or clears a primary (`slot == 0`) or secondary (`slot == 1`) combo for `hotkey`.
     pub fn set_hotkey(&mut self, hotkey: RetroArchHotkey, slot: usize, value: String) {
         set_slot_in_map(&mut self.hotkeys, hotkey, slot, value);
+    }
+
+    /// True when any hotkey is a multi-key combo, which only works with `capture_keyboard`.
+    pub fn has_combo_hotkeys(&self) -> bool {
+        self.hotkeys.values().flatten().any(|b| b.contains('+'))
     }
 }
 

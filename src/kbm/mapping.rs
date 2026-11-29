@@ -5,6 +5,9 @@
 use crate::kbm::keys::{KbmAction, KbmProfile, RetroArchHotkey, parse_combo_to_evdev_codes};
 use std::collections::HashSet;
 
+/// Length of one mapper tick; every preset is calibrated against this 250 Hz cadence.
+pub const NOMINAL_TICK_SECS: f64 = 1.0 / 250.0;
+
 pub fn clamp_axis(val: f64) -> i32 {
     val.round().clamp(-32767.0, 32767.0) as i32
 }
@@ -267,9 +270,36 @@ impl MouseLookState {
         self.active_ticks = 0;
     }
 
+    /// True once the mapper has fully settled at `(0, 0)`: further zero-delta ticks would not
+    /// change any state, so the bridge can stop ticking and block until the mouse moves again.
+    pub fn is_at_rest(&self) -> bool {
+        let quiet = self.carry_vx.hypot(self.carry_vy) <= 1e-4
+            && self.smooth_vx.hypot(self.smooth_vy) <= 1e-9
+            && self.prev_norm_vx.hypot(self.prev_norm_vy) <= 1e-9
+            && !self.brake_armed;
+        quiet
+            && (!self.aiming_overhaul_enabled
+                || (self.zero_ticks >= 3 && self.startup_env == 0.0 && self.active_ticks == 0))
+    }
+
+    /// Like [`Self::compute_right_stick`], for a tick that actually spanned `elapsed_secs`.
+    ///
+    /// The curves are tuned for [`NOMINAL_TICK_SECS`] ticks. A tick that ran late has gathered
+    /// more counts than a nominal one; scaling them back makes a scheduling hiccup read as the
+    /// same hand speed held for longer instead of a one-tick speed spike. On-time ticks are
+    /// passed through untouched, so calibrated behaviour is unchanged.
+    pub fn compute_right_stick_timed(&mut self, dx: f64, dy: f64, elapsed_secs: f64) -> (i32, i32) {
+        let scale = if elapsed_secs > NOMINAL_TICK_SECS * 1.25 {
+            (NOMINAL_TICK_SECS / elapsed_secs).max(0.25)
+        } else {
+            1.0
+        };
+        self.compute_right_stick(dx * scale, dy * scale)
+    }
+
     /// Computes `(ABS_RX, ABS_RY)` in `[-32767, 32767]` from 250 Hz tick mouse delta `(dx, dy)`.
     pub fn compute_right_stick(&mut self, dx: f64, dy: f64) -> (i32, i32) {
-        const POLL_HZ: f64 = 250.0;
+        const POLL_HZ: f64 = 1.0 / NOMINAL_TICK_SECS;
         const TOE_THRESH: f64 = 0.08;
         let dpi = (self.mouse_dpi as f64).clamp(100.0, 32000.0);
         let y_sign = if self.invert_y { -1.0 } else { 1.0 };
@@ -568,6 +598,25 @@ impl ComboResolver {
         r
     }
 
+    /// Resolver for the bridge's opt-in keyboard capture: hotkeys only. In-game actions are
+    /// native RetroArch bindings, so the bridge never emits them.
+    pub fn from_profile_hotkeys(profile: &KbmProfile) -> Self {
+        let mut r = Self::default();
+        r.rebuild_hotkeys(profile);
+        r
+    }
+
+    pub fn rebuild_hotkeys(&mut self, profile: &KbmProfile) {
+        self.combos.clear();
+        self.suppressed_until_release.clear();
+        self.push_hotkeys(profile);
+    }
+
+    /// True when no binding is compiled, i.e. there is nothing to listen for.
+    pub fn is_empty(&self) -> bool {
+        self.combos.is_empty()
+    }
+
     pub fn rebuild(&mut self, profile: &KbmProfile) {
         self.combos.clear();
         self.suppressed_until_release.clear();
@@ -605,6 +654,10 @@ impl ComboResolver {
             }
         }
 
+        self.push_hotkeys(profile);
+    }
+
+    fn push_hotkeys(&mut self, profile: &KbmProfile) {
         for &hotkey in RetroArchHotkey::all() {
             let target = VirtualOutputTarget::ButtonIndex(hotkey_virtual_btn_index(hotkey));
             if let Some(list) = profile.hotkeys.get(&hotkey) {
