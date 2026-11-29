@@ -34,7 +34,14 @@ Launchers scanned: **Steam** (all library folders, Proton prefixes, non-Steam sh
 **Heroic** (GOG, Epic, Amazon, sideloaded apps, with their Wine prefixes), **Legendary**,
 **GOG**, **Epic Games Launcher** (classic and the new one), **Lutris**, **Bottles**,
 **Faugus Launcher**, and on Windows the **EA app**, **Ubisoft Connect** and the
-**Microsoft Store / Xbox app**. Anything else can be added by hand.
+**Microsoft Store / Xbox app**. The **Rockstar Games Launcher**, **Battle.net** and the
+**Humble app** are found on Windows and, on Linux and macOS, inside the Wine prefixes Lutris,
+Bottles, Heroic and Faugus use (and `~/.wine`, `~/Games/*`). Anything else can be added by hand.
+
+Each store can be switched off in Settings > Game stores (also offered on first start). A store
+that is off is not searched, and games already tracked from it are paused: kept, but left out of
+automatic and "Back up everything" runs (and of `--sync-all`, `--sync-startup` and `--wrap`) until
+it is switched back on. Backing up one game by hand, or with `--sync <GAME>`, still works.
 
 Only confident results are protected automatically; guesses are listed as "Check location"
 with one click to confirm or pick another folder. Games you removed are remembered and not
@@ -239,6 +246,7 @@ flowchart TD
 | `src/detect/mods.rs` | Mod source discovery, fingerprints and diffs. |
 | `src/detect/mod.rs` | Orchestration: detect, apply, merge scan results without overriding user choices. |
 | `src/providers.rs` | Launcher scanning (Steam incl. binary `shortcuts.vdf`, Heroic stores, Legendary, Epic, GOG, Lutris, Bottles). |
+| `src/launchers/` | Windows-only launchers (Rockstar, Battle.net, Humble) and the Windows drives / Wine prefixes they are looked for in. |
 | `src/sync_engine.rs` | Fingerprints, the sync decision table, mirroring, restore + preview, conflicts, cloud catalog, health states. |
 | `src/git_ops.rs` | Non-interactive git: no hooks / signing / line-ending conversion, credentials via environment and scoped to `github.com`, per-game integration of remote history, extraction of old snapshots without touching the working tree. |
 | `src/profiles.rs` | Create / switch / rename / delete profiles. |
@@ -322,7 +330,10 @@ Ludusavi and uses the Ludusavi manifest; see [THIRD_PARTY_NOTICES.md](./THIRD_PA
 - Registry saves are exported per game from Wine / Proton prefixes (tested) and through the
   Windows `reg` tool on Windows (not yet run on a real Windows install).
 - The EA app, Ubisoft Connect and Microsoft Store readers are built from those launchers'
-  folder layouts and tested against made-up folders, not real installs.
+  folder layouts and tested against made-up folders, not real installs. The same holds for the
+  Rockstar, Battle.net (`product.db`) and Humble (`config.json`) readers.
+- A store name written by a newer SaveVault is read as "Other" by this version, so shared
+  configs and repositories stay readable across versions.
 - History is only shortened when you ask (Settings > History size, or `--compact-history`).
   Every PC that shares the repository must run a SaveVault version that knows about compaction;
   an older one would merge the old history back in.

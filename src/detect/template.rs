@@ -89,11 +89,15 @@ impl PathContext {
         self.host == Platform::Windows || self.drive_c().is_some()
     }
 
-    /// Base folders for a placeholder. The flag says whether lookups beneath the base
-    /// should ignore case.
-    fn base_dirs(&self, token: &str, windows_mode: bool) -> Vec<(PathBuf, bool)> {
-        let wine = windows_mode && self.host != Platform::Windows;
-        let ci = wine || self.host == Platform::Windows;
+    /// Base folders for a placeholder, with how to match names beneath each one.
+    fn base_dirs(&self, token: &str, view: PathView) -> Vec<(PathBuf, CaseMatch)> {
+        let windows_view = view == PathView::Windows;
+        let wine = windows_view && self.host != Platform::Windows;
+        let case_match = if wine || self.host == Platform::Windows {
+            CaseMatch::Insensitive
+        } else {
+            CaseMatch::Exact
+        };
         let win_homes = || -> Vec<PathBuf> {
             if wine {
                 self.wine_user_dirs()
@@ -101,22 +105,22 @@ impl PathContext {
                 vec![self.home.clone()]
             }
         };
-        let per_home = |rel: &[&str]| -> Vec<(PathBuf, bool)> {
+        let per_home = |rel: &[&str]| -> Vec<(PathBuf, CaseMatch)> {
             win_homes()
                 .into_iter()
                 .map(|h| {
-                    let (p, _) = descend(&h, rel, ci);
-                    (p, ci)
+                    let (p, _) = descend(&h, rel, case_match);
+                    (p, case_match)
                 })
                 .collect()
         };
-        let on_drive_c = |rel: &[&str], native: &str| -> Vec<(PathBuf, bool)> {
+        let on_drive_c = |rel: &[&str], native: &str| -> Vec<(PathBuf, CaseMatch)> {
             if wine {
                 self.drive_c()
-                    .map(|c| vec![(descend(&c, rel, true).0, true)])
+                    .map(|c| vec![(descend(&c, rel, CaseMatch::Insensitive).0, CaseMatch::Insensitive)])
                     .unwrap_or_default()
             } else if self.host == Platform::Windows {
-                vec![(PathBuf::from(native), true)]
+                vec![(PathBuf::from(native), CaseMatch::Insensitive)]
             } else {
                 Vec::new()
             }
@@ -126,51 +130,66 @@ impl PathContext {
             "<base>" => self
                 .install_dir
                 .clone()
-                .map(|p| vec![(p, ci)])
+                .map(|p| vec![(p, case_match)])
                 .unwrap_or_default(),
             "<root>" => self
                 .library_root
                 .clone()
-                .map(|p| vec![(p, false)])
+                .map(|p| vec![(p, CaseMatch::Exact)])
                 .unwrap_or_default(),
             "<home>" => {
-                if windows_mode {
-                    win_homes().into_iter().map(|h| (h, ci)).collect()
+                if windows_view {
+                    win_homes().into_iter().map(|h| (h, case_match)).collect()
                 } else {
-                    vec![(self.home.clone(), false)]
+                    vec![(self.home.clone(), CaseMatch::Exact)]
                 }
             }
-            "<nativeHome>" => vec![(self.home.clone(), false)],
-            "<xdgData>" => vec![(self.xdg_data.clone(), false)],
-            "<xdgConfig>" => vec![(self.xdg_config.clone(), false)],
-            "<winAppData>" if windows_mode => {
+            "<nativeHome>" => vec![(self.home.clone(), CaseMatch::Exact)],
+            "<xdgData>" => vec![(self.xdg_data.clone(), CaseMatch::Exact)],
+            "<xdgConfig>" => vec![(self.xdg_config.clone(), CaseMatch::Exact)],
+            "<winAppData>" if windows_view => {
                 if wine {
                     per_home(&["AppData", "Roaming"])
                 } else {
-                    dirs::data_dir().map(|p| vec![(p, true)]).unwrap_or_default()
+                    dirs::data_dir().map(|p| vec![(p, CaseMatch::Insensitive)]).unwrap_or_default()
                 }
             }
-            "<winLocalAppData>" if windows_mode => {
+            "<winLocalAppData>" if windows_view => {
                 if wine {
                     per_home(&["AppData", "Local"])
                 } else {
-                    dirs::data_local_dir().map(|p| vec![(p, true)]).unwrap_or_default()
+                    dirs::data_local_dir().map(|p| vec![(p, CaseMatch::Insensitive)]).unwrap_or_default()
                 }
             }
-            "<winLocalAppDataLow>" if windows_mode => per_home(&["AppData", "LocalLow"]),
-            "<winDocuments>" if windows_mode => {
+            "<winLocalAppDataLow>" if windows_view => per_home(&["AppData", "LocalLow"]),
+            "<winDocuments>" if windows_view => {
                 if wine {
                     per_home(&["Documents"])
                 } else {
-                    dirs::document_dir().map(|p| vec![(p, true)]).unwrap_or_default()
+                    dirs::document_dir().map(|p| vec![(p, CaseMatch::Insensitive)]).unwrap_or_default()
                 }
             }
-            "<winPublic>" if windows_mode => on_drive_c(&["users", "Public"], r"C:\Users\Public"),
-            "<winProgramData>" if windows_mode => on_drive_c(&["ProgramData"], r"C:\ProgramData"),
-            "<winDir>" if windows_mode => on_drive_c(&["windows"], r"C:\Windows"),
+            "<winPublic>" if windows_view => on_drive_c(&["users", "Public"], r"C:\Users\Public"),
+            "<winProgramData>" if windows_view => on_drive_c(&["ProgramData"], r"C:\ProgramData"),
+            "<winDir>" if windows_view => on_drive_c(&["windows"], r"C:\Windows"),
             _ => Vec::new(),
         }
     }
+}
+
+/// Which reading of a database path applies: the Windows one (`<winAppData>`, `<home>` as a
+/// Windows profile, inside a Wine prefix off Windows) or the native one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathView {
+    Windows,
+    Native,
+}
+
+/// How folder names beneath a base are matched (Windows and Wine paths ignore case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseMatch {
+    Exact,
+    Insensitive,
 }
 
 /// Returns `<prefix>/drive_c` (or `<prefix>/pfx/drive_c` for raw Steam compatdata folders).
@@ -180,10 +199,10 @@ pub fn drive_c_of(prefix: &Path) -> Option<PathBuf> {
         .find(|p| p.is_dir())
 }
 
-/// Walks `rel` beneath `base`, optionally matching each component case-insensitively.
+/// Walks `rel` beneath `base`, matching each component as `case_match` says.
 /// Returns the resulting path and whether every component existed. Missing components are
 /// appended verbatim so callers still get the location the game would create.
-pub fn descend<S: AsRef<str>>(base: &Path, rel: &[S], case_insensitive: bool) -> (PathBuf, bool) {
+pub fn descend<S: AsRef<str>>(base: &Path, rel: &[S], case_match: CaseMatch) -> (PathBuf, bool) {
     let mut cur = base.to_path_buf();
     let mut found = cur.exists();
     for comp in rel {
@@ -197,7 +216,7 @@ pub fn descend<S: AsRef<str>>(base: &Path, rel: &[S], case_insensitive: bool) ->
             cur = direct;
             continue;
         }
-        if case_insensitive
+        if case_match == CaseMatch::Insensitive
             && let Some(hit) = fs::read_dir(&cur).ok().and_then(|rd| {
                 rd.flatten().map(|e| e.path()).find(|p| {
                     p.file_name()
@@ -242,9 +261,9 @@ fn looks_like_file_name(name: &str) -> bool {
 
 /// Resolves a database / SaveVault template for `ctx`.
 ///
-/// `windows_mode` selects the Windows interpretation of `<home>` and the `<win…>`
+/// `PathView::Windows` selects the Windows reading of `<home>` and the `<win…>`
 /// placeholders (inside the prefix on Linux / macOS).
-pub fn resolve_template(template: &str, ctx: &PathContext, windows_mode: bool) -> Vec<ResolvedPath> {
+pub fn resolve_template(template: &str, ctx: &PathContext, view: PathView) -> Vec<ResolvedPath> {
     let cleaned = template.trim().replace('\\', "/");
     let mut parts = cleaned.split('/').filter(|p| !p.is_empty());
     let Some(token) = parts.next() else {
@@ -284,17 +303,17 @@ pub fn resolve_template(template: &str, ctx: &PathContext, windows_mode: bool) -
         .collect();
 
     let mut out = Vec::new();
-    for (base, ci) in ctx.base_dirs(token, windows_mode) {
+    for (base, case_match) in ctx.base_dirs(token, view) {
         let static_len = comps.iter().take_while(|(c, _)| !has_glob_chars(c)).count();
         let must_expand = static_len < comps.len() && (token == "<root>" || static_len == 0);
 
         if must_expand {
-            expand_concrete(&base, ci, token, &comps, &mut out);
+            expand_concrete(&base, case_match, token, &comps, &mut out);
             continue;
         }
 
         let static_names: Vec<&str> = comps[..static_len].iter().map(|(c, _)| c.as_str()).collect();
-        let (mut root, found) = descend(&base, &static_names, ci);
+        let (mut root, found) = descend(&base, &static_names, case_match);
         let mut template_comps: Vec<&str> =
             comps[..static_len].iter().map(|(_, raw)| raw.as_str()).collect();
         let mut include = if static_len < comps.len() {
@@ -339,7 +358,7 @@ pub fn resolve_template(template: &str, ctx: &PathContext, windows_mode: bool) -
 /// `<root>/userdata`).
 fn expand_concrete(
     base: &Path,
-    ci: bool,
+    case_match: CaseMatch,
     token: &str,
     comps: &[(String, String)],
     out: &mut Vec<ResolvedPath>,
@@ -375,7 +394,7 @@ fn expand_concrete(
                     }
                 }
             } else {
-                let (p, found) = descend(cur, &[comp.as_str()], ci);
+                let (p, found) = descend(cur, &[comp.as_str()], case_match);
                 if found {
                     next.push(p);
                 }
@@ -515,10 +534,14 @@ pub fn tokenize_path(path: &Path, ctx: &PathContext) -> Option<String> {
 /// Resolves a SaveVault-produced template to the single most plausible folder.
 pub fn resolve_own_template(template: &str, ctx: &PathContext) -> Option<PathBuf> {
     let native_only = template.starts_with("<xdg") || template.starts_with("<nativeHome>");
-    let windows_mode = !native_only && ctx.has_windows_view();
-    let mut hits = resolve_template(template, ctx, windows_mode);
-    if hits.is_empty() && windows_mode {
-        hits = resolve_template(template, ctx, false);
+    let view = if !native_only && ctx.has_windows_view() {
+        PathView::Windows
+    } else {
+        PathView::Native
+    };
+    let mut hits = resolve_template(template, ctx, view);
+    if hits.is_empty() && view == PathView::Windows {
+        hits = resolve_template(template, ctx, PathView::Native);
     }
     // Existing folders first, then most recently modified.
     hits.sort_by_key(|r| {
@@ -556,7 +579,7 @@ mod tests {
         let user = ctx.wine_user_dirs().remove(0);
         fs::create_dir_all(user.join("AppData/Roaming/eldenring/0110000100000001")).unwrap();
 
-        let hits = resolve_template("<winAppData>/EldenRing/<storeUserId>", &ctx, true);
+        let hits = resolve_template("<winAppData>/EldenRing/<storeUserId>", &ctx, PathView::Windows);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].root, user.join("AppData/Roaming/eldenring"));
         assert_eq!(hits[0].include.as_deref(), Some("*"));
@@ -564,7 +587,7 @@ mod tests {
         assert!(hits[0].exists);
 
         // Windows placeholders are meaningless without a Windows view.
-        assert!(resolve_template("<winAppData>/EldenRing", &ctx, false).is_empty());
+        assert!(resolve_template("<winAppData>/EldenRing", &ctx, PathView::Native).is_empty());
     }
 
     #[test]
@@ -575,13 +598,13 @@ mod tests {
         fs::create_dir_all(user.join("AppData/LocalLow/Crema/Temtem")).unwrap();
         fs::write(user.join("AppData/LocalLow/Crema/Temtem/savegame.dat"), b"x").unwrap();
 
-        let hits = resolve_template("<home>/AppData/LocalLow/Crema/Temtem/savegame.dat", &ctx, true);
+        let hits = resolve_template("<home>/AppData/LocalLow/Crema/Temtem/savegame.dat", &ctx, PathView::Windows);
         assert_eq!(hits[0].root, user.join("AppData/LocalLow/Crema/Temtem"));
         assert_eq!(hits[0].include.as_deref(), Some("savegame.dat"));
         assert_eq!(hits[0].template, "<home>/AppData/LocalLow/Crema/Temtem");
 
         // Missing file: decided by the extension.
-        let hits = resolve_template("<winAppData>/Foo/config.xml", &ctx, true);
+        let hits = resolve_template("<winAppData>/Foo/config.xml", &ctx, PathView::Windows);
         assert_eq!(hits[0].include.as_deref(), Some("config.xml"));
         assert!(!hits[0].exists);
         assert!(hits[0].root.ends_with("AppData/Roaming/Foo"));
@@ -595,7 +618,7 @@ mod tests {
         fs::create_dir_all(root.join("userdata/111/42/remote/win64_save")).unwrap();
         fs::create_dir_all(root.join("userdata/222/99/remote")).unwrap();
 
-        let hits = resolve_template("<root>/userdata/<storeUserId>/42/remote/win64_save", &ctx, true);
+        let hits = resolve_template("<root>/userdata/<storeUserId>/42/remote/win64_save", &ctx, PathView::Windows);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].root, root.join("userdata/111/42/remote/win64_save"));
         assert_eq!(hits[0].include, None);
@@ -606,7 +629,7 @@ mod tests {
     fn glob_file_patterns_keep_static_folder_as_root() {
         let tmp = TempDir::new().unwrap();
         let ctx = ctx_with_prefix(tmp.path());
-        let hits = resolve_template("<winDocuments>/The Witcher 3/gamesaves/*.sav", &ctx, true);
+        let hits = resolve_template("<winDocuments>/The Witcher 3/gamesaves/*.sav", &ctx, PathView::Windows);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].root.ends_with("Documents/The Witcher 3/gamesaves"));
         assert_eq!(hits[0].include.as_deref(), Some("*.sav"));

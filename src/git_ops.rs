@@ -16,6 +16,27 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// A git commit hash or other revision (`HEAD`, or a short hash typed on the command line).
+/// Its own type so it cannot be swapped with a game or profile id, which are plain strings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Revision(String);
+
+impl Revision {
+    pub fn new(rev: impl Into<String>) -> Self {
+        Revision(rev.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Folder (inside a game's repository folder) that holds non-main profiles.
 pub const PROFILES_DIR: &str = "@sgm_profiles";
 /// Folder (inside a profile folder) that holds roots other than the primary one.
@@ -124,7 +145,7 @@ pub fn apply_auth_to_git_command(cmd: &mut Command, auth: &AuthMethod) {
             cmd.env("GIT_SSH_COMMAND", git_ssh_command_for_key(private_key_path));
         }
         AuthMethod::PersonalAccessToken { token, .. } => {
-            let trimmed = token.trim();
+            let trimmed = token.expose().trim();
             if !trimmed.is_empty() {
                 let raw = format!("x-access-token:{trimmed}");
                 let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
@@ -467,128 +488,28 @@ fn integrate_across_compaction(
     head: &str,
     theirs: &str,
 ) -> Result<IntegrationOutcome> {
-    let mut reset = git_base(repo_path);
-    reset.args(["reset", "-q", "--hard", "HEAD"]);
-    run_git_checked(reset, "reset --hard")?;
-    let mut clean = git_base(repo_path);
-    clean.args(["clean", "-q", "-fd"]);
-    run_git_checked(clean, "clean")?;
+    reset_working_tree(repo_path)?;
 
     let adopt_theirs = history_generation(repo_path, theirs) > history_generation(repo_path, head);
-    // The last remote state this repository took in. Repositories that synced before this was
-    // recorded fall back to where the remote branch pointed before the fetch.
-    let base = sync_base(repo_path)
-        .or_else(|| rev_parse(repo_path, &format!("origin/{branch}@{{1}}")))
-        .or_else(|| git_out(repo_path, &["merge-base", head, theirs]).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| EMPTY_TREE.to_string());
+    let base = gather_compaction_base(repo_path, branch, head, theirs);
 
     let their_changes = diff_name_status(repo_path, &base, theirs)?;
-    let our_units: BTreeSet<String> = diff_name_status(repo_path, &base, head)?
-        .iter()
-        .filter_map(|(_, p)| unit_of_path(p))
-        .collect();
+    let our_units = gather_changed_units(repo_path, &base, head)?;
 
-    let mut outcome = IntegrationOutcome {
-        kind: IntegrationKind::Merged,
-        ..Default::default()
-    };
-    let mut conflict_units: BTreeSet<String> = BTreeSet::new();
-    // Their changes to games this side did not touch.
-    let mut take: Vec<String> = Vec::new();
-    let mut remove: Vec<String> = Vec::new();
-    for (status, path) in their_changes {
-        let Some(unit) = unit_of_path(&path) else {
-            continue;
-        };
-        if our_units.contains(&unit) {
-            conflict_units.insert(unit);
-            continue;
-        }
-        outcome.updated_units.insert(unit);
-        if status == 'D' {
-            remove.push(path);
-        } else {
-            take.push(path);
-        }
-    }
-    for unit in conflict_units {
-        let same = git_base(repo_path)
-            .args(["diff", "--quiet", head, theirs, "--", &unit])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !same {
-            outcome.conflicts.push(UnitConflict {
-                unit,
-                their_commit: theirs.to_string(),
-            });
-        }
-    }
+    let plan = prepare_their_change_plan(their_changes, &our_units);
+    let sides = IntegrationSides { repo_path, machine, head, theirs };
+    let conflicts = gather_unit_conflicts(&sides, &plan.conflict_units);
 
-    let checkout_from = |rev: &str, paths: &[String]| -> Result<()> {
-        for chunk in paths.chunks(100) {
-            let mut co = git_base(repo_path);
-            co.args(["checkout", "-q", rev, "--"]);
-            co.args(chunk);
-            run_git_checked(co, "checkout files")?;
-        }
-        Ok(())
-    };
-    let remove_paths = |paths: &[String]| -> Result<()> {
-        for chunk in paths.chunks(100) {
-            let mut rm = git_base(repo_path);
-            rm.args(["rm", "-q", "-f", "--ignore-unmatch", "--"]);
-            rm.args(chunk);
-            run_git_checked(rm, "rm files")?;
-        }
-        Ok(())
-    };
-
-    if adopt_theirs {
-        // Move onto the compacted history, then put back every game this PC changed since the
-        // last sync (those snapshots exist nowhere else).
-        let mut co = git_base(repo_path);
-        co.args(["checkout", "-q", "-f", "-B", branch, theirs]);
-        run_git_checked(co, "checkout compacted history")?;
-        if our_units.is_empty() {
-            outcome.kind = IntegrationKind::FastForward;
-        } else {
-            let mut ours_take = Vec::new();
-            let mut ours_remove = Vec::new();
-            for (status, path) in diff_name_status(repo_path, theirs, head)? {
-                if unit_of_path(&path).is_some_and(|u| our_units.contains(&u)) {
-                    // Relative to their tree, 'D' means the file is absent on this PC.
-                    if status == 'D' {
-                        ours_remove.push(path);
-                    } else {
-                        ours_take.push(path);
-                    }
-                }
-            }
-            checkout_from(head, &ours_take)?;
-            remove_paths(&ours_remove)?;
-            commit_all_if_changed(
-                repo_path,
-                &format!("Carry over this PC's saves after the history was compacted\n\nMachine: {machine}"),
-            )?;
-        }
-        // The old history now hangs off nothing here; its saves live on in the commits above.
-        prune_unreachable(repo_path);
+    let kind = if adopt_theirs {
+        adopt_compacted_history(&sides, branch, &our_units)?
     } else {
-        // This PC compacted; the remote still has the old history plus something new. Take the
-        // new saves as an ordinary snapshot; the next upload replaces the remote history.
-        if take.is_empty() && remove.is_empty() {
-            outcome.kind = IntegrationKind::LocalAhead;
-        } else {
-            checkout_from(theirs, &take)?;
-            remove_paths(&remove)?;
-            commit_all_if_changed(
-                repo_path,
-                &format!("Combine saves from the cloud\n\nMachine: {machine}"),
-            )?;
-        }
-    }
-    Ok(outcome)
+        snapshot_remote_saves(&sides, &plan)?
+    };
+    Ok(IntegrationOutcome {
+        kind,
+        updated_units: plan.updated_units,
+        conflicts,
+    })
 }
 
 fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
@@ -600,17 +521,7 @@ fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<Integrati
 
     let Some(head) = head_commit(repo_path) else {
         // Fresh local repository: adopt the remote history as-is.
-        let mut co = git_base(repo_path);
-        co.args(["checkout", "-q", "-f", "-B", &branch, &remote_ref]);
-        run_git_checked(co, "checkout remote branch")?;
-        let mut cmd = git_base(repo_path);
-        cmd.args(["ls-tree", "-r", "--name-only", "-z", "HEAD"]);
-        let listing = run_git_checked(cmd, "ls-tree")?;
-        return Ok(IntegrationOutcome {
-            kind: IntegrationKind::FastForward,
-            updated_units: listing.split('\0').filter_map(unit_of_path).collect(),
-            conflicts: Vec::new(),
-        });
+        return adopt_remote_history(repo_path, &branch, &remote_ref);
     };
 
     if head == theirs {
@@ -618,12 +529,7 @@ fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<Integrati
     }
 
     // The working tree is derived data; make sure it matches HEAD before moving it.
-    let mut reset = git_base(repo_path);
-    reset.args(["reset", "-q", "--hard", "HEAD"]);
-    run_git_checked(reset, "reset --hard")?;
-    let mut clean = git_base(repo_path);
-    clean.args(["clean", "-q", "-fd"]);
-    run_git_checked(clean, "clean")?;
+    reset_working_tree(repo_path)?;
 
     let base = git_out(repo_path, &["merge-base", &head, &theirs]).filter(|s| !s.is_empty());
 
@@ -635,83 +541,239 @@ fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<Integrati
     }
 
     if base.as_deref() == Some(head.as_str()) {
-        let changed = diff_name_status(repo_path, &head, &theirs)?;
-        let mut ff = git_base(repo_path);
-        ff.args(["merge", "-q", "--ff-only", &theirs]);
-        run_git_checked(ff, "merge --ff-only")?;
-        return Ok(IntegrationOutcome {
-            kind: IntegrationKind::FastForward,
-            updated_units: changed.iter().filter_map(|(_, p)| unit_of_path(p)).collect(),
-            conflicts: Vec::new(),
-        });
+        return fast_forward_to_remote(repo_path, &head, &theirs);
     }
 
     // Diverged (or unrelated histories): combine per profile folder.
-    let base_rev = base.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
-    let their_changes = diff_name_status(repo_path, &base_rev, &theirs)?;
-    let our_units: BTreeSet<String> = diff_name_status(repo_path, &base_rev, &head)?
+    let sides = IntegrationSides { repo_path, machine, head: &head, theirs: &theirs };
+    merge_diverged_history(&sides, base)
+}
+
+/// This repository's HEAD and the fetched remote commit being integrated into it.
+struct IntegrationSides<'a> {
+    repo_path: &'a Path,
+    machine: &'a str,
+    head: &'a str,
+    theirs: &'a str,
+}
+
+/// How the remote's changes split up against the profile folders this side changed.
+#[derive(Default)]
+struct TheirChangePlan {
+    /// Their changed files in games this side did not touch.
+    take: Vec<String>,
+    /// Their deleted files in games this side did not touch.
+    remove: Vec<String>,
+    updated_units: BTreeSet<String>,
+    /// Profile folders both sides changed.
+    conflict_units: BTreeSet<String>,
+}
+
+fn reset_working_tree(repo_path: &Path) -> Result<()> {
+    let mut reset = git_base(repo_path);
+    reset.args(["reset", "-q", "--hard", "HEAD"]);
+    run_git_checked(reset, "reset --hard")?;
+    let mut clean = git_base(repo_path);
+    clean.args(["clean", "-q", "-fd"]);
+    run_git_checked(clean, "clean")?;
+    Ok(())
+}
+
+fn gather_compaction_base(repo_path: &Path, branch: &str, head: &str, theirs: &str) -> String {
+    // The last remote state this repository took in. Repositories that synced before this was
+    // recorded fall back to where the remote branch pointed before the fetch.
+    sync_base(repo_path)
+        .or_else(|| rev_parse(repo_path, &format!("origin/{branch}@{{1}}")))
+        .or_else(|| git_out(repo_path, &["merge-base", head, theirs]).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| EMPTY_TREE.to_string())
+}
+
+fn gather_changed_units(repo_path: &Path, base: &str, rev: &str) -> Result<BTreeSet<String>> {
+    Ok(diff_name_status(repo_path, base, rev)?
         .iter()
         .filter_map(|(_, p)| unit_of_path(p))
-        .collect();
+        .collect())
+}
 
-    let mut merge = git_base(repo_path);
-    merge.args(["merge", "-q", "-s", "ours", "--no-commit"]);
-    if base.is_none() {
-        merge.arg("--allow-unrelated-histories");
-    }
-    merge.arg(&theirs);
-    run_git_checked(merge, "merge -s ours")?;
-
-    let mut outcome = IntegrationOutcome {
-        kind: IntegrationKind::Merged,
-        ..Default::default()
-    };
-    let mut take: Vec<String> = Vec::new();
-    let mut remove: Vec<String> = Vec::new();
-    let mut conflict_units: BTreeSet<String> = BTreeSet::new();
+fn prepare_their_change_plan(
+    their_changes: Vec<(char, String)>,
+    our_units: &BTreeSet<String>,
+) -> TheirChangePlan {
+    let mut plan = TheirChangePlan::default();
     for (status, path) in their_changes {
         let Some(unit) = unit_of_path(&path) else {
             continue; // repository-level files are regenerated locally
         };
         if our_units.contains(&unit) {
-            conflict_units.insert(unit);
+            plan.conflict_units.insert(unit);
             continue;
         }
-        outcome.updated_units.insert(unit);
+        plan.updated_units.insert(unit);
         if status == 'D' {
-            remove.push(path);
+            plan.remove.push(path);
         } else {
-            take.push(path);
+            plan.take.push(path);
         }
     }
-    // A profile both sides changed identically is not a conflict.
+    plan
+}
+
+/// A profile both sides changed identically is not a conflict.
+fn gather_unit_conflicts(sides: &IntegrationSides, conflict_units: &BTreeSet<String>) -> Vec<UnitConflict> {
+    let mut conflicts = Vec::new();
     for unit in conflict_units {
-        let same = git_base(repo_path)
-            .args(["diff", "--quiet", &head, &theirs, "--", &unit])
+        let same = git_base(sides.repo_path)
+            .args(["diff", "--quiet", sides.head, sides.theirs, "--", unit])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if !same {
-            outcome.conflicts.push(UnitConflict {
-                unit,
-                their_commit: theirs.clone(),
+            conflicts.push(UnitConflict {
+                unit: unit.clone(),
+                their_commit: sides.theirs.to_string(),
             });
         }
     }
+    conflicts
+}
 
-    for chunk in take.chunks(100) {
+fn checkout_paths_from(repo_path: &Path, rev: &str, paths: &[String], step_desc: &str) -> Result<()> {
+    for chunk in paths.chunks(100) {
         let mut co = git_base(repo_path);
-        co.args(["checkout", "-q", &theirs, "--"]);
+        co.args(["checkout", "-q", rev, "--"]);
         co.args(chunk);
-        run_git_checked(co, "checkout remote files")?;
+        run_git_checked(co, step_desc)?;
     }
-    for chunk in remove.chunks(100) {
+    Ok(())
+}
+
+fn remove_tracked_paths(repo_path: &Path, paths: &[String], step_desc: &str) -> Result<()> {
+    for chunk in paths.chunks(100) {
         let mut rm = git_base(repo_path);
         rm.args(["rm", "-q", "-f", "--ignore-unmatch", "--"]);
         rm.args(chunk);
-        run_git_checked(rm, "rm remote-deleted files")?;
+        run_git_checked(rm, step_desc)?;
     }
+    Ok(())
+}
 
+fn adopt_compacted_history(
+    sides: &IntegrationSides,
+    branch: &str,
+    our_units: &BTreeSet<String>,
+) -> Result<IntegrationKind> {
+    // Move onto the compacted history, then put back every game this PC changed since the
+    // last sync (those snapshots exist nowhere else).
+    let mut co = git_base(sides.repo_path);
+    co.args(["checkout", "-q", "-f", "-B", branch, sides.theirs]);
+    run_git_checked(co, "checkout compacted history")?;
+    let kind = if our_units.is_empty() {
+        IntegrationKind::FastForward
+    } else {
+        carry_over_local_units(sides, our_units)?;
+        IntegrationKind::Merged
+    };
+    // The old history now hangs off nothing here; its saves live on in the commits above.
+    prune_unreachable(sides.repo_path);
+    Ok(kind)
+}
+
+fn carry_over_local_units(sides: &IntegrationSides, our_units: &BTreeSet<String>) -> Result<()> {
+    let mut ours_take = Vec::new();
+    let mut ours_remove = Vec::new();
+    for (status, path) in diff_name_status(sides.repo_path, sides.theirs, sides.head)? {
+        if unit_of_path(&path).is_some_and(|u| our_units.contains(&u)) {
+            // Relative to their tree, 'D' means the file is absent on this PC.
+            if status == 'D' {
+                ours_remove.push(path);
+            } else {
+                ours_take.push(path);
+            }
+        }
+    }
+    checkout_paths_from(sides.repo_path, sides.head, &ours_take, "checkout files")?;
+    remove_tracked_paths(sides.repo_path, &ours_remove, "rm files")?;
+    commit_all_if_changed(
+        sides.repo_path,
+        &format!("Carry over this PC's saves after the history was compacted\n\nMachine: {}", sides.machine),
+    )?;
+    Ok(())
+}
+
+fn snapshot_remote_saves(sides: &IntegrationSides, plan: &TheirChangePlan) -> Result<IntegrationKind> {
+    // This PC compacted; the remote still has the old history plus something new. Take the
+    // new saves as an ordinary snapshot; the next upload replaces the remote history.
+    if plan.take.is_empty() && plan.remove.is_empty() {
+        return Ok(IntegrationKind::LocalAhead);
+    }
+    checkout_paths_from(sides.repo_path, sides.theirs, &plan.take, "checkout files")?;
+    remove_tracked_paths(sides.repo_path, &plan.remove, "rm files")?;
+    commit_all_if_changed(
+        sides.repo_path,
+        &format!("Combine saves from the cloud\n\nMachine: {}", sides.machine),
+    )?;
+    Ok(IntegrationKind::Merged)
+}
+
+fn adopt_remote_history(repo_path: &Path, branch: &str, remote_ref: &str) -> Result<IntegrationOutcome> {
+    let mut co = git_base(repo_path);
+    co.args(["checkout", "-q", "-f", "-B", branch, remote_ref]);
+    run_git_checked(co, "checkout remote branch")?;
+    let mut cmd = git_base(repo_path);
+    cmd.args(["ls-tree", "-r", "--name-only", "-z", "HEAD"]);
+    let listing = run_git_checked(cmd, "ls-tree")?;
+    Ok(IntegrationOutcome {
+        kind: IntegrationKind::FastForward,
+        updated_units: listing.split('\0').filter_map(unit_of_path).collect(),
+        conflicts: Vec::new(),
+    })
+}
+
+fn fast_forward_to_remote(repo_path: &Path, head: &str, theirs: &str) -> Result<IntegrationOutcome> {
+    let changed = diff_name_status(repo_path, head, theirs)?;
+    let mut ff = git_base(repo_path);
+    ff.args(["merge", "-q", "--ff-only", theirs]);
+    run_git_checked(ff, "merge --ff-only")?;
+    Ok(IntegrationOutcome {
+        kind: IntegrationKind::FastForward,
+        updated_units: changed.iter().filter_map(|(_, p)| unit_of_path(p)).collect(),
+        conflicts: Vec::new(),
+    })
+}
+
+fn merge_diverged_history(sides: &IntegrationSides, base: Option<String>) -> Result<IntegrationOutcome> {
+    let base_rev = base.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
+    let their_changes = diff_name_status(sides.repo_path, &base_rev, sides.theirs)?;
+    let our_units = gather_changed_units(sides.repo_path, &base_rev, sides.head)?;
+
+    start_ours_merge(sides.repo_path, sides.theirs, base.as_deref())?;
+
+    let plan = prepare_their_change_plan(their_changes, &our_units);
+    let conflicts = gather_unit_conflicts(sides, &plan.conflict_units);
+
+    checkout_paths_from(sides.repo_path, sides.theirs, &plan.take, "checkout remote files")?;
+    remove_tracked_paths(sides.repo_path, &plan.remove, "rm remote-deleted files")?;
+    commit_cloud_merge(sides.repo_path, sides.machine)?;
+    Ok(IntegrationOutcome {
+        kind: IntegrationKind::Merged,
+        updated_units: plan.updated_units,
+        conflicts,
+    })
+}
+
+/// Records `theirs` as merged while keeping this side's tree; files are then taken per profile.
+fn start_ours_merge(repo_path: &Path, theirs: &str, base: Option<&str>) -> Result<()> {
+    let mut merge = git_base(repo_path);
+    merge.args(["merge", "-q", "-s", "ours", "--no-commit"]);
+    if base.is_none() {
+        merge.arg("--allow-unrelated-histories");
+    }
+    merge.arg(theirs);
+    run_git_checked(merge, "merge -s ours")?;
+    Ok(())
+}
+
+fn commit_cloud_merge(repo_path: &Path, machine: &str) -> Result<()> {
     let mut commit = git_base(repo_path);
     commit.args([
         "commit",
@@ -721,7 +783,7 @@ fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<Integrati
         &format!("Combine saves from the cloud\n\nMachine: {machine}"),
     ]);
     run_git_checked(commit, "commit merge")?;
-    Ok(outcome)
+    Ok(())
 }
 
 /// Fetches and integrates `origin` into `repo_path` (see [`integrate_remote`]).

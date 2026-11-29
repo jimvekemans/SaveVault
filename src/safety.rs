@@ -5,6 +5,7 @@
 //! local safety folder so any such action can be undone. Also hosts the zip / tar readers
 //! used for imports, which never write outside their destination.
 
+use crate::models::GameId;
 use crate::chunker::normalize_rel_path;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
 use crate::sync_engine::collect_root_files;
@@ -23,7 +24,7 @@ const BACKUP_INFO_FILE: &str = "savevault_backup.json";
 /// Description stored inside every safety backup / exported bundle.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupInfo {
-    pub game_id: String,
+    pub game_id: GameId,
     pub game_name: String,
     #[serde(default)]
     pub profile: String,
@@ -56,7 +57,7 @@ pub fn safety_root(config: &AppConfig) -> PathBuf {
 }
 
 fn game_safety_dir(config: &AppConfig, game: &GameEntry) -> PathBuf {
-    safety_root(config).join(game.id.replace([':', '/', '\\'], "_"))
+    safety_root(config).join(game.id.as_str().replace([':', '/', '\\'], "_"))
 }
 
 fn slug(text: &str) -> String {

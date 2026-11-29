@@ -38,7 +38,7 @@ fn health_color(health: &GameHealth, pal: &JizihubPalette) -> egui::Color32 {
         GameHealth::Protected => pal.ok_fg,
         GameHealth::ChangesPending | GameHealth::NeverBackedUp | GameHealth::Running => pal.accent_text,
         GameHealth::Conflict | GameHealth::NeedsReview => pal.warn_fg,
-        GameHealth::NoSavesYet | GameHealth::NotInstalled | GameHealth::Unavailable | GameHealth::Paused => pal.text_3,
+        GameHealth::NoSavesYet | GameHealth::NotInstalled | GameHealth::Unavailable | GameHealth::Paused | GameHealth::StorePaused => pal.text_3,
     }
 }
 
@@ -122,7 +122,7 @@ impl SaveGameManagerApp {
         glass_frame_3(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                render_badge(ui, pal, "WELCOME", true);
+                render_badge(ui, pal, "WELCOME", BadgeStyle::Accent);
                 ui.heading("Let's protect your saves");
             });
             ui.label(
@@ -132,6 +132,8 @@ impl SaveGameManagerApp {
                 )
                 .color(pal.text_2),
             );
+            ui.add_space(6.0);
+            self.render_onboarding_store_choice(ui, pal);
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 let db_ready = self.db.is_some();
@@ -162,6 +164,28 @@ impl SaveGameManagerApp {
         });
     }
 
+    /// "Look in:" with a switch for every store that has a folder on this PC.
+    fn render_onboarding_store_choice(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Look in:").color(pal.text_2));
+            let tracked: BTreeSet<Provider> = self.config.games.iter().map(|g| g.provider).collect();
+            let present = self.config.provider_libraries.iter_mut().filter(|library| {
+                tracked.contains(&library.provider) || library.library_paths.iter().any(|path| path.exists())
+            });
+            for library in present {
+                changed |= ui.checkbox(&mut library.enabled, library.provider.display_name()).changed();
+            }
+        });
+        ui.small(
+            egui::RichText::new("Stores not listed have no folder or game on this PC yet. Change this any time in Settings > Game stores.")
+                .color(pal.text_3),
+        );
+        if changed {
+            self.persist_config();
+        }
+    }
+
     fn render_scan_banner(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let Some(text) = self.scan_banner.clone() else {
             return;
@@ -171,7 +195,7 @@ impl SaveGameManagerApp {
         glass_frame_2(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                render_badge(ui, pal, "SCAN", true);
+                render_badge(ui, pal, "SCAN", BadgeStyle::Accent);
                 ui.label(text);
                 if !self.suggestions.is_empty()
                     && outline_orange_button(ui, pal, !self.busy, "Use all precise locations")
@@ -194,14 +218,14 @@ impl SaveGameManagerApp {
         });
         ui.add_space(6.0);
         if apply_all {
-            let include_config = self.config.include_config_roots;
-            let ids: Vec<String> = self.suggestions.keys().cloned().collect();
+            let config_roots = self.config.config_roots();
+            let ids: Vec<GameId> = self.suggestions.keys().cloned().collect();
             for id in &ids {
                 if let (Some(det), Some(game)) = (
                     self.suggestions.remove(id),
-                    self.config.games.iter_mut().find(|g| &g.id == id),
+                    self.config.games.iter_mut().find(|g| g.id == id),
                 ) {
-                    apply_detection(game, &det, include_config);
+                    apply_detection(game, &det, config_roots);
                 }
             }
             self.persist_config();
@@ -209,7 +233,7 @@ impl SaveGameManagerApp {
             self.refresh_selected_game_files();
             self.scan_banner = None;
             self.set_status(format!("Updated the save location of {} game(s).", ids.len()), false);
-            self.start_sync(ids, None, "Snapshot with new locations".to_string(), false);
+            self.start_sync(ids, None, "Snapshot with new locations".to_string(), SyncKind::Bulk);
         } else if dismiss {
             self.scan_banner = None;
         }
@@ -220,14 +244,14 @@ impl SaveGameManagerApp {
         if self.untracked.is_empty() {
             return;
         }
-        let mut track: Vec<String> = Vec::new();
-        let mut ignore: Vec<String> = Vec::new();
+        let mut track: Vec<GameId> = Vec::new();
+        let mut ignore: Vec<GameId> = Vec::new();
         let mut track_all = false;
         let mut hide = false;
         glass_frame_2(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                render_badge(ui, pal, "NOT PROTECTED YET", true);
+                render_badge(ui, pal, "NOT PROTECTED YET", BadgeStyle::Accent);
                 ui.label(format!("{} installed game(s) are not in your list:", self.untracked.len()));
                 if accent_button(ui, pal, !self.busy, "Protect all").clicked() {
                     track_all = true;
@@ -289,7 +313,7 @@ impl SaveGameManagerApp {
         }
         self.persist_config();
         if !sync_ids.is_empty() {
-            self.start_sync(sync_ids, None, "First snapshot of newly protected games".to_string(), false);
+            self.start_sync(sync_ids, None, "First snapshot of newly protected games".to_string(), SyncKind::Bulk);
         }
     }
 
@@ -336,7 +360,7 @@ impl SaveGameManagerApp {
                         self.set_status("Enter a name and pick the save folder.", true);
                     } else {
                         let slug = slugify_game_name(&name);
-                        let id = format!("{}:{}", self.add_game_draft.provider.slug(), slug);
+                        let id = GameId::for_slug(self.add_game_draft.provider, &slug);
                         if self.config.games.iter().any(|g| g.id == id) {
                             self.set_status(format!("'{name}' is already in your list."), true);
                         } else {
@@ -408,6 +432,18 @@ impl SaveGameManagerApp {
             } else if self.filter == GameFilter::Attention {
                 self.filter = GameFilter::All;
             }
+            let paused_count = self
+                .config
+                .games
+                .iter()
+                .filter(|g| self.config.store_state(g.provider) == StoreState::Off)
+                .count();
+            if paused_count > 0 {
+                ui.selectable_value(&mut self.filter, GameFilter::StorePaused, format!("Paused ({paused_count})"))
+                    .on_hover_text("Games whose store is turned off in Settings > Game stores");
+            } else if self.filter == GameFilter::StorePaused {
+                self.filter = GameFilter::All;
+            }
             if stores.len() > 1 {
                 for p in stores {
                     ui.selectable_value(&mut self.filter, GameFilter::Store(p), p.display_name());
@@ -418,7 +454,7 @@ impl SaveGameManagerApp {
 
         let needle = self.search.trim().to_lowercase();
         struct Row {
-            id: String,
+            id: GameId,
             name: String,
             store: &'static str,
             health: GameHealth,
@@ -443,6 +479,7 @@ impl SaveGameManagerApp {
             .filter(|r| match self.filter {
                 GameFilter::All => true,
                 GameFilter::Attention => needs_attention(&r.health),
+                GameFilter::StorePaused => r.health == GameHealth::StorePaused,
                 GameFilter::Store(p) => r.store == p.display_name(),
             })
             .collect();
@@ -452,7 +489,7 @@ impl SaveGameManagerApp {
                 .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
-        let mut clicked: Option<String> = None;
+        let mut clicked: Option<GameId> = None;
         egui::ScrollArea::vertical()
             .id_salt("games_list_scroll")
             .auto_shrink([false, false])
@@ -470,7 +507,7 @@ impl SaveGameManagerApp {
                 }
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for row in &rows {
-                    let selected = self.selected_game_id.as_deref() == Some(row.id.as_str());
+                    let selected = self.selected_game_id.as_ref() == Some(&row.id);
                     let color = health_color(&row.health, pal);
                     let frame = egui::Frame::new()
                         .fill(if selected { pal.accent_soft } else { egui::Color32::TRANSPARENT })
@@ -535,15 +572,15 @@ impl SaveGameManagerApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.heading(&game.name);
-            render_badge(ui, pal, game.provider.display_name(), false);
+            render_badge(ui, pal, game.provider.display_name(), BadgeStyle::Subtle);
             status_dot(ui, health_color(&health, pal));
             ui.label(egui::RichText::new(health.label()).color(health_color(&health, pal)));
             if !game.profiles.is_empty() {
-                render_badge(ui, pal, &format!("Profile: {}", game.profile_name(&game.active_profile)), true);
+                render_badge(ui, pal, &format!("Profile: {}", game.profile_name(&game.active_profile)), BadgeStyle::Accent);
             }
             if let Some(meta) = &game.retroarch {
                 if meta.kbm_enabled {
-                    render_badge(ui, pal, "KBM OVERRIDE", true);
+                    render_badge(ui, pal, "KBM OVERRIDE", BadgeStyle::Accent);
                 }
                 if accent_button(ui, pal, !self.busy, "Launch in RetroArch").clicked() {
                     actions.push(GameAction::LaunchRetroArch);
@@ -597,14 +634,14 @@ impl SaveGameManagerApp {
         }
     }
 
-    fn with_game_mut(&mut self, id: &str, edit: impl FnOnce(&mut GameEntry)) {
+    fn with_game_mut(&mut self, id: &GameId, edit: impl FnOnce(&mut GameEntry)) {
         if let Some(g) = self.config.games.iter_mut().find(|g| g.id == id) {
             edit(g);
             self.persist_config();
         }
     }
 
-    fn set_manual_location(&mut self, id: &str, dir: PathBuf) {
+    fn set_manual_location(&mut self, id: &GameId, dir: PathBuf) {
         self.with_game_mut(id, |g| {
             g.save_dir_template = tokenize_path(&dir, &PathContext::for_game(g));
             g.save_dir = dir;
@@ -627,7 +664,7 @@ impl SaveGameManagerApp {
         match action {
             GameAction::Sync(label) => {
                 self.sync_label_input.clear();
-                self.start_sync(vec![id], label, format!("Back up {}", game.name), false);
+                self.start_sync(vec![id], label, format!("Back up {}", game.name), SyncKind::OneGame);
             }
             GameAction::LaunchRetroArch => self.launch_retroarch_game_action(&id),
             GameAction::AttachRetroArchRom => {
@@ -660,13 +697,13 @@ impl SaveGameManagerApp {
                         kbm_profile: self.config.default_kbm_profile.clone(),
                         kbm_customized: false,
                     };
-                    let include_cfg = self.config.include_config_roots;
+                    let config_roots = self.config.config_roots();
                     let db = self.db.clone();
                     self.with_game_mut(&id, |g| {
                         g.retroarch = Some(new_meta);
                         if g.save_dir.as_os_str().is_empty() {
                             let det = crate::detect::detect_game(g, db.as_deref());
-                            crate::detect::apply_detection(g, &det, include_cfg);
+                            crate::detect::apply_detection(g, &det, config_roots);
                         }
                     });
                 }
@@ -701,12 +738,12 @@ impl SaveGameManagerApp {
             GameAction::OpenFolder(path) => open_folder(&path),
             GameAction::OpenEditor(path) => self.open_file_in_editor(&path),
             GameAction::ApplySuggestion => {
-                let include_config = self.config.include_config_roots;
+                let config_roots = self.config.config_roots();
                 if let Some(det) = self.suggestions.remove(&id) {
-                    self.with_game_mut(&id, |g| apply_detection(g, &det, include_config));
+                    self.with_game_mut(&id, |g| apply_detection(g, &det, config_roots));
                     self.invalidate_game_caches();
                     self.refresh_selected_game_files();
-                    self.start_sync(vec![id], None, format!("Snapshot {} from its new location", game.name), false);
+                    self.start_sync(vec![id], None, format!("Snapshot {} from its new location", game.name), SyncKind::OneGame);
                 }
             }
             GameAction::DismissSuggestion => {
@@ -731,7 +768,7 @@ impl SaveGameManagerApp {
                     });
                     g.enabled = true;
                 });
-                self.start_sync(vec![id], None, format!("First snapshot of {}", game.name), false);
+                self.start_sync(vec![id], None, format!("First snapshot of {}", game.name), SyncKind::OneGame);
             }
             GameAction::ChooseFolder => {
                 let mut dialog = rfd::FileDialog::new();
@@ -745,7 +782,7 @@ impl SaveGameManagerApp {
                 }
                 if let Some(dir) = dialog.pick_folder() {
                     self.set_manual_location(&id, dir);
-                    self.start_sync(vec![id], None, format!("First snapshot of {}", game.name), false);
+                    self.start_sync(vec![id], None, format!("First snapshot of {}", game.name), SyncKind::OneGame);
                 }
             }
             GameAction::ResolveConflict { use_cloud } => self.start_resolve_conflict(id, use_cloud),
@@ -762,7 +799,7 @@ impl SaveGameManagerApp {
                 self.detail_tab = DetailTab::Profiles;
             }
             GameAction::SaveLabel(commit, label) => {
-                match set_save_state_label(&mut self.config, &id, &commit, &label) {
+                match set_save_state_label(&mut self.config, &id, &Revision::new(&commit), &label) {
                     Ok(()) => {
                         self.persist_config();
                         self.editing_label_commit = None;
@@ -850,7 +887,7 @@ impl SaveGameManagerApp {
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    render_badge(ui, pal, "TIP", true);
+                    render_badge(ui, pal, "TIP", BadgeStyle::Accent);
                     ui.strong("A more precise save location is known");
                 });
                 ui.small(egui::RichText::new(&det.info.reason).color(pal.text_3));
@@ -957,7 +994,7 @@ impl SaveGameManagerApp {
         ui.add_space(8.0);
 
         if let Some(meta) = &game.retroarch {
-            if self.save_states_cache.as_ref().map(|(id, _)| id.as_str()) != Some(game.id.as_str())
+            if self.save_states_cache.as_ref().map(|(id, _)| id) != Some(&game.id)
             {
                 let states = crate::retroarch::list_retroarch_save_states(game);
                 self.save_states_cache = Some((game.id.clone(), states));
@@ -971,7 +1008,7 @@ impl SaveGameManagerApp {
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    render_badge(ui, pal, "RETROARCH LAUNCHER", true);
+                    render_badge(ui, pal, "RETROARCH LAUNCHER", BadgeStyle::Accent);
                     ui.strong(format!("Core: {}", meta.core_name));
                     if let Some(sys) = &meta.system_name {
                         ui.label(egui::RichText::new(sys).small().color(pal.text_3));
@@ -980,11 +1017,9 @@ impl SaveGameManagerApp {
                         render_badge(
                             ui,
                             pal,
-                            &format!("KBM ON ({:.0}x)", meta.kbm_profile.mouse_sensitivity),
-                            true,
-                        );
+                            &format!("KBM ON ({:.0}x)", meta.kbm_profile.mouse_sensitivity), BadgeStyle::Accent);
                     } else {
-                        render_badge(ui, pal, "GAMEPAD MODE", false);
+                        render_badge(ui, pal, "GAMEPAD MODE", BadgeStyle::Subtle);
                     }
                 });
                 ui.label(
@@ -1086,7 +1121,7 @@ impl SaveGameManagerApp {
                 actions.push(GameAction::RefreshFiles);
             }
         });
-        if self.cached_files_for_game.as_deref() != Some(game.id.as_str()) {
+        if self.cached_files_for_game.as_ref() != Some(&game.id) {
             actions.push(GameAction::RefreshFiles);
         }
         for f in self.available_files_cache.iter().take(200) {
@@ -1135,9 +1170,9 @@ impl SaveGameManagerApp {
         glass_frame_2(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                render_badge(ui, pal, &meta.core_name, false);
+                render_badge(ui, pal, &meta.core_name, BadgeStyle::Subtle);
                 if self.running.contains(&id) {
-                    render_badge(ui, pal, "LIVE HOT-RELOAD ACTIVE", true);
+                    render_badge(ui, pal, "LIVE HOT-RELOAD ACTIVE", BadgeStyle::Accent);
                 }
                 if accent_button(ui, pal, !self.busy, "Launch in RetroArch").clicked() {
                     actions.push(GameAction::LaunchRetroArch);
@@ -1214,7 +1249,7 @@ impl SaveGameManagerApp {
         let editor_outcome = render_kbm_profile_editor(
             ui,
             pal,
-            &id,
+            id.as_str(),
             Some(&game.name),
             KbmRebindScope::Game(id.clone()),
             &mut meta.kbm_profile,
@@ -1268,7 +1303,7 @@ impl SaveGameManagerApp {
                 glass_frame_2(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        render_badge(ui, pal, "ONE-TIME SETUP NEEDED", true);
+                        render_badge(ui, pal, "ONE-TIME SETUP NEEDED", BadgeStyle::Accent);
                         ui.label(egui::RichText::new(reason).color(pal.warn_fg));
                     });
                     ui.small(
@@ -1363,13 +1398,13 @@ impl SaveGameManagerApp {
                     );
                     ui.label(egui::RichText::new(&c.timestamp).small().color(pal.text_3));
                     if i == 0 && needle.is_empty() {
-                        render_badge(ui, pal, "LATEST", false);
+                        render_badge(ui, pal, "LATEST", BadgeStyle::Subtle);
                     }
                     if let Some(lbl) = &c.label {
-                        render_badge(ui, pal, lbl, true);
+                        render_badge(ui, pal, lbl, BadgeStyle::Accent);
                     }
                     if let Some(m) = &c.machine {
-                        render_badge(ui, pal, m, false);
+                        render_badge(ui, pal, m, BadgeStyle::Subtle);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if outline_orange_button(ui, pal, !self.busy, "Restore...").clicked() {
@@ -1438,7 +1473,7 @@ impl SaveGameManagerApp {
             return;
         }
 
-        if self.profile_cache.as_ref().map(|(id, _)| id.as_str()) != Some(game.id.as_str()) {
+        if self.profile_cache.as_ref().map(|(id, _)| id) != Some(&game.id) {
             self.profile_cache = Some((game.id.clone(), profile_summaries(&self.config, &game.id)));
         }
         let summaries = self.profile_cache.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
@@ -1450,7 +1485,7 @@ impl SaveGameManagerApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(&p.name);
                     if p.active {
-                        render_badge(ui, pal, "IN USE", true);
+                        render_badge(ui, pal, "IN USE", BadgeStyle::Accent);
                     }
                     if !p.note.is_empty() {
                         ui.label(egui::RichText::new(&p.note).small().color(pal.text_3));
@@ -1527,7 +1562,7 @@ impl SaveGameManagerApp {
                 let short = commit[..commit.len().min(7)].to_string();
                 let mut clear = false;
                 ui.horizontal(|ui| {
-                    render_badge(ui, pal, &format!("Starts from snapshot {short}"), true);
+                    render_badge(ui, pal, &format!("Starts from snapshot {short}"), BadgeStyle::Accent);
                     if ui.small_button("x").clicked() {
                         clear = true;
                     }
@@ -1662,7 +1697,12 @@ impl SaveGameManagerApp {
                     let mut enabled = root.enabled;
                     let mut shared = root.shared_across_profiles;
                     let c1 = ui.checkbox(&mut enabled, "").changed();
-                    render_badge(ui, pal, root.kind.display_name(), root.enabled);
+                    render_badge(
+                        ui,
+                        pal,
+                        root.kind.display_name(),
+                        if root.enabled { BadgeStyle::Accent } else { BadgeStyle::Subtle },
+                    );
                     ui.label(&root.label);
                     let c2 = ui.checkbox(&mut shared, "Same for every profile").changed();
                     if c1 || c2 {
@@ -1750,7 +1790,7 @@ impl SaveGameManagerApp {
             egui::RichText::new("One pattern per line, e.g. autosave*  or  Screenshots  or  **/*.log")
                 .color(pal.text_3),
         );
-        if self.exclude_buffer.as_ref().map(|(g, _)| g.as_str()) != Some(id.as_str()) {
+        if self.exclude_buffer.as_ref().map(|(g, _)| g) != Some(&id) {
             self.exclude_buffer = Some((id.clone(), game.exclude_globs.join("\n")));
         }
         if let Some((_, text)) = self.exclude_buffer.as_mut() {
@@ -1951,7 +1991,7 @@ impl SaveGameManagerApp {
             )
             .color(pal.text_3),
         );
-        if self.safety_cache.as_ref().map(|(g, _)| g.as_str()) != Some(id.as_str()) {
+        if self.safety_cache.as_ref().map(|(g, _)| g) != Some(&id) {
             self.safety_cache = Some((id.clone(), list_safety_backups(&self.config, game)));
         }
         let backups = self.safety_cache.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
@@ -1984,7 +2024,7 @@ impl SaveGameManagerApp {
 
 /// Counts installed mod entries for the selected game, cached until the game changes.
 fn scan_mod_fingerprint_cached(app: &mut SaveGameManagerApp, game: &GameEntry) -> Option<usize> {
-    if app.mods_cache.as_ref().map(|(id, _)| id.as_str()) != Some(game.id.as_str()) {
+    if app.mods_cache.as_ref().map(|(id, _)| id) != Some(&game.id) {
         let count = scan_mod_fingerprint(&game.mod_sources).map(|f| f.entries.len());
         app.mods_cache = Some((game.id.clone(), count));
     }

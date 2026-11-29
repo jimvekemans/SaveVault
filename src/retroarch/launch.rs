@@ -132,14 +132,21 @@ fn reap_in_background(mut child: std::process::Child) {
         });
 }
 
+/// How long a bridge started by SaveVault may outlive this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeLifetime {
+    /// The desktop app: closing SaveVault always removes its virtual pad.
+    EndsWithThisProcess,
+    /// One-shot CLI commands such as `--launch`, which exit long before the game does.
+    EndsWithRetroArch,
+}
+
 /// Starts `retroarch-mkb-bridge --attach` for the RetroArch game that is running or about to
 /// start. The bridge exits on its own when RetroArch does (or after a short wait if no KBM game
 /// shows up), so nothing is left running in the background.
 ///
-/// With `tie_to_this_process` the bridge also stops when this process exits. The desktop app
-/// uses that so closing SaveVault always removes its virtual pad; one-shot CLI commands such as
-/// `--launch` leave it off because they exit long before the game does.
-pub fn ensure_mkb_bridge_running(profiles_path: &Path, tie_to_this_process: bool) {
+/// With `BridgeLifetime::EndsWithThisProcess` the bridge also stops when this process exits.
+pub fn ensure_mkb_bridge_running(profiles_path: &Path, lifetime: BridgeLifetime) {
     #[cfg(target_os = "linux")]
     {
         if is_mkb_bridge_daemon_running() {
@@ -148,7 +155,7 @@ pub fn ensure_mkb_bridge_running(profiles_path: &Path, tie_to_this_process: bool
         if let Some(bin) = find_mkb_bridge_binary() {
             let mut cmd = Command::new(bin);
             cmd.arg("--attach").arg("--profiles").arg(profiles_path);
-            if tie_to_this_process {
+            if lifetime == BridgeLifetime::EndsWithThisProcess {
                 cmd.arg("--owner-pid").arg(std::process::id().to_string());
             }
             if let Ok(child) = cmd
@@ -162,7 +169,7 @@ pub fn ensure_mkb_bridge_running(profiles_path: &Path, tie_to_this_process: bool
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (profiles_path, tie_to_this_process);
+    let _ = (profiles_path, lifetime);
 }
 
 /// What the bridge needs from the system, as reported by `retroarch-mkb-bridge --check`.
@@ -247,7 +254,7 @@ pub fn launch_retroarch_game(
     config_path: &Path,
     config: &AppConfig,
     game: &GameEntry,
-    tie_bridge_to_this_process: bool,
+    bridge_lifetime: BridgeLifetime,
 ) -> Result<u32> {
     let meta = game
         .retroarch
@@ -264,7 +271,7 @@ pub fn launch_retroarch_game(
     if meta.kbm_enabled {
         let reg_path = kbm_profiles_path_for(config_path);
         write_kbm_profiles_registry_at(&reg_path, config)?;
-        ensure_mkb_bridge_running(&reg_path, tie_bridge_to_this_process);
+        ensure_mkb_bridge_running(&reg_path, bridge_lifetime);
     }
 
     let mut words = split_command_words(&config.retroarch_binary);

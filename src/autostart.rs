@@ -27,15 +27,22 @@ pub fn default_autostart_path(platform: Platform) -> PathBuf {
     }
 }
 
+/// Whether SaveVault starts at login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Autostart {
+    Enabled,
+    Disabled,
+}
+
 /// Writes or removes the startup launcher at `target_path` for `platform`.
 pub fn configure_autostart_at(
-    enabled: bool,
+    autostart: Autostart,
     platform: Platform,
     target_path: &Path,
     exe_path: &Path,
     icon_path: Option<&Path>,
 ) -> Result<()> {
-    if !enabled {
+    if autostart == Autostart::Disabled {
         if target_path.exists() {
             fs::remove_file(target_path).with_context(|| {
                 format!("Failed to remove startup entry {}", target_path.display())
@@ -182,12 +189,12 @@ pub fn ensure_linux_desktop_integration() {
 }
 
 /// Configures SaveVault to run (or stop running) automatically at login on the current platform.
-pub fn set_system_autostart(enabled: bool) -> Result<PathBuf> {
+pub fn set_system_autostart(autostart: Autostart) -> Result<PathBuf> {
     let platform = Platform::current();
     let target_path = default_autostart_path(platform);
     let exe_path = resolve_launch_exe()?;
 
-    let icon_path = if enabled && platform == Platform::Linux {
+    let icon_path = if autostart == Autostart::Enabled && platform == Platform::Linux {
         let icon_file = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("icons")
@@ -202,7 +209,7 @@ pub fn set_system_autostart(enabled: bool) -> Result<PathBuf> {
     };
 
     configure_autostart_at(
-        enabled,
+        autostart,
         platform,
         &target_path,
         &exe_path,

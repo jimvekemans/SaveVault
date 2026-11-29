@@ -488,23 +488,28 @@ pub fn default_db_dir() -> PathBuf {
         .join("detection")
 }
 
+/// When the cached database is checked against the published one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    /// Ask now (a conditional request: an unchanged manifest costs a few hundred bytes).
+    Now,
+    /// Ask only once the cache is older than [`REFRESH_AFTER`].
+    WhenStale,
+}
+
 /// Downloads / refreshes the cached database in `dir`.
-///
-/// With `force == false` nothing is requested while the cache is younger than
-/// [`REFRESH_AFTER`]; otherwise a conditional request is made so an unchanged manifest costs
-/// a few hundred bytes.
-pub fn update_database(dir: &Path, force: bool) -> Result<UpdateOutcome> {
-    update_database_from(dir, MANIFEST_URL, force)
+pub fn update_database(dir: &Path, refresh: Refresh) -> Result<UpdateOutcome> {
+    update_database_from(dir, MANIFEST_URL, refresh)
 }
 
 /// Same as [`update_database`] with an explicit source URL.
-pub fn update_database_from(dir: &Path, url: &str, force: bool) -> Result<UpdateOutcome> {
+pub fn update_database_from(dir: &Path, url: &str, refresh: Refresh) -> Result<UpdateOutcome> {
     let mut meta = read_meta(dir);
     // An index written by an older build lacks newer fields: fetch it afresh once.
     let outdated = meta.index_version < INDEX_VERSION;
     let have_index = dir.join(INDEX_FILE).is_file() && !outdated;
 
-    if !force
+    if refresh == Refresh::WhenStale
         && have_index
         && let Some(checked) = meta.checked_at.or(meta.fetched_at)
         && Utc::now().signed_duration_since(checked).to_std().unwrap_or_default() < REFRESH_AFTER

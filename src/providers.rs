@@ -1,3 +1,5 @@
+use crate::launchers::{WindowsDrive, gather_windows_drives};
+use crate::models::GameId;
 use crate::models::{GameEntry, Platform, Provider, ProviderLibraryConfig, SyncSelectionMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,6 +128,13 @@ pub fn default_library_paths(provider: Provider, platform: Platform, home: &Path
             vec![PathBuf::from(r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher")]
         }
         (Provider::Microsoft, Platform::Windows) => vec![PathBuf::from(r"C:\XboxGames")],
+        (Provider::Rockstar, Platform::Windows) => vec![PathBuf::from(r"C:\Program Files\Rockstar Games")],
+        (Provider::BattleNet, Platform::Windows) => vec![PathBuf::from(r"C:\ProgramData\Battle.net")],
+        (Provider::BattleNet, Platform::MacOs) => vec![PathBuf::from("/Users/Shared/Battle.net")],
+        (Provider::Humble, Platform::Windows) => vec![home.join("AppData/Roaming/Humble App")],
+        (Provider::Humble, Platform::MacOs) => vec![home.join("Library/Application Support/Humble App")],
+        // Inside Wine these are found through the prefixes Lutris, Bottles, Heroic and Faugus use.
+        (Provider::Rockstar, _) | (Provider::BattleNet | Provider::Humble, Platform::Linux) => Vec::new(),
         // On Linux and macOS these launchers only run inside Wine (found through Lutris,
         // Bottles or Heroic); a folder can still be added by hand.
         (Provider::Ea | Provider::Ubisoft | Provider::Microsoft, _) => Vec::new(),
@@ -161,49 +170,110 @@ pub fn default_provider_libraries(platform: Platform, home: &Path) -> Vec<Provid
 
 /// Scans all enabled provider library paths and returns discovered game entries.
 pub fn scan_provider_libraries(libraries: &[ProviderLibraryConfig]) -> Vec<GameEntry> {
-    let mut discovered = Vec::new();
-    let mut seen_ids = BTreeSet::new();
-
-    for lib in libraries.iter().filter(|l| l.enabled) {
-        let entries = match lib.provider {
-            Provider::Steam => scan_steam_paths(&lib.library_paths),
-            Provider::Gog => scan_gog_paths(&lib.library_paths),
-            Provider::EpicGames => scan_epic_paths(&lib.library_paths),
-            Provider::Amazon => scan_amazon_paths(&lib.library_paths),
-            Provider::Lutris => scan_lutris_paths(&lib.library_paths),
-            Provider::Bottles => scan_bottles_paths(&lib.library_paths),
-            Provider::RetroArch => crate::retroarch::scan_retroarch_paths(&lib.library_paths),
-            Provider::Ea => scan_ea_paths(&lib.library_paths),
-            Provider::Ubisoft => scan_ubisoft_paths(&lib.library_paths),
-            Provider::Microsoft => scan_microsoft_paths(&lib.library_paths),
-            Provider::Other => scan_sideload_paths(&lib.library_paths),
-        };
-        for entry in entries {
-            // A launcher's own bookkeeping folders are not games, whichever folder was scanned.
-            if entry.install_dir.as_deref().is_some_and(is_launcher_metadata_dir) {
-                continue;
-            }
-            if seen_ids.insert(entry.id.clone()) {
-                discovered.push(entry);
-            }
-        }
+    let enabled: Vec<&ProviderLibraryConfig> = libraries.iter().filter(|l| l.enabled).collect();
+    let mut found = FoundGames::default();
+    for library in enabled.iter().filter(|l| !is_windows_only_launcher(l.provider)) {
+        found.add_launcher_games(gather_launcher_games(library));
     }
-
     // Non-Steam shortcuts live in Steam's own files, so they follow the Steam library toggle
     // but are listed under "Other".
-    if let Some(steam) = libraries
-        .iter()
-        .find(|l| l.enabled && l.provider == Provider::Steam)
-    {
-        for entry in scan_steam_shortcuts(&steam.library_paths) {
-            if seen_ids.insert(entry.id.clone()) {
-                discovered.push(entry);
+    if let Some(steam) = enabled.iter().find(|l| l.provider == Provider::Steam) {
+        found.add_games(scan_steam_shortcuts(&steam.library_paths));
+    }
+    // Windows-only launchers are looked for in the Wine prefixes the launchers above found.
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let drives = gather_windows_drives(Platform::current(), &found.games, &home);
+    for library in enabled.iter().filter(|l| is_windows_only_launcher(l.provider)) {
+        found.add_launcher_games(gather_windows_launcher_games(library, &drives));
+    }
+    found.drop_launcher_apps_with_found_games();
+    found.into_sorted()
+}
+
+fn is_windows_only_launcher(provider: Provider) -> bool {
+    matches!(provider, Provider::Rockstar | Provider::BattleNet | Provider::Humble)
+}
+
+fn gather_launcher_games(library: &ProviderLibraryConfig) -> Vec<GameEntry> {
+    let paths = &library.library_paths;
+    match library.provider {
+        Provider::Steam => scan_steam_paths(paths),
+        Provider::Gog => scan_gog_paths(paths),
+        Provider::EpicGames => scan_epic_paths(paths),
+        Provider::Amazon => scan_amazon_paths(paths),
+        Provider::Lutris => scan_lutris_paths(paths),
+        Provider::Bottles => scan_bottles_paths(paths),
+        Provider::RetroArch => crate::retroarch::scan_retroarch_paths(paths),
+        Provider::Ea => scan_ea_paths(paths),
+        Provider::Ubisoft => scan_ubisoft_paths(paths),
+        Provider::Microsoft => scan_microsoft_paths(paths),
+        Provider::Other => scan_sideload_paths(paths),
+        Provider::Rockstar | Provider::BattleNet | Provider::Humble => Vec::new(),
+    }
+}
+
+fn gather_windows_launcher_games(library: &ProviderLibraryConfig, drives: &[WindowsDrive]) -> Vec<GameEntry> {
+    let paths = &library.library_paths;
+    match library.provider {
+        Provider::Rockstar => crate::launchers::rockstar::gather_rockstar_games(drives, paths),
+        Provider::BattleNet => crate::launchers::battlenet::gather_battlenet_games(drives, paths),
+        Provider::Humble => crate::launchers::humble::gather_humble_games(drives, paths),
+        _ => Vec::new(),
+    }
+}
+
+/// Slugs other launchers give the Windows-only launcher apps themselves.
+const LAUNCHER_APP_SLUGS: [&str; 6] =
+    ["battle_net", "blizzard_battle_net", "battlenet", "rockstar_games_launcher", "humble_app", "humble"];
+
+/// Games found so far in one scan; the first launcher to report an id keeps it.
+#[derive(Default)]
+struct FoundGames {
+    games: Vec<GameEntry>,
+    seen_ids: BTreeSet<GameId>,
+}
+
+impl FoundGames {
+    fn add_launcher_games(&mut self, entries: Vec<GameEntry>) {
+        // A launcher's own bookkeeping folders are not games, whichever folder was scanned.
+        let games = entries
+            .into_iter()
+            .filter(|entry| !entry.install_dir.as_deref().is_some_and(is_launcher_metadata_dir))
+            .collect();
+        self.add_games(games);
+    }
+
+    fn add_games(&mut self, entries: Vec<GameEntry>) {
+        for entry in entries {
+            if self.seen_ids.insert(entry.id.clone()) {
+                self.games.push(entry);
             }
         }
     }
 
-    discovered.sort_by(|a, b| a.game_slug.cmp(&b.game_slug).then(a.provider.cmp(&b.provider)));
-    discovered
+    /// An entry another launcher made for the Battle.net, Rockstar or Humble app itself (Lutris
+    /// lists "Battle.net" as a game) is left out once the games inside that prefix were found.
+    fn drop_launcher_apps_with_found_games(&mut self) {
+        let prefixes_with_launcher_games: BTreeSet<PathBuf> = self
+            .games
+            .iter()
+            .filter(|game| is_windows_only_launcher(game.provider))
+            .filter_map(|game| game.prefix_dir.clone())
+            .collect();
+        self.games.retain(|game| {
+            let is_launcher_app = LAUNCHER_APP_SLUGS.contains(&game.game_slug.as_str());
+            let games_found_inside = game
+                .prefix_dir
+                .as_ref()
+                .is_some_and(|prefix| prefixes_with_launcher_games.contains(prefix));
+            !(is_launcher_app && games_found_inside && !is_windows_only_launcher(game.provider))
+        });
+    }
+
+    fn into_sorted(mut self) -> Vec<GameEntry> {
+        self.games.sort_by(|a, b| a.game_slug.cmp(&b.game_slug).then(a.provider.cmp(&b.provider)));
+        self.games
+    }
 }
 
 /// Merges newly discovered games into an existing list without overwriting user customizations.
@@ -241,7 +311,7 @@ pub fn find_multi_provider_groups(games: &[GameEntry]) -> BTreeMap<String, Vec<P
         .collect()
 }
 
-fn make_game_entry(
+pub(crate) fn make_game_entry(
     provider: Provider,
     name: String,
     app_id: Option<String>,
@@ -249,7 +319,7 @@ fn make_game_entry(
     save_dir: PathBuf,
 ) -> GameEntry {
     let game_slug = slugify_game_name(&name);
-    let id = format!("{}:{}", provider.slug(), game_slug);
+    let id = GameId::for_slug(provider, &game_slug);
     GameEntry {
         id,
         name,
@@ -1114,7 +1184,7 @@ fn scan_direct_subdirectories(provider: Provider, root: &Path, out: &mut Vec<Gam
     }
 }
 
-fn has_any_game_like_content(dir: &Path) -> bool {
+pub(crate) fn has_any_game_like_content(dir: &Path) -> bool {
     fs::read_dir(dir)
         .map(|mut it| it.next().is_some())
         .unwrap_or(false)
@@ -1169,7 +1239,7 @@ fn resolve_heroic_wine_save_dir(app_id: &str, game_name: &str) -> Option<PathBuf
     None
 }
 
-fn resolve_generic_save_dir(install_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_generic_save_dir(install_dir: &Path) -> PathBuf {
     let candidates = vec![
         install_dir.join("saves"),
         install_dir.join("Saves"),
@@ -1573,6 +1643,43 @@ fn scan_steam_shortcuts(steam_paths: &[PathBuf]) -> Vec<GameEntry> {
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
+
+    #[test]
+    fn launcher_app_entry_is_dropped_once_its_games_are_found() {
+        let prefix = PathBuf::from("/games/battlenet");
+        let entry = |provider: Provider, name: &str, prefix_dir: Option<&Path>| {
+            let mut game = make_game_entry(provider, name.to_string(), None, None, PathBuf::from("/saves"));
+            game.prefix_dir = prefix_dir.map(Path::to_path_buf);
+            game
+        };
+        let mut found = FoundGames::default();
+        found.add_games(vec![
+            entry(Provider::Lutris, "Battle.net", Some(&prefix)),
+            entry(Provider::Bottles, "Rockstar Games Launcher", Some(Path::new("/other"))),
+            entry(Provider::BattleNet, "Diablo IV", Some(&prefix)),
+        ]);
+
+        found.drop_launcher_apps_with_found_games();
+
+        let names: Vec<(Provider, String)> = found.games.iter().map(|g| (g.provider, g.name.clone())).collect();
+        assert_eq!(
+            names,
+            vec![
+                (Provider::Bottles, "Rockstar Games Launcher".to_string()),
+                (Provider::BattleNet, "Diablo IV".to_string()),
+            ],
+            "a launcher app is kept when no games were found in its prefix"
+        );
+    }
+
+    #[test]
+    fn new_launchers_get_defaults_on_windows() {
+        let home = Path::new(r"C:\Users\me");
+        for provider in [Provider::Rockstar, Provider::BattleNet, Provider::Humble] {
+            assert!(!default_library_paths(provider, Platform::Windows, home).is_empty(), "{provider:?}");
+            assert!(default_library_paths(provider, Platform::Linux, home).is_empty(), "{provider:?} on Linux uses Wine prefixes");
+        }
+    }
 
     #[test]
     fn faugus_games_are_found_including_titles_the_database_does_not_know() {

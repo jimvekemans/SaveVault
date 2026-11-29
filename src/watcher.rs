@@ -1,6 +1,7 @@
 //! Background watcher: notices when tracked games start and stop, and when their save
 //! files change, so SaveVault can snapshot right after a play session without being asked.
 
+use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, Provider};
 use crate::sync_engine::{LiveState, live_state};
 use std::collections::{BTreeSet, HashMap};
@@ -13,7 +14,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 /// What is needed to recognise one game's process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameProbe {
-    pub id: String,
+    pub id: GameId,
     /// Steam app id, matched against Steam's `AppId=<id>` launcher argument.
     pub steam_app_id: Option<String>,
     /// Install folder with forward slashes and no trailing slash.
@@ -120,7 +121,7 @@ fn process_matches(probe: &GameProbe, args: &[String]) -> bool {
 }
 
 /// Returns the ids of games that have a matching process in `cmdlines`.
-pub fn running_games(probes: &[GameProbe], cmdlines: &[Vec<String>]) -> BTreeSet<String> {
+pub fn running_games(probes: &[GameProbe], cmdlines: &[Vec<String>]) -> BTreeSet<GameId> {
     let mut out = BTreeSet::new();
     for args in cmdlines {
         if args.is_empty() {
@@ -181,8 +182,8 @@ impl ProcessLister {
 /// A play session boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
-    Started { game_id: String },
-    Ended { game_id: String, started_at: SystemTime },
+    Started { game_id: GameId },
+    Ended { game_id: GameId, started_at: SystemTime },
 }
 
 /// Turns successive "which games are running" observations into start / end events.
@@ -190,7 +191,7 @@ pub enum SessionEvent {
 /// because launchers and anti-cheat wrappers briefly restart processes.
 #[derive(Debug, Default)]
 pub struct SessionTracker {
-    active: HashMap<String, (SystemTime, u8)>,
+    active: HashMap<GameId, (SystemTime, u8)>,
     grace: u8,
 }
 
@@ -202,11 +203,11 @@ impl SessionTracker {
         }
     }
 
-    pub fn running_ids(&self) -> BTreeSet<String> {
+    pub fn running_ids(&self) -> BTreeSet<GameId> {
         self.active.keys().cloned().collect()
     }
 
-    pub fn update(&mut self, running: &BTreeSet<String>, now: SystemTime) -> Vec<SessionEvent> {
+    pub fn update(&mut self, running: &BTreeSet<GameId>, now: SystemTime) -> Vec<SessionEvent> {
         let mut events = Vec::new();
         for id in running {
             match self.active.get_mut(id) {
@@ -240,7 +241,7 @@ impl SessionTracker {
 pub enum WatchEvent {
     Session(SessionEvent),
     /// Fresh live states for tracked games (used for "new progress" badges).
-    LiveStates(HashMap<String, LiveState>),
+    LiveStates(HashMap<GameId, LiveState>),
 }
 
 /// Handle to the background watcher thread.
@@ -309,7 +310,7 @@ pub fn spawn_watcher(
 
                 if last_files.elapsed() >= FILES_INTERVAL {
                     last_files = Instant::now();
-                    let states: HashMap<String, LiveState> = config
+                    let states: HashMap<GameId, LiveState> = config
                         .games
                         .iter()
                         .filter(|g| !g.is_placeholder())
@@ -436,7 +437,7 @@ mod tests {
     fn sessions_end_only_after_grace_period() {
         let mut t = SessionTracker::new(2);
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-        let on: BTreeSet<String> = ["g".to_string()].into();
+        let on: BTreeSet<GameId> = [GameId::new("g")].into();
         let off = BTreeSet::new();
 
         assert_eq!(t.update(&on, t0), vec![SessionEvent::Started { game_id: "g".into() }]);

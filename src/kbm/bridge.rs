@@ -14,12 +14,13 @@
 
 use crate::evdev::{
     ABS_RX, ABS_RY, ALL_VIRTUAL_BUTTONS, BTN_TR, EV_ABS, EV_KEY, EV_REL, EvdevSource, InputEvent,
-    REL_WHEEL, REL_X, REL_Y, SourceKind, UinputGamepad, VIRTUAL_DEVICE_NAME, check_access,
+    Keyboards, REL_WHEEL, REL_X, REL_Y, SourceKind, UinputGamepad, VIRTUAL_DEVICE_NAME, check_access,
     event_nodes, scan_input_devices, verify_virtual_device_node,
 };
 use anyhow::{Context, Result, bail};
 use save_game_manager::kbm::keys::{KbmProfile, PSEUDO_WHEEL_DOWN, PSEUDO_WHEEL_UP};
 use save_game_manager::kbm::mapping::{ComboResolver, MouseLookState, NOMINAL_TICK_SECS};
+use save_game_manager::models::GameId;
 use save_game_manager::retroarch::{
     KbmGameProfileEntry, KbmProfileRegistry, is_retroarch_executable_name,
     load_kbm_profiles_registry,
@@ -74,6 +75,14 @@ impl LiveMapper {
     /// Keyboards are needed only when the profile asked for them and has hotkeys to resolve.
     fn wants_keyboards(&self) -> bool {
         self.capture_keyboard && !self.resolver.is_empty()
+    }
+
+    fn keyboards(&self) -> Keyboards {
+        if self.wants_keyboards() {
+            Keyboards::Open
+        } else {
+            Keyboards::Skip
+        }
     }
 
     fn update_profile(&mut self, ui: &UinputGamepad, profile: &KbmProfile, game_hint: &str) -> Result<()> {
@@ -251,7 +260,7 @@ fn kbm_game_for_pid(reg: &KbmProfileRegistry, pid: u32) -> Option<(KbmGameProfil
 /// is still running.
 #[derive(Default)]
 struct LoadedGame {
-    seen_open: HashSet<String>,
+    seen_open: HashSet<GameId>,
 }
 
 impl LoadedGame {
@@ -467,7 +476,7 @@ fn manual_entry(reg: &KbmProfileRegistry, target: Option<&str>) -> KbmGameProfil
     found.cloned().unwrap_or_else(|| {
         let label = target.unwrap_or("Default KBM").to_string();
         KbmGameProfileEntry {
-            game_id: target.unwrap_or("default").to_string(),
+            game_id: GameId::new(target.unwrap_or("default")),
             name: label.clone(),
             rom_path: PathBuf::new(),
             rom_stem: if target.is_some() { label } else { String::new() },
@@ -552,7 +561,7 @@ impl ActivePad {
     fn open(entry: &KbmGameProfileEntry) -> Result<Self> {
         let device = UinputGamepad::create(VIRTUAL_DEVICE_NAME)?;
         let mapper = LiveMapper::new(&entry.profile, &game_hint(entry));
-        let sources = scan_input_devices(mapper.wants_keyboards()).into_iter().collect();
+        let sources = scan_input_devices(mapper.keyboards()).into_iter().collect();
         Ok(Self {
             device,
             mapper,
@@ -561,9 +570,9 @@ impl ActivePad {
     }
 }
 
-fn rescan(sources: &mut HashMap<PathBuf, EvdevSource>, include_keyboards: bool) {
+fn rescan(sources: &mut HashMap<PathBuf, EvdevSource>, keyboards: Keyboards) {
     let found: HashMap<PathBuf, EvdevSource> =
-        scan_input_devices(include_keyboards).into_iter().collect();
+        scan_input_devices(keyboards).into_iter().collect();
     sources.retain(|path, _| found.contains_key(path));
     for (path, src) in found {
         sources.entry(path).or_insert(src);
@@ -584,7 +593,7 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
                 Ok(Control::Exit) | Err(TryRecvError::Disconnected) => return Ok(()),
                 Ok(Control::RescanDevices) => {
                     if let Some(pad) = pad_slot.as_mut() {
-                        rescan(&mut pad.sources, pad.mapper.wants_keyboards());
+                        rescan(&mut pad.sources, pad.mapper.keyboards());
                     }
                 }
                 Ok(Control::Profile(Some(entry))) => match pad_slot.as_mut() {
@@ -595,7 +604,7 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
                         if had_keyboards != pad.mapper.wants_keyboards() {
                             // Dropping the map closes keyboards that are no longer wanted.
                             pad.sources.clear();
-                            rescan(&mut pad.sources, pad.mapper.wants_keyboards());
+                            rescan(&mut pad.sources, pad.mapper.keyboards());
                         }
                     }
                     // A KBM game was loaded again: bring the pad back.

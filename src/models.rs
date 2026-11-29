@@ -6,8 +6,72 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// A tracked game's id, `<provider>:<slug>` (for example `steam:elden_ring`). Its own type so
+/// it cannot be swapped with a profile id, a revision or a name; serializes as a plain string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GameId(String);
+
+impl GameId {
+    pub fn new(id: impl Into<String>) -> Self {
+        GameId(id.into())
+    }
+
+    /// `<provider>:<slug>`.
+    pub fn for_slug(provider: Provider, slug: &str) -> Self {
+        GameId(format!("{}:{slug}", provider.slug()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for GameId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for GameId {
+    fn from(id: &str) -> Self {
+        GameId(id.to_string())
+    }
+}
+
+impl From<String> for GameId {
+    fn from(id: String) -> Self {
+        GameId(id)
+    }
+}
+
+/// Lets sets and maps keyed by `GameId` be searched with a plain `&str`.
+impl std::borrow::Borrow<str> for GameId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for GameId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for GameId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<&GameId> for GameId {
+    fn eq(&self, other: &&GameId) -> bool {
+        self == *other
+    }
+}
+
 /// Supported game storefronts / launchers.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Provider {
     Steam,
     Gog,
@@ -22,6 +86,12 @@ pub enum Provider {
     Ubisoft,
     /// Microsoft Store / Xbox app.
     Microsoft,
+    /// Rockstar Games Launcher.
+    Rockstar,
+    /// Battle.net (Blizzard).
+    BattleNet,
+    /// Humble app.
+    Humble,
     /// Standalone installs, sideloaded Heroic apps, non-Steam shortcuts, emulators, and
     /// anything the user added by hand.
     #[default]
@@ -42,6 +112,9 @@ impl Provider {
             Provider::Ea => "ea",
             Provider::Ubisoft => "ubisoft",
             Provider::Microsoft => "microsoft",
+            Provider::Rockstar => "rockstar",
+            Provider::BattleNet => "battlenet",
+            Provider::Humble => "humble",
             Provider::Other => "other",
         }
     }
@@ -59,6 +132,9 @@ impl Provider {
             Provider::Ea => "EA app",
             Provider::Ubisoft => "Ubisoft Connect",
             Provider::Microsoft => "Microsoft Store",
+            Provider::Rockstar => "Rockstar Games Launcher",
+            Provider::BattleNet => "Battle.net",
+            Provider::Humble => "Humble App",
             Provider::Other => "Other",
         }
     }
@@ -76,6 +152,9 @@ impl Provider {
             Provider::Ea,
             Provider::Ubisoft,
             Provider::Microsoft,
+            Provider::Rockstar,
+            Provider::BattleNet,
+            Provider::Humble,
             Provider::Other,
         ]
     }
@@ -93,8 +172,32 @@ impl Provider {
             | Provider::Lutris
             | Provider::Bottles
             | Provider::RetroArch
+            | Provider::Rockstar
+            | Provider::BattleNet
+            | Provider::Humble
             | Provider::Other => None,
         }
+    }
+}
+
+/// A store name this build does not know (written by a newer SaveVault on another PC) reads as
+/// `Other` instead of making the whole config or repository catalog unreadable. Game ids keep
+/// their own text, so the entry still matches across PCs.
+impl<'de> Deserialize<'de> for Provider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(Provider::from_serialized_name(&name))
+    }
+}
+
+impl Provider {
+    /// The provider whose serialized name (its variant name) is `name`, or `Other`.
+    pub fn from_serialized_name(name: &str) -> Provider {
+        Provider::all()
+            .iter()
+            .copied()
+            .find(|provider| format!("{provider:?}") == name)
+            .unwrap_or(Provider::Other)
     }
 }
 
@@ -128,26 +231,57 @@ impl Platform {
     }
 }
 
+/// A password, passphrase or token. `Debug` prints `***`, so a stray `{:?}` never leaks it;
+/// serialization is unchanged (a plain JSON string).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Secret(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// For text fields that edit the secret in place.
+    pub fn expose_mut(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.is_blank() { "Secret(<empty>)" } else { "Secret(***)" })
+    }
+}
+
 /// Authentication mechanism used to connect to GitHub and manage the remote repository.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AuthMethod {
     ExistingSshKey {
         private_key_path: PathBuf,
         public_key_path: Option<PathBuf>,
-        passphrase: String,
+        passphrase: Secret,
         github_username: String,
-        pat_for_api: Option<String>,
+        pat_for_api: Option<Secret>,
     },
     NewSshKey {
         private_key_path: PathBuf,
         public_key_path: PathBuf,
-        passphrase: String,
+        passphrase: Secret,
         github_username: String,
-        pat_for_api: Option<String>,
+        pat_for_api: Option<Secret>,
         key_generated: bool,
     },
     PersonalAccessToken {
-        token: String,
+        token: Secret,
         github_username: String,
     },
 }
@@ -160,7 +294,7 @@ impl Default for AuthMethod {
         AuthMethod::ExistingSshKey {
             private_key_path: ssh_dir.join("id_ed25519"),
             public_key_path: Some(ssh_dir.join("id_ed25519.pub")),
-            passphrase: String::new(),
+            passphrase: Secret::default(),
             github_username: String::new(),
             pat_for_api: None,
         }
@@ -188,11 +322,11 @@ impl AuthMethod {
         match self {
             AuthMethod::ExistingSshKey { pat_for_api, .. }
             | AuthMethod::NewSshKey { pat_for_api, .. } => pat_for_api
-                .as_deref()
-                .map(str::trim)
+                .as_ref()
+                .map(|pat| pat.expose().trim())
                 .filter(|s| !s.is_empty()),
             AuthMethod::PersonalAccessToken { token, .. } => {
-                let trimmed = token.trim();
+                let trimmed = token.expose().trim();
                 if trimmed.is_empty() {
                     None
                 } else {
@@ -229,7 +363,7 @@ impl AuthMethod {
                 key_generated,
                 ..
             } => *key_generated && private_key_path.exists(),
-            AuthMethod::PersonalAccessToken { token, .. } => !token.trim().is_empty(),
+            AuthMethod::PersonalAccessToken { token, .. } => !token.is_blank(),
         }
     }
 }
@@ -321,7 +455,7 @@ pub struct LogEntry {
 /// User-assigned label attached to a specific game save state commit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SaveStateLabel {
-    pub game_id: String,
+    pub game_id: GameId,
     pub commit_hash: String,
     pub label: String,
     pub created_at: DateTime<Utc>,
@@ -331,7 +465,7 @@ pub struct SaveStateLabel {
 /// reconstruct games, providers, and labels after a system reset or when shared.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RepoGameCatalogEntry {
-    pub id: String,
+    pub id: GameId,
     pub name: String,
     pub game_slug: String,
     pub provider: Provider,
@@ -381,7 +515,7 @@ pub struct RepoMetadataManifest {
 /// Tracked game entry with save directory, provider metadata, and sync options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GameEntry {
-    pub id: String,
+    pub id: GameId,
     pub name: String,
     pub game_slug: String,
     pub provider: Provider,
@@ -448,7 +582,7 @@ pub struct GameEntry {
 impl Default for GameEntry {
     fn default() -> Self {
         Self {
-            id: String::new(),
+            id: GameId::default(),
             name: String::new(),
             game_slug: String::new(),
             provider: Provider::Other,
@@ -823,7 +957,7 @@ pub struct AppConfig {
     pub custom_remote_url: Option<String>,
     /// Games the user removed or declined; scans do not add them again.
     #[serde(default)]
-    pub ignored_game_ids: Vec<String>,
+    pub ignored_game_ids: Vec<GameId>,
     /// Default Mouse & Keyboard override settings seeded when enabling KBM on a new game.
     #[serde(default)]
     pub default_kbm_profile: KbmProfile,
@@ -840,7 +974,72 @@ pub fn default_retroarch_binary() -> String {
     "retroarch".to_string()
 }
 
+/// Whether a store's switch in Settings is on. Off stops discovering its games and pauses the
+/// ones already tracked (kept, not deleted) in automatic and bulk backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreState {
+    On,
+    Off,
+}
+
+/// How tracked games are laid out inside the save repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoLayout {
+    /// `<provider>/<game_slug>`, for example `steam/metro_exodus`.
+    FolderPerProvider,
+    /// `<game_slug>`: one folder per game, whichever provider it came from.
+    FolderPerGame,
+}
+
+/// Whether an operation also pulls from and pushes to the configured remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteMode {
+    PushAndPull,
+    #[default]
+    LocalOnly,
+}
+
+impl RemoteMode {
+    pub fn uses_remote(self) -> bool {
+        self == RemoteMode::PushAndPull
+    }
+}
+
 impl AppConfig {
+    pub fn config_roots(&self) -> crate::detect::ConfigRoots {
+        if self.include_config_roots {
+            crate::detect::ConfigRoots::Track
+        } else {
+            crate::detect::ConfigRoots::Skip
+        }
+    }
+
+    /// A store missing from the list (added in a newer version) counts as on.
+    pub fn store_state(&self, provider: Provider) -> StoreState {
+        let turned_off = self
+            .provider_libraries
+            .iter()
+            .any(|library| library.provider == provider && !library.enabled);
+        if turned_off { StoreState::Off } else { StoreState::On }
+    }
+
+    pub fn repo_layout(&self) -> RepoLayout {
+        if self.separate_folder_per_provider {
+            RepoLayout::FolderPerProvider
+        } else {
+            RepoLayout::FolderPerGame
+        }
+    }
+
+    /// `PushAndPull` when automatic cloud sync is on and a remote is configured.
+    pub fn remote_mode(&self) -> RemoteMode {
+        if self.sync_enabled && self.remote_configured() {
+            RemoteMode::PushAndPull
+        } else {
+            RemoteMode::LocalOnly
+        }
+    }
+
     /// The custom remote, if one is set and non-empty.
     pub fn custom_remote(&self) -> Option<&str> {
         self.custom_remote_url

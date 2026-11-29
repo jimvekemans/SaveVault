@@ -563,25 +563,13 @@ struct CompiledCombo {
 }
 
 /// Output state snapshot produced by `ComboResolver::resolve`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedControllerState {
     pub buttons: [bool; 28],
     pub lx: i32,
     pub ly: i32,
     pub hx: i32,
     pub hy: i32,
-}
-
-impl Default for ResolvedControllerState {
-    fn default() -> Self {
-        Self {
-            buttons: [false; 28],
-            lx: 0,
-            ly: 0,
-            hx: 0,
-            hy: 0,
-        }
-    }
 }
 
 /// Evaluates single-key bindings and multi-key combos with chord priority and post-chord suppression.

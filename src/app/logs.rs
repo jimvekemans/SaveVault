@@ -12,9 +12,7 @@ impl SaveGameManagerApp {
                 render_badge(
                     ui,
                     pal,
-                    &format!("{} entries", self.logs.len()),
-                    false,
-                );
+                    &format!("{} entries", self.logs.len()), BadgeStyle::Subtle);
                 ui.separator();
                 ui.label("Level:");
                 for (lvl_opt, label) in [

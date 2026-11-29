@@ -11,6 +11,7 @@ mod kbm_ui;
 mod logs;
 mod settings;
 
+use crate::models::GameId;
 use kbm_ui::{KbmRebindScope, KbmRebindState, render_kbm_profile_editor};
 
 use crate::auth::{
@@ -18,9 +19,9 @@ use crate::auth::{
     read_public_key_for_private_key, remote_url_for_auth, upload_ssh_public_key_to_github,
     verify_github_token,
 };
-use crate::autostart::set_system_autostart;
+use crate::autostart::{Autostart, set_system_autostart};
 use crate::config::{default_config_path, load_config, save_config};
-use crate::detect::db::{SaveDb, UpdateOutcome, default_db_dir, update_database};
+use crate::detect::db::{Refresh, SaveDb, UpdateOutcome, default_db_dir, update_database};
 use crate::detect::heuristics::{Candidate, learn_from_session};
 use crate::detect::mods::{ModDiff, diff_fingerprints, scan_mod_fingerprint};
 use crate::detect::template::{PathContext, tokenize_path};
@@ -28,12 +29,12 @@ use crate::detect::{
     AUTO_ENABLE_CONFIDENCE, Detection, ScanSummary, apply_detection, merge_scan_results,
     scan_installed_games,
 };
-use crate::git_ops::{init_or_open_local_repo, list_commits_for_path, unpushed_commit_count};
+use crate::git_ops::{Revision, init_or_open_local_repo, list_commits_for_path, unpushed_commit_count};
 use crate::logo::{APP_NAME, APP_SUBTITLE, WINDOW_TITLE, build_app_icon, paint_logo_mark};
 use crate::models::{
     AppConfig, AuthMethod, CommitInfo, ConflictPolicy, DetectionInfo, DetectionSource, GameEntry,
     LargeFileWarning, LogEntry, LogLevel, ModSource, ModSourceKind, Platform, Provider, RootKind,
-    SaveRoot, SyncRate, SyncSelectionMode, ThemeMode,
+    ProviderLibraryConfig, SaveRoot, Secret, StoreState, SyncRate, SyncSelectionMode, ThemeMode,
 };
 use crate::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, RepoInspection,
@@ -49,19 +50,19 @@ use crate::safety::{
     BackupInfo, SafetyBackup, create_safety_backup, list_safety_backups, restore_roots_zip,
     safety_root, write_roots_zip,
 };
-use crate::save_editor::{
+use crate::save_editor::{EditBackup, 
     LoadedSaveFile, SaveFileFormat, format_json_content, inspect_save_file, save_edited_file,
     validate_save_content,
 };
 use crate::sync_engine::{
     GameHealth, LiveState, RestorePreview, SyncOptions, SyncOutcome,
-    game_health, games_due_periodic, list_all_save_files, list_snapshots, live_state,
-    preview_restore, pull_cloud_catalog, remove_game_entry,
+    HealthInputs, ProcessState, SkipReason, StorePause, game_health, games_due_periodic, list_all_save_files, list_snapshots, live_state,
+    preview_restore, pull_cloud_catalog, remove_game_entry, SnapshotFolder,
     repo_subpath_for_game, resolve_conflict_keep_local, resolve_conflict_use_cloud,
     rollback_game_to_commit, set_save_state_label, sync_games,
 };
 use crate::theme::{
-    self, JizihubPalette, accent_button, glass_frame_1, glass_frame_2, glass_frame_3,
+    self, BadgeStyle, JizihubPalette, accent_button, glass_frame_1, glass_frame_2, glass_frame_3,
     outline_orange_button, paint_ambient_backdrop, render_badge,
 };
 use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
@@ -108,6 +109,8 @@ enum DetailTab {
 enum GameFilter {
     All,
     Attention,
+    /// Games whose store is switched off.
+    StorePaused,
     Store(Provider),
 }
 
@@ -156,15 +159,15 @@ enum JobPayload {
     Db(Option<Arc<SaveDb>>),
     RepoEnsure(RepoEnsureResult, Option<String>),
     TokenUser(String),
-    Inspect(Box<(RepoInspection, HashMap<String, Vec<CommitInfo>>)>),
+    Inspect(Box<(RepoInspection, HashMap<GameId, Vec<CommitInfo>>)>),
     Preview {
-        game_id: String,
+        game_id: GameId,
         commit: String,
         preview: Box<RestorePreview>,
         mod_diff: ModDiff,
     },
     Learned {
-        game_id: String,
+        game_id: GameId,
         found: Option<Candidate>,
     },
     /// Timeline / file lists for the selected game should be reloaded.
@@ -213,7 +216,7 @@ enum WorkerEvent {
 struct JobCtx {
     tx: Sender<WorkerEvent>,
     db: Option<Arc<SaveDb>>,
-    running: BTreeSet<String>,
+    running: BTreeSet<GameId>,
 }
 
 impl JobCtx {
@@ -226,16 +229,27 @@ impl JobCtx {
     }
 }
 
+/// Who asked for a sync, which decides what it leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncKind {
+    /// Startup, timed and after-play passes: running games and paused stores wait.
+    Automatic,
+    /// "Back up everything" and other many-game buttons: paused stores wait.
+    Bulk,
+    /// A button on one game: always runs.
+    OneGame,
+}
+
 /// Work waiting for the current job to finish (or for a delay to pass).
 enum Pending {
     Sync {
         not_before: Instant,
-        ids: Vec<String>,
+        ids: Vec<GameId>,
         title: String,
     },
     Learn {
         not_before: Instant,
-        game_id: String,
+        game_id: GameId,
         since: SystemTime,
     },
     Scan,
@@ -270,7 +284,7 @@ struct NewProfileDraft {
 }
 
 struct RestoreDialog {
-    game_id: String,
+    game_id: GameId,
     commit: CommitInfo,
     preview: Option<RestorePreview>,
     mod_diff: ModDiff,
@@ -282,15 +296,15 @@ struct ImportTabState {
 
     ext_repo_source: String,
     ext_inspection: Option<RepoInspection>,
-    ext_game_commits: HashMap<String, Vec<CommitInfo>>,
-    ext_selected_game_id: Option<String>,
+    ext_game_commits: HashMap<GameId, Vec<CommitInfo>>,
+    ext_selected_game_id: Option<GameId>,
     ext_selected_commit: Option<String>,
     ext_target_provider: Provider,
     ext_target_save_dir: String,
     ext_custom_label: String,
 
     online_source_path: String,
-    online_target_existing_id: Option<String>,
+    online_target_existing_id: Option<GameId>,
     online_game_name: String,
     online_provider: Provider,
     online_target_save_dir: String,
@@ -332,34 +346,34 @@ pub struct SaveGameManagerApp {
     // Games view
     search: String,
     filter: GameFilter,
-    selected_game_id: Option<String>,
+    selected_game_id: Option<GameId>,
     detail_tab: DetailTab,
     available_files_cache: Vec<String>,
-    cached_files_for_game: Option<String>,
+    cached_files_for_game: Option<GameId>,
     sync_label_input: String,
     commits: Vec<CommitInfo>,
-    commits_loaded_for: Option<(String, String)>,
+    commits_loaded_for: Option<(GameId, String)>,
     commit_filter: String,
     editing_label_commit: Option<String>,
     editing_label_text: String,
     restore_dialog: Option<RestoreDialog>,
-    pending_remove_game_id: Option<String>,
+    pending_remove_game_id: Option<GameId>,
     new_profile: NewProfileDraft,
     renaming_profile: Option<(String, String)>,
-    profile_cache: Option<(String, Vec<ProfileSummary>)>,
-    safety_cache: Option<(String, Vec<SafetyBackup>)>,
-    mods_cache: Option<(String, Option<usize>)>,
-    save_states_cache: Option<(String, Vec<PathBuf>)>,
+    profile_cache: Option<(GameId, Vec<ProfileSummary>)>,
+    safety_cache: Option<(GameId, Vec<SafetyBackup>)>,
+    mods_cache: Option<(GameId, Option<usize>)>,
+    save_states_cache: Option<(GameId, Vec<PathBuf>)>,
     kbm_rebind: Option<KbmRebindState>,
-    kbm_dirty_game_id: Option<String>,
+    kbm_dirty_game_id: Option<GameId>,
     kbm_dirty_default: bool,
     kbm_last_live_sync: Instant,
     /// Cached result of `retroarch-mkb-bridge --check`; `None` until the Controls tab asks.
     bridge_setup: Option<crate::retroarch::BridgeSetup>,
     add_root_kind: RootKind,
-    exclude_buffer: Option<(String, String)>,
-    suggestions: HashMap<String, Detection>,
-    alternatives: HashMap<String, Vec<Candidate>>,
+    exclude_buffer: Option<(GameId, String)>,
+    suggestions: HashMap<GameId, Detection>,
+    alternatives: HashMap<GameId, Vec<Candidate>>,
     scan_banner: Option<String>,
     /// Installed games a scan found that are not tracked yet.
     untracked: Vec<GameEntry>,
@@ -367,8 +381,8 @@ pub struct SaveGameManagerApp {
     cloud_needs_sign_in: bool,
     settings_highlight: Option<SettingsHighlight>,
     scroll_to_settings_highlight: bool,
-    live_states: HashMap<String, LiveState>,
-    running: BTreeSet<String>,
+    live_states: HashMap<GameId, LiveState>,
+    running: BTreeSet<GameId>,
     add_game_draft: AddGameDraft,
 
     import_state: ImportTabState,
@@ -400,7 +414,7 @@ pub struct SaveGameManagerApp {
     custom_minutes_buffer: u32,
     last_periodic_check: Instant,
     startup_sync_has_run: bool,
-    start_minimized: bool,
+    start_window: StartWindow,
     first_frame: bool,
     applied_theme: Option<ThemeMode>,
     unpushed: usize,
@@ -408,7 +422,7 @@ pub struct SaveGameManagerApp {
     background_lock: Option<fs::File>,
     /// RetroArch settings of every game when the running job started, to tell edits made
     /// during the job apart from the job's own stale copy.
-    job_base_retroarch: HashMap<String, Option<crate::models::RetroArchGameMeta>>,
+    job_base_retroarch: HashMap<GameId, Option<crate::models::RetroArchGameMeta>>,
     /// Cross-window job lock, held from job start until its result is merged and saved.
     job_lock: Option<fs::File>,
     /// Settings > History: age (days) beyond which snapshots are folded, and whether the user
@@ -417,7 +431,7 @@ pub struct SaveGameManagerApp {
     compact_confirming: bool,
     /// Import > Ludusavi: chosen backup folder and the games found in it with their match here.
     ludusavi_folder: Option<PathBuf>,
-    ludusavi_games: Vec<(crate::ludusavi_import::LudusaviGame, Option<String>)>,
+    ludusavi_games: Vec<(crate::ludusavi_import::LudusaviGame, Option<GameId>)>,
     ludusavi_error: Option<String>,
     config_mtime: Option<SystemTime>,
     /// Developer aid: capture the window to a PPM file and exit (see `SAVEVAULT_SCREENSHOT`).
@@ -523,7 +537,7 @@ fn human_bytes(bytes: u64) -> String {
 
 impl SaveGameManagerApp {
     /// Initializes the GUI app, loads persisted settings, and starts background services.
-    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_window: StartWindow) -> Self {
         let config_path = default_config_path();
         // A broken settings file is moved aside, never overwritten by the defaults below.
         let (config, load_problem) = crate::config::load_config_or_archive(&config_path);
@@ -625,7 +639,7 @@ impl SaveGameManagerApp {
             custom_minutes_buffer,
             last_periodic_check: Instant::now(),
             startup_sync_has_run: false,
-            start_minimized,
+            start_window,
             first_frame: true,
             applied_theme,
             unpushed: 0,
@@ -647,9 +661,9 @@ impl SaveGameManagerApp {
         };
         if app.capture.is_some() {
             if let Ok(sel) = std::env::var("SAVEVAULT_SELECT")
-                && app.config.games.iter().any(|g| g.id == sel)
+                && app.config.games.iter().any(|g| g.id == sel.as_str())
             {
-                app.selected_game_id = Some(sel);
+                app.selected_game_id = Some(GameId::new(sel));
             }
             if let Ok(view) = std::env::var("SAVEVAULT_VIEW") {
                 let mut parts = view.split(':');
@@ -699,7 +713,7 @@ impl SaveGameManagerApp {
     }
 
     /// Enabled games scheduled for the startup pass.
-    fn startup_ids(&self) -> Vec<String> {
+    fn startup_ids(&self) -> Vec<GameId> {
         self.config
             .games
             .iter()
@@ -737,7 +751,7 @@ impl SaveGameManagerApp {
         if self.reload_config_if_changed_on_disk() {
             if self
                 .selected_game_id
-                .as_deref()
+                .as_ref()
                 .is_none_or(|sel| !self.config.games.iter().any(|g| g.id == sel))
             {
                 self.selected_game_id = self.config.games.first().map(|g| g.id.clone());
@@ -752,16 +766,16 @@ impl SaveGameManagerApp {
         }
     }
 
-    fn preview_live_kbm_game(&mut self, game_id: &str) {
-        self.kbm_dirty_game_id = Some(game_id.to_string());
+    fn preview_live_kbm_game(&mut self, game_id: &GameId) {
+        self.kbm_dirty_game_id = Some(game_id.clone());
         if self.kbm_last_live_sync.elapsed() >= Duration::from_millis(150) {
             self.kbm_last_live_sync = Instant::now();
             let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
         }
     }
 
-    fn commit_kbm_game(&mut self, game_id: &str, ensure_bridge: bool) {
-        if self.kbm_dirty_game_id.as_deref() == Some(game_id) {
+    fn commit_kbm_game(&mut self, game_id: &GameId, ensure_bridge: bool) {
+        if self.kbm_dirty_game_id.as_ref() == Some(game_id) {
             self.kbm_dirty_game_id = None;
         }
         if let Some(game) = self.config.games.iter().find(|g| g.id == game_id).cloned()
@@ -773,15 +787,15 @@ impl SaveGameManagerApp {
         // Only a running game needs the bridge now; otherwise it is started with the game.
         if ensure_bridge && self.running.contains(game_id) {
             let reg_path = crate::retroarch::kbm_profiles_path_for(&self.config_path);
-            crate::retroarch::ensure_mkb_bridge_running(&reg_path, true);
+            crate::retroarch::ensure_mkb_bridge_running(&reg_path, crate::retroarch::BridgeLifetime::EndsWithThisProcess);
         }
     }
 
-    fn launch_retroarch_game_action(&mut self, game_id: &str) {
+    fn launch_retroarch_game_action(&mut self, game_id: &GameId) {
         let Some(game) = self.config.games.iter().find(|g| g.id == game_id).cloned() else {
             return;
         };
-        match crate::retroarch::launch_retroarch_game(&self.config_path, &self.config, &game, true) {
+        match crate::retroarch::launch_retroarch_game(&self.config_path, &self.config, &game, crate::retroarch::BridgeLifetime::EndsWithThisProcess) {
             Ok(pid) => {
                 self.set_status(
                     format!("Launched {} in RetroArch (PID {pid}).", game.name),
@@ -835,16 +849,19 @@ impl SaveGameManagerApp {
     }
 
     fn selected_game(&self) -> Option<&GameEntry> {
-        let id = self.selected_game_id.as_deref()?;
+        let id = self.selected_game_id.as_ref()?;
         self.config.games.iter().find(|g| g.id == id)
     }
 
     fn health_of(&self, game: &GameEntry) -> GameHealth {
-        game_health(game, self.running.contains(&game.id), self.live_states.get(&game.id))
-    }
-
-    fn cloud_enabled(&self) -> bool {
-        self.config.sync_enabled && self.config.remote_configured()
+        game_health(
+            game,
+            HealthInputs {
+                process: ProcessState::of(&game.id, &self.running),
+                store: self.config.store_state(game.provider),
+                live: self.live_states.get(&game.id),
+            },
+        )
     }
 
     fn open_file_in_editor(&mut self, path: &Path) {
@@ -908,8 +925,8 @@ impl SaveGameManagerApp {
         self.cached_files_for_game = None;
     }
 
-    fn select_game(&mut self, id: String) {
-        if self.selected_game_id.as_deref() != Some(id.as_str()) {
+    fn select_game(&mut self, id: GameId) {
+        if self.selected_game_id.as_ref() != Some(&id) {
             self.selected_game_id = Some(id);
             self.invalidate_game_caches();
             self.kbm_rebind = None;
@@ -1039,7 +1056,7 @@ impl SaveGameManagerApp {
         self.config.ignored_game_ids = job.ignored_game_ids;
         if self
             .selected_game_id
-            .as_deref()
+            .as_ref()
             .is_none_or(|sel| !self.config.games.iter().any(|g| g.id == sel))
         {
             self.selected_game_id = self.config.games.first().map(|g| g.id.clone());
@@ -1189,13 +1206,13 @@ impl SaveGameManagerApp {
                 // Newly located games get their first snapshot / cloud restore right away.
                 let mut ids = summary.located.clone();
                 ids.extend(summary.added.iter().cloned());
-                let ids: Vec<String> = ids
+                let ids: Vec<GameId> = ids
                     .into_iter()
                     .filter(|id| {
                         self.config
                             .games
                             .iter()
-                            .any(|g| &g.id == id && g.enabled && !g.is_placeholder())
+                            .any(|g| g.id == id && g.enabled && !g.is_placeholder())
                     })
                     .collect();
                 if !ids.is_empty() && self.config.onboarding_done {
@@ -1305,7 +1322,7 @@ impl SaveGameManagerApp {
                     if wants_bridge {
                         let reg_path = crate::retroarch::kbm_profiles_path_for(&self.config_path);
                         let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
-                        crate::retroarch::ensure_mkb_bridge_running(&reg_path, true);
+                        crate::retroarch::ensure_mkb_bridge_running(&reg_path, crate::retroarch::BridgeLifetime::EndsWithThisProcess);
                     }
                     self.running.insert(game_id);
                 }
@@ -1361,7 +1378,7 @@ impl SaveGameManagerApp {
             Pending::Scan => self.db_checked,
         });
         match ready.map(|i| self.pending.remove(i)) {
-            Some(Pending::Sync { ids, title, .. }) => self.start_sync(ids, None, title, true),
+            Some(Pending::Sync { ids, title, .. }) => self.start_sync(ids, None, title, SyncKind::Automatic),
             Some(Pending::Learn { game_id, since, .. }) => self.start_learn(game_id, since),
             Some(Pending::Scan) => self.start_scan(true),
             None => ctx.request_repaint_after(Duration::from_millis(500)),
@@ -1380,21 +1397,21 @@ impl SaveGameManagerApp {
         // Schedules apply to local snapshots too; the cloud is only used when enabled.
         let mut probe = self.config.clone();
         probe.sync_enabled = true;
-        let due: Vec<String> = games_due_periodic(&probe, Utc::now())
+        let due: Vec<GameId> = games_due_periodic(&probe, Utc::now())
             .into_iter()
             .filter(|id| !self.running.contains(id))
             .collect();
         if !due.is_empty() {
-            self.start_sync(due, None, "Scheduled check".to_string(), true);
+            self.start_sync(due, None, "Scheduled check".to_string(), SyncKind::Automatic);
         }
     }
 
     /// Snapshots `ids`. `automatic` passes leave running games for later.
-    fn start_sync(&mut self, ids: Vec<String>, label: Option<String>, title: String, automatic: bool) {
+    fn start_sync(&mut self, ids: Vec<GameId>, label: Option<String>, title: String, kind: SyncKind) {
         if ids.is_empty() {
             return;
         }
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job(title.clone(), move |cfg, ctx| {
             let progress = |level: LogLevel, msg: &str| ctx.log(level, "sync", msg);
             let outcome = sync_games(
@@ -1402,9 +1419,10 @@ impl SaveGameManagerApp {
                 &ids,
                 SyncOptions {
                     label: label.as_deref(),
-                    use_remote,
+                    remote,
                     progress: Some(&progress),
-                    running: if automatic { ctx.running.clone() } else { BTreeSet::new() },
+                    running: if kind == SyncKind::Automatic { ctx.running.clone() } else { BTreeSet::new() },
+                    store_pause: if kind == SyncKind::OneGame { StorePause::Ignore } else { StorePause::Respect },
                     ..Default::default()
                 },
             )?;
@@ -1420,6 +1438,14 @@ impl SaveGameManagerApp {
             }
             if !outcome.conflicts.is_empty() {
                 parts.push(format!("{} need your choice", outcome.conflicts.len()));
+            }
+            let paused = outcome
+                .skipped
+                .iter()
+                .filter(|(_, why)| matches!(why, SkipReason::StoreTurnedOff(_)))
+                .count();
+            if paused > 0 {
+                parts.push(format!("{paused} paused (store turned off)"));
             }
             if parts.is_empty() {
                 parts.push("nothing to do".to_string());
@@ -1444,7 +1470,7 @@ impl SaveGameManagerApp {
             let scanned = scan_installed_games(
                 &cfg.provider_libraries,
                 ctx.db.as_deref(),
-                cfg.include_config_roots,
+                cfg.config_roots(),
             );
             let summary = merge_scan_results(cfg, scanned);
             let message = if quiet && summary.added.is_empty() && summary.located.is_empty() {
@@ -1471,7 +1497,7 @@ impl SaveGameManagerApp {
             let dir = default_db_dir();
             let mut note = String::new();
             if allow_download {
-                match update_database(&dir, false) {
+                match update_database(&dir, Refresh::WhenStale) {
                     Ok(UpdateOutcome::Updated { games }) => {
                         ctx.log(LogLevel::Success, "detect", format!("Save location database updated ({games} games)."));
                     }
@@ -1496,7 +1522,7 @@ impl SaveGameManagerApp {
     fn start_db_update(&mut self) {
         self.run_job("Updating save location database", move |_, _| {
             let dir = default_db_dir();
-            let outcome = update_database(&dir, true)?;
+            let outcome = update_database(&dir, Refresh::Now)?;
             let db = SaveDb::load_from_dir(&dir)?.map(Arc::new);
             let message = match outcome {
                 UpdateOutcome::Updated { games } => format!("Save location database updated: {games} games."),
@@ -1506,7 +1532,7 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_learn(&mut self, game_id: String, since: SystemTime) {
+    fn start_learn(&mut self, game_id: GameId, since: SystemTime) {
         self.run_job("Learning where the game saves", move |cfg, _| {
             let Some(game) = cfg.games.iter_mut().find(|g| g.id == game_id) else {
                 return Ok(JobOutput::ok(""));
@@ -1533,7 +1559,7 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_restore_preview(&mut self, game_id: String, commit: CommitInfo) {
+    fn start_restore_preview(&mut self, game_id: GameId, commit: CommitInfo) {
         let hash = commit.commit_hash.clone();
         self.restore_dialog = Some(RestoreDialog {
             game_id: game_id.clone(),
@@ -1542,7 +1568,7 @@ impl SaveGameManagerApp {
             mod_diff: ModDiff::default(),
         });
         self.run_job("Comparing snapshot", move |cfg, _| {
-            let preview = preview_restore(cfg, &game_id, &hash)?;
+            let preview = preview_restore(cfg, &game_id, &Revision::new(&hash))?;
             let game = cfg.games.iter().find(|g| g.id == game_id);
             let current = game.and_then(|g| scan_mod_fingerprint(&g.mod_sources));
             let mod_diff = if preview.snapshot_mods.is_some() || current.is_some() {
@@ -1562,11 +1588,11 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_rollback(&mut self, game_id: String, commit_hash: String) {
+    fn start_rollback(&mut self, game_id: GameId, commit_hash: String) {
         let short = commit_hash[..commit_hash.len().min(7)].to_string();
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job(format!("Restoring snapshot {short}"), move |cfg, _| {
-            let count = rollback_game_to_commit(cfg, &game_id, &commit_hash, use_remote)?;
+            let count = rollback_game_to_commit(cfg, &game_id, &Revision::new(&commit_hash), remote)?;
             Ok(JobOutput::with(
                 format!("Restored {count} file(s). Your previous files are kept under Safety backups."),
                 JobPayload::Refresh,
@@ -1574,17 +1600,17 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_resolve_conflict(&mut self, game_id: String, use_cloud: bool) {
-        let use_remote = self.cloud_enabled();
+    fn start_resolve_conflict(&mut self, game_id: GameId, use_cloud: bool) {
+        let remote = self.config.remote_mode();
         self.run_job("Resolving save conflict", move |cfg, _| {
             if use_cloud {
-                let n = resolve_conflict_use_cloud(cfg, &game_id, use_remote)?;
+                let n = resolve_conflict_use_cloud(cfg, &game_id, remote)?;
                 Ok(JobOutput::with(
                     format!("Now using the cloud saves ({n} file(s)). This PC's version is kept under Safety backups."),
                     JobPayload::Refresh,
                 ))
             } else {
-                resolve_conflict_keep_local(cfg, &game_id, use_remote)?;
+                resolve_conflict_keep_local(cfg, &game_id, remote)?;
                 Ok(JobOutput::with(
                     "Kept this PC's saves. The other version stays in the timeline.",
                     JobPayload::Refresh,
@@ -1593,14 +1619,14 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_switch_profile(&mut self, game_id: String, profile_id: String) {
+    fn start_switch_profile(&mut self, game_id: GameId, profile_id: String) {
         if self.running.contains(&game_id) {
             self.set_status("Close the game before switching profiles.", true);
             return;
         }
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job("Switching profile", move |cfg, _| {
-            let n = switch_profile(cfg, &game_id, &profile_id, use_remote)?;
+            let n = switch_profile(cfg, &game_id, &profile_id, remote)?;
             let name = cfg
                 .games
                 .iter()
@@ -1614,7 +1640,7 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_create_profile(&mut self, game_id: String) {
+    fn start_create_profile(&mut self, game_id: GameId) {
         let draft = std::mem::take(&mut self.new_profile);
         let start = match (&draft.from_commit, draft.copy_current) {
             (Some((profile, commit)), _) => ProfileStart::FromSnapshot {
@@ -1629,11 +1655,11 @@ impl SaveGameManagerApp {
             self.new_profile = draft;
             return;
         }
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job("Creating profile", move |cfg, _| {
             let id = create_profile(cfg, &game_id, &draft.name, &draft.note, start)?;
             if draft.switch_after {
-                switch_profile(cfg, &game_id, &id, use_remote)?;
+                switch_profile(cfg, &game_id, &id, remote)?;
             }
             Ok(JobOutput::with(
                 format!("Profile \"{}\" created.", draft.name.trim()),
@@ -1642,14 +1668,14 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_delete_profile(&mut self, game_id: String, profile_id: String) {
+    fn start_delete_profile(&mut self, game_id: GameId, profile_id: String) {
         self.run_job("Deleting profile", move |cfg, _| {
             delete_profile(cfg, &game_id, &profile_id)?;
             Ok(JobOutput::with("Profile deleted.", JobPayload::Refresh))
         });
     }
 
-    fn start_undo_from_safety(&mut self, game_id: String, zip: PathBuf) {
+    fn start_undo_from_safety(&mut self, game_id: GameId, zip: PathBuf) {
         if self.running.contains(&game_id) {
             self.set_status("Close the game first.", true);
             return;
@@ -1671,7 +1697,7 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_export_zip(&mut self, game_id: String, dst: PathBuf) {
+    fn start_export_zip(&mut self, game_id: GameId, dst: PathBuf) {
         self.run_job("Exporting saves", move |cfg, _| {
             let game = cfg
                 .games
@@ -1692,11 +1718,11 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn confirm_remove_game(&mut self, game_id: String, remove_from_git: bool) {
+    fn confirm_remove_game(&mut self, game_id: GameId, snapshot_folder: SnapshotFolder) {
         self.pending_remove_game_id = None;
-        let push_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job("Removing game", move |cfg, _| {
-            let outcome = remove_game_entry(cfg, &game_id, remove_from_git, push_remote)?;
+            let outcome = remove_game_entry(cfg, &game_id, snapshot_folder, remote)?;
             if !cfg.ignored_game_ids.contains(&game_id) {
                 cfg.ignored_game_ids.push(game_id.clone());
             }
@@ -1722,9 +1748,9 @@ impl SaveGameManagerApp {
 
     /// Folds snapshots older than `keep_days` (labelled ones are kept) after a full safety copy.
     fn start_compact_history(&mut self, keep_days: u32) {
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job("Compacting snapshot history", move |cfg, _| {
-            let message = match crate::sync_engine::compact_snapshot_history(cfg, keep_days, use_remote)? {
+            let message = match crate::sync_engine::compact_snapshot_history(cfg, keep_days, remote)? {
                 None => format!("Nothing to compact: no unlabelled snapshots are older than {keep_days} days."),
                 Some(s) => {
                     let cloud = match (s.uploaded, &s.upload_error) {
@@ -1778,12 +1804,12 @@ impl SaveGameManagerApp {
     }
 
     /// Lays a Ludusavi backup over a tracked game's saves (after a safety zip) and snapshots it.
-    fn start_ludusavi_import(&mut self, backup_dir: PathBuf, game_id: String) {
+    fn start_ludusavi_import(&mut self, backup_dir: PathBuf, game_id: GameId) {
         if self.running.contains(&game_id) {
             self.set_status("That game is running. Close it first, or it will overwrite the imported saves.", true);
             return;
         }
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job("Importing from Ludusavi", move |cfg, ctx| {
             let outcome = crate::ludusavi_import::import_into_game(cfg, &backup_dir, &game_id)?;
             let progress = |level: LogLevel, msg: &str| ctx.log(level, "import", msg);
@@ -1792,7 +1818,7 @@ impl SaveGameManagerApp {
                 std::slice::from_ref(&game_id),
                 SyncOptions {
                     label: Some("Imported from Ludusavi"),
-                    use_remote,
+                    remote,
                     progress: Some(&progress),
                     ..Default::default()
                 },
@@ -1872,16 +1898,16 @@ impl SaveGameManagerApp {
 
     fn start_external_import(&mut self, ext_repo_path: PathBuf, req: ExternalImportRequest) {
         let title = format!("Import {} from shared repo", req.source_game.name);
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job(title.clone(), move |cfg, _| {
-            let out = import_game_from_external_repo(cfg, &ext_repo_path, &req, use_remote)?;
+            let out = import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
             Ok(JobOutput::with(format!("{title}: done."), JobPayload::Sync(out)))
         });
     }
 
     fn start_external_import_all(&mut self, ext_repo_path: PathBuf, inspection: RepoInspection) {
         let fallback_root = PathBuf::from(self.import_state.reinstate_fallback_dir.trim());
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job("Importing all games from shared repository", move |cfg, _| {
             let mut imported = 0usize;
             for entry in inspection.games {
@@ -1898,7 +1924,7 @@ impl SaveGameManagerApp {
                     source_game: entry,
                     commit_hash: None,
                 };
-                import_game_from_external_repo(cfg, &ext_repo_path, &req, use_remote)?;
+                import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
                 imported += 1;
             }
             Ok(JobOutput::with(
@@ -1910,16 +1936,16 @@ impl SaveGameManagerApp {
 
     fn start_online_import(&mut self, req: OnlineSaveImportRequest) {
         let title = format!("Import save for {}", req.game_name);
-        let use_remote = self.cloud_enabled();
+        let remote = self.config.remote_mode();
         self.run_job(title.clone(), move |cfg, _| {
-            let out = import_online_save(cfg, &req, use_remote)?;
+            let out = import_online_save(cfg, &req, remote)?;
             Ok(JobOutput::with(format!("{title}: done."), JobPayload::Sync(out)))
         });
     }
 
-    fn start_verify_token(&mut self, token: String) {
+    fn start_verify_token(&mut self, token: Secret) {
         self.run_job("Verifying GitHub token", move |_, _| {
-            let user = verify_github_token(&token)?;
+            let user = verify_github_token(token.expose())?;
             Ok(JobOutput::with(
                 format!("Token verified for GitHub user '{user}'."),
                 JobPayload::TokenUser(user),
@@ -1927,9 +1953,9 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_upload_ssh_key(&mut self, token: String, pub_key: String) {
+    fn start_upload_ssh_key(&mut self, token: Secret, pub_key: String) {
         self.run_job("Uploading SSH key to GitHub", move |_, _| {
-            upload_ssh_public_key_to_github(&token, "SaveVault", &pub_key)?;
+            upload_ssh_public_key_to_github(token.expose(), "SaveVault", &pub_key)?;
             Ok(JobOutput::ok("Uploaded SSH public key to GitHub."))
         });
     }
@@ -1940,7 +1966,10 @@ impl SaveGameManagerApp {
             self.run_job("Testing the custom remote", move |cfg, _| {
                 init_or_open_local_repo(&cfg.local_repo_path, Some(&custom))?;
                 crate::git_ops::fetch_remote(&cfg.local_repo_path, &cfg.auth)?;
-                Ok(JobOutput::ok(format!("Connected to {custom}.")))
+                Ok(JobOutput::ok(format!(
+                    "Connected to {}.",
+                    crate::config::redact_url_credentials(&custom)
+                )))
             });
             return;
         }
@@ -2017,18 +2046,19 @@ impl SaveGameManagerApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let protectable: Vec<String> = self
+                    let protectable: Vec<GameId> = self
                         .config
                         .games
                         .iter()
                         .filter(|g| g.enabled && !g.is_placeholder())
+                        .filter(|g| self.config.store_state(g.provider) == StoreState::On)
                         .map(|g| g.id.clone())
                         .collect();
                     if accent_button(ui, pal, !self.busy && !protectable.is_empty(), "Back up everything")
                         .on_hover_text("Snapshot every tracked game now (only what changed is stored)")
                         .clicked()
                     {
-                        self.start_sync(protectable, None, "Back up everything".to_string(), false);
+                        self.start_sync(protectable, None, "Back up everything".to_string(), SyncKind::Bulk);
                     }
                     if self.busy {
                         ui.label(egui::RichText::new(&self.busy_title).small().color(pal.accent_text));
@@ -2051,7 +2081,12 @@ impl SaveGameManagerApp {
                 } else {
                     ("CLOUD: IN SYNC".to_string(), true)
                 };
-                render_badge(ui, pal, &cloud_text, cloud_on);
+                render_badge(
+                    ui,
+                    pal,
+                    &cloud_text,
+                    if cloud_on { BadgeStyle::Accent } else { BadgeStyle::Subtle },
+                );
                 if self.cloud_needs_sign_in
                     && ui
                         .small_button("Fix in Settings")
@@ -2071,11 +2106,9 @@ impl SaveGameManagerApp {
                 render_badge(
                     ui,
                     pal,
-                    &format!("{protected}/{} PROTECTED", self.config.games.iter().filter(|g| g.enabled).count()),
-                    false,
-                );
+                    &format!("{protected}/{} PROTECTED", self.config.games.iter().filter(|g| g.enabled).count()), BadgeStyle::Subtle);
                 if !self.running.is_empty() {
-                    render_badge(ui, pal, &format!("{} PLAYING", self.running.len()), true);
+                    render_badge(ui, pal, &format!("{} PLAYING", self.running.len()), BadgeStyle::Accent);
                 }
                 let status_color = if self.is_error_status { pal.error_fg } else { pal.ok_fg };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2164,9 +2197,9 @@ impl SaveGameManagerApp {
             self.pending_remove_game_id = None;
             return;
         };
-        let subpath = repo_subpath_for_game(&game, self.config.separate_folder_per_provider);
+        let subpath = repo_subpath_for_game(&game, self.config.repo_layout());
 
-        let mut action: Option<Option<bool>> = None;
+        let mut action: Option<Option<SnapshotFolder>> = None;
         egui::Window::new("Remove Game")
             .collapsible(false)
             .resizable(false)
@@ -2184,10 +2217,10 @@ impl SaveGameManagerApp {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     if outline_orange_button(ui, pal, !self.busy, "Stop tracking, keep snapshots").clicked() {
-                        action = Some(Some(false));
+                        action = Some(Some(SnapshotFolder::Keep));
                     }
                     if accent_button(ui, pal, !self.busy, "Stop tracking and delete snapshots").clicked() {
-                        action = Some(Some(true));
+                        action = Some(Some(SnapshotFolder::Delete));
                     }
                     if ui.button("Cancel").clicked() {
                         action = Some(None);
@@ -2196,7 +2229,7 @@ impl SaveGameManagerApp {
             });
 
         match action {
-            Some(Some(remove_from_git)) => self.confirm_remove_game(target_id, remove_from_git),
+            Some(Some(snapshot_folder)) => self.confirm_remove_game(target_id, snapshot_folder),
             Some(None) => self.pending_remove_game_id = None,
             None => {}
         }
@@ -2233,10 +2266,10 @@ impl SaveGameManagerApp {
                         .color(pal.text_2),
                     );
                     if let Some(lbl) = &dialog.commit.label {
-                        render_badge(ui, pal, lbl, true);
+                        render_badge(ui, pal, lbl, BadgeStyle::Accent);
                     }
                     if let Some(m) = &dialog.commit.machine {
-                        render_badge(ui, pal, &format!("from {m}"), false);
+                        render_badge(ui, pal, &format!("from {m}"), BadgeStyle::Subtle);
                     }
                 });
                 ui.add_space(6.0);
@@ -2379,7 +2412,7 @@ impl eframe::App for SaveGameManagerApp {
         }
         if self.first_frame {
             self.first_frame = false;
-            if self.start_minimized {
+            if self.start_window == StartWindow::Minimized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
@@ -2422,7 +2455,15 @@ impl eframe::App for SaveGameManagerApp {
 }
 
 /// Opens the desktop window.
-pub fn run(start_minimized: bool) -> Result<()> {
+/// How the desktop window opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartWindow {
+    Normal,
+    /// Used for autostart at login.
+    Minimized,
+}
+
+pub fn run(start_window: StartWindow) -> Result<()> {
     crate::autostart::ensure_linux_desktop_integration();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2437,7 +2478,7 @@ pub fn run(start_minimized: bool) -> Result<()> {
     eframe::run_native(
         APP_NAME,
         native_options,
-        Box::new(move |cc| Ok(Box::new(SaveGameManagerApp::new(cc, start_minimized)))),
+        Box::new(move |cc| Ok(Box::new(SaveGameManagerApp::new(cc, start_window)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI: {e}"))?;
     Ok(())

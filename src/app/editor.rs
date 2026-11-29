@@ -22,7 +22,7 @@ impl SaveGameManagerApp {
                 ui.label("Game:");
                 let current_game_label = self
                     .selected_game_id
-                    .as_deref()
+                    .as_ref()
                     .and_then(|id| self.config.games.iter().find(|g| g.id == id))
                     .map(|g| format!("[{}] {}", g.provider.display_name(), g.name))
                     .unwrap_or_else(|| "Select a game...".to_string());
@@ -52,7 +52,7 @@ impl SaveGameManagerApp {
 
                 let selected_game_dir = self
                     .selected_game_id
-                    .as_deref()
+                    .as_ref()
                     .and_then(|id| self.config.games.iter().find(|g| g.id == id))
                     .map(|g| g.save_dir.clone());
 
@@ -107,7 +107,7 @@ impl SaveGameManagerApp {
 
         let selected_game_dir = self
             .selected_game_id
-            .as_deref()
+            .as_ref()
             .and_then(|id| self.config.games.iter().find(|g| g.id == id))
             .map(|g| g.save_dir.clone());
 
@@ -135,9 +135,7 @@ impl SaveGameManagerApp {
                             render_badge(
                                 ui,
                                 pal,
-                                &format!("{}", self.available_files_cache.len()),
-                                false,
-                            );
+                                &format!("{}", self.available_files_cache.len()), BadgeStyle::Subtle);
                         });
                         ui.separator();
 
@@ -251,16 +249,14 @@ impl SaveGameManagerApp {
                                 ui,
                                 pal,
                                 loaded.format.display_name(),
-                                loaded.editable,
+                                if loaded.editable { BadgeStyle::Accent } else { BadgeStyle::Subtle },
                             );
                             render_badge(
                                 ui,
                                 pal,
-                                &format!("{} bytes", loaded.size_bytes),
-                                false,
-                            );
+                                &format!("{} bytes", loaded.size_bytes), BadgeStyle::Subtle);
                             if self.save_editor.dirty {
-                                render_badge(ui, pal, "Unsaved changes", true);
+                                render_badge(ui, pal, "Unsaved changes", BadgeStyle::Accent);
                             }
                         });
 
@@ -438,7 +434,11 @@ impl SaveGameManagerApp {
                 &loaded.path,
                 loaded.format,
                 &self.save_editor.edit_buffer,
-                self.save_editor.create_backup_on_save,
+                if self.save_editor.create_backup_on_save {
+                    EditBackup::Create
+                } else {
+                    EditBackup::Skip
+                },
             ) {
                 Ok(bak_opt) => {
                     self.save_editor.dirty = false;

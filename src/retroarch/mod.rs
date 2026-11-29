@@ -13,7 +13,7 @@ pub use cfg::{
     resolve_core_for_rom_with_root,
 };
 pub use launch::{
-    BridgeSetup, check_bridge_setup, ensure_mkb_bridge_running, find_mkb_bridge_binary,
+    BridgeLifetime, BridgeSetup, check_bridge_setup, ensure_mkb_bridge_running, find_mkb_bridge_binary,
     is_retroarch_executable_name, launch_retroarch_game, parse_bridge_check, split_command_words,
     udev_install_commands,
 };

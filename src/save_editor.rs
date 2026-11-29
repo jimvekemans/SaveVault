@@ -123,74 +123,89 @@ pub fn inspect_save_file(path: &Path) -> Result<LoadedSaveFile> {
         .with_context(|| format!("Cannot access save file {}", path.display()))?;
     let size_bytes = meta.len();
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_lowercase)
-        .unwrap_or_default();
+    let ext = standardize_extension(path);
 
     let file =
         File::open(path).with_context(|| format!("Failed to open save file {}", path.display()))?;
 
     if size_bytes <= MAX_EDITABLE_BYTES {
-        let mut buf = Vec::with_capacity(size_bytes as usize);
-        file.take(MAX_EDITABLE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let buf = gather_editable_bytes(file, size_bytes, path)?;
 
         if !buf.contains(&0)
             && let Ok(text) = String::from_utf8(buf.clone())
         {
-            let trimmed = text.trim();
-            let looks_json = ext == "json"
-                || ((trimmed.starts_with('{') || trimmed.starts_with('['))
-                    && serde_json::from_str::<Value>(trimmed).is_ok());
-
-            let format = if looks_json {
-                SaveFileFormat::Json
-            } else if is_structured_text_ext(&ext) {
-                SaveFileFormat::StructuredText
-            } else {
-                SaveFileFormat::PlainText
-            };
-
-            return Ok(LoadedSaveFile {
-                path: path.to_path_buf(),
-                size_bytes,
-                format,
-                editable: true,
-                text_content: text,
-                hex_preview: String::new(),
-                extracted_strings: Vec::new(),
-            });
+            let format = detect_text_format(&text, &ext);
+            return Ok(prepare_text_save(path, size_bytes, format, text));
         }
 
         let preview_slice = &buf[..buf.len().min(MAX_BINARY_PREVIEW_BYTES)];
-        return Ok(LoadedSaveFile {
-            path: path.to_path_buf(),
-            size_bytes,
-            format: SaveFileFormat::Binary,
-            editable: false,
-            text_content: String::new(),
-            hex_preview: format_hex_dump(preview_slice),
-            extracted_strings: extract_printable_strings(preview_slice, 4),
-        });
+        return Ok(prepare_binary_save(path, size_bytes, preview_slice));
     }
 
+    let preview_buf = gather_binary_preview(file, path)?;
+    Ok(prepare_binary_save(path, size_bytes, &preview_buf))
+}
+
+fn standardize_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default()
+}
+
+fn gather_editable_bytes(file: File, size_bytes: u64, path: &Path) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(size_bytes as usize);
+    file.take(MAX_EDITABLE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(buf)
+}
+
+fn gather_binary_preview(file: File, path: &Path) -> Result<Vec<u8>> {
     let mut preview_buf = Vec::with_capacity(MAX_BINARY_PREVIEW_BYTES);
     file.take(MAX_BINARY_PREVIEW_BYTES as u64)
         .read_to_end(&mut preview_buf)
         .with_context(|| format!("Failed to preview {}", path.display()))?;
+    Ok(preview_buf)
+}
 
-    Ok(LoadedSaveFile {
+fn detect_text_format(text: &str, ext: &str) -> SaveFileFormat {
+    let trimmed = text.trim();
+    let looks_json = ext == "json"
+        || ((trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<Value>(trimmed).is_ok());
+
+    if looks_json {
+        SaveFileFormat::Json
+    } else if is_structured_text_ext(ext) {
+        SaveFileFormat::StructuredText
+    } else {
+        SaveFileFormat::PlainText
+    }
+}
+
+fn prepare_text_save(path: &Path, size_bytes: u64, format: SaveFileFormat, text: String) -> LoadedSaveFile {
+    LoadedSaveFile {
+        path: path.to_path_buf(),
+        size_bytes,
+        format,
+        editable: true,
+        text_content: text,
+        hex_preview: String::new(),
+        extracted_strings: Vec::new(),
+    }
+}
+
+fn prepare_binary_save(path: &Path, size_bytes: u64, preview: &[u8]) -> LoadedSaveFile {
+    LoadedSaveFile {
         path: path.to_path_buf(),
         size_bytes,
         format: SaveFileFormat::Binary,
         editable: false,
         text_content: String::new(),
-        hex_preview: format_hex_dump(&preview_buf),
-        extracted_strings: extract_printable_strings(&preview_buf, 4),
-    })
+        hex_preview: format_hex_dump(preview),
+        extracted_strings: extract_printable_strings(preview, 4),
+    }
 }
 
 /// Pretty-prints raw JSON content using `serde_json`.
@@ -213,16 +228,23 @@ pub fn validate_save_content(format: SaveFileFormat, content: &str) -> Result<()
     }
 }
 
-/// Validates and writes edited text save content back to `path`, optionally creating `<name>.sgm.bak`.
+/// Whether the previous file is kept as `<name>.sgm.bak` before an edit is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditBackup {
+    Create,
+    Skip,
+}
+
+/// Validates and writes edited text save content back to `path`.
 pub fn save_edited_file(
     path: &Path,
     format: SaveFileFormat,
     content: &str,
-    create_backup: bool,
+    backup: EditBackup,
 ) -> Result<Option<PathBuf>> {
     validate_save_content(format, content)?;
 
-    let backup_path = if create_backup && path.exists() {
+    let backup_path = if backup == EditBackup::Create && path.exists() {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())

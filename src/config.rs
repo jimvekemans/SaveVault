@@ -1,5 +1,6 @@
 use crate::models::{
     AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform, Provider,
+    Secret,
     SyncRate, ThemeMode, default_retroarch_binary,
 };
 use crate::providers::{default_provider_libraries, scan_provider_libraries};
@@ -19,10 +20,7 @@ pub fn default_config_path() -> PathBuf {
 
 /// Returns the platform-standard local git clone directory (`.../save_game_manager/repo`).
 pub fn default_local_repo_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("save_game_manager")
-        .join("repo")
+    default_data_dir().join("repo")
 }
 
 /// Constructs a fresh `AppConfig` populated with platform-specific provider library defaults.
@@ -87,7 +85,7 @@ pub fn default_machine_name() -> String {
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    github_token: Option<String>,
+    github_token: Option<Secret>,
     /// A custom remote whose URL embeds a password or token (`https://user:secret@host/...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_remote_url: Option<String>,
@@ -102,6 +100,23 @@ pub fn url_has_credentials(url: &str) -> bool {
     authority
         .rsplit_once('@')
         .is_some_and(|(user_info, _)| user_info.contains(':'))
+}
+
+/// `url` with its password or token replaced by `***`, for showing on screen or in logs.
+pub fn redact_url_credentials(url: &str) -> String {
+    if !url_has_credentials(url) {
+        return url.to_string();
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let Some((user_info, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    let user = user_info.split_once(':').map_or(user_info, |(user, _)| user);
+    format!("{scheme}://{user}:***@{host}{path}")
 }
 
 /// Moves a file that could not be read or parsed out of the way instead of letting the next
@@ -129,7 +144,7 @@ fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
     }
     match &mut cfg.auth {
         AuthMethod::PersonalAccessToken { token, .. } => {
-            if !token.trim().is_empty() {
+            if !token.is_blank() {
                 store.github_token = Some(std::mem::take(token));
             }
         }
@@ -143,9 +158,9 @@ fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
             passphrase,
             ..
         } => {
-            store.github_token = pat_for_api.take().filter(|t| !t.trim().is_empty());
+            store.github_token = pat_for_api.take().filter(|pat| !pat.is_blank());
             // Only needed while generating a key; never written to disk.
-            passphrase.clear();
+            *passphrase = Secret::default();
         }
     }
     store
@@ -160,12 +175,12 @@ fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
     };
     match &mut cfg.auth {
         AuthMethod::PersonalAccessToken { token, .. } => {
-            if token.trim().is_empty() {
+            if token.is_blank() {
                 *token = tok;
             }
         }
         AuthMethod::ExistingSshKey { pat_for_api, .. } | AuthMethod::NewSshKey { pat_for_api, .. } => {
-            if pat_for_api.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            if pat_for_api.as_ref().is_none_or(Secret::is_blank) {
                 *pat_for_api = Some(tok);
             }
         }

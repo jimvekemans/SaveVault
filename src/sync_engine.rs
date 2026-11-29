@@ -7,13 +7,14 @@
 //! backup), does nothing, or reports a conflict. Nothing here ever deletes live saves without
 //! first zipping them into the safety folder.
 
+use crate::models::GameId;
 use crate::auth::{RepoEnsureResult, ensure_remote_repo_exists, remote_url_for_auth};
 use crate::chunker::{
-    ChunkManifest, copy_or_split_file, is_chunk_part_file_name, is_manifest_file_name,
+    ChunkManifest, LargeFilePolicy, Oversized, copy_or_split_file, is_chunk_part_file_name, is_manifest_file_name,
     normalize_rel_path, path_matches_selection, reassemble_from_manifest, sha256_file, to_hex,
 };
 use crate::detect::mods::scan_mod_fingerprint;
-use crate::git_ops::{
+use crate::git_ops::{Revision, 
     IntegrationKind, IntegrationOutcome, PROFILES_DIR, ROOTS_DIR, SNAPSHOT_META_FILE,
     commit_all_if_changed, compact_history, discard_uncommitted_under,
     extract_label_from_commit_message, extract_path_at, fetch_remote,
@@ -22,10 +23,10 @@ use crate::git_ops::{
     push_to_remote, read_file_at,
 };
 use crate::models::{
-    AppConfig, CatalogRoot, CommitInfo, ConflictInfo, ConflictPolicy, DetectionInfo,
+    AppConfig, Provider, CatalogRoot, CommitInfo, ConflictInfo, ConflictPolicy, DetectionInfo,
     DetectionSource, GameEntry, LargeFileWarning, LogLevel, ModFingerprint, PRIMARY_ROOT_ID,
-    RepoGameCatalogEntry, RepoMetadataManifest, RootKind, SaveRoot, SaveStateLabel, SyncRate,
-    SyncSelectionMode,
+    RemoteMode, RepoGameCatalogEntry, RepoLayout, RepoMetadataManifest, RootKind, SaveRoot, SaveStateLabel, SyncRate,
+    StoreState, SyncSelectionMode,
 };
 use crate::pattern::PathFilter;
 use crate::safety::create_safety_backup;
@@ -58,23 +59,72 @@ pub struct SyncOutcome {
     pub warnings: Vec<LargeFileWarning>,
     pub notes: Vec<String>,
     /// Ids of games whose live saves were copied into the repository.
-    pub uploaded: Vec<String>,
+    pub uploaded: Vec<GameId>,
     /// Ids of games whose live saves were replaced by newer saves from the repository.
-    pub downloaded: Vec<String>,
+    pub downloaded: Vec<GameId>,
     /// Ids of games that needed nothing.
-    pub unchanged: Vec<String>,
+    pub unchanged: Vec<GameId>,
     /// Ids of games where both sides changed and the user has to choose.
-    pub conflicts: Vec<String>,
-    /// `(game id, reason)` for games that could not be processed.
-    pub skipped: Vec<(String, String)>,
+    pub conflicts: Vec<GameId>,
+    /// `(game id, reason)` for games that were left out of this pass.
+    pub skipped: Vec<(GameId, SkipReason)>,
     /// Games that appeared from the cloud catalog during this pass.
-    pub adopted_from_cloud: Vec<String>,
+    pub adopted_from_cloud: Vec<GameId>,
+}
+
+/// Why a game was left out of a sync pass. Serializes as its message, as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    NotLocatedHere,
+    GameRunning,
+    SaveFolderIsInstallFolder,
+    LocationUnavailable,
+    NoSavesYet,
+    RemovedFromCloud,
+    StoreTurnedOff(Provider),
+    SaveFailed(String),
+    RestoreFailed(String),
+}
+
+impl SkipReason {
+    /// Failures the user has to look at (exit code 3 on the command line); the others resolve
+    /// themselves or are expected.
+    pub fn needs_attention(&self) -> bool {
+        matches!(self, SkipReason::SaveFailed(_) | SkipReason::RestoreFailed(_))
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SkipReason::NotLocatedHere => f.write_str("no save location on this PC yet"),
+            SkipReason::GameRunning => f.write_str("game is running"),
+            SkipReason::SaveFolderIsInstallFolder => f.write_str("save folder is the install folder"),
+            SkipReason::LocationUnavailable => f.write_str("drive or folder not available"),
+            SkipReason::NoSavesYet => f.write_str("no saves yet"),
+            SkipReason::RemovedFromCloud => f.write_str("removed from the cloud"),
+            SkipReason::StoreTurnedOff(provider) => {
+                write!(f, "paused: {} is turned off in Settings", provider.display_name())
+            }
+            SkipReason::SaveFailed(err) => write!(f, "could not be saved: {err}"),
+            SkipReason::RestoreFailed(err) => write!(
+                f,
+                "newer saves could not be restored here: {err}. Your previous files are in the safety backups folder if one was made"
+            ),
+        }
+    }
+}
+
+impl serde::Serialize for SkipReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// Summary of removing a tracked game from configuration (and optionally from the Git repository).
 #[derive(Debug, Clone, Default)]
 pub struct RemoveGameOutcome {
-    pub game_id: String,
+    pub game_id: GameId,
     pub game_name: String,
     pub repo_subpath: PathBuf,
     pub removed_from_git: bool,
@@ -85,22 +135,16 @@ pub struct RemoveGameOutcome {
 
 // ---- Repository layout ----------------------------------------------------------------
 
-/// Computes the relative path inside the git repository for a game.
-///
-/// When `separate_folder_per_provider` is `true`, produces `<provider>/<game_slug>`
-/// (for example `epic_games/metro_exodus` and `steam/metro_exodus`).
-/// When `false`, produces `<game_slug>`.
-pub fn repo_subpath_for_game(game: &GameEntry, separate_folder_per_provider: bool) -> PathBuf {
-    if separate_folder_per_provider {
-        PathBuf::from(game.provider.slug()).join(&game.game_slug)
-    } else {
-        PathBuf::from(&game.game_slug)
+pub fn repo_subpath_for_game(game: &GameEntry, layout: RepoLayout) -> PathBuf {
+    match layout {
+        RepoLayout::FolderPerProvider => PathBuf::from(game.provider.slug()).join(&game.game_slug),
+        RepoLayout::FolderPerGame => PathBuf::from(&game.game_slug),
     }
 }
 
 /// Repository folder of one profile ("" = main profile, which lives at the game folder itself).
-pub fn profile_base_dir(game: &GameEntry, separate: bool, profile_id: &str) -> PathBuf {
-    let game_dir = repo_subpath_for_game(game, separate);
+pub fn profile_base_dir(game: &GameEntry, layout: RepoLayout, profile_id: &str) -> PathBuf {
+    let game_dir = repo_subpath_for_game(game, layout);
     if profile_id.is_empty() {
         game_dir
     } else {
@@ -109,11 +153,11 @@ pub fn profile_base_dir(game: &GameEntry, separate: bool, profile_id: &str) -> P
 }
 
 /// Repository folder that mirrors `root` for `profile_id`.
-pub fn root_repo_dir(game: &GameEntry, separate: bool, profile_id: &str, root: &SaveRoot) -> PathBuf {
+pub fn root_repo_dir(game: &GameEntry, layout: RepoLayout, profile_id: &str, root: &SaveRoot) -> PathBuf {
     let base = if root.shared_across_profiles {
-        repo_subpath_for_game(game, separate)
+        repo_subpath_for_game(game, layout)
     } else {
-        profile_base_dir(game, separate, profile_id)
+        profile_base_dir(game, layout, profile_id)
     };
     if root.id == PRIMARY_ROOT_ID {
         base
@@ -123,8 +167,8 @@ pub fn root_repo_dir(game: &GameEntry, separate: bool, profile_id: &str, root: &
 }
 
 /// Git pathspecs selecting the history of one profile.
-pub fn profile_pathspecs(game: &GameEntry, separate: bool, profile_id: &str) -> Vec<PathBuf> {
-    let game_dir = repo_subpath_for_game(game, separate);
+pub fn profile_pathspecs(game: &GameEntry, layout: RepoLayout, profile_id: &str) -> Vec<PathBuf> {
+    let game_dir = repo_subpath_for_game(game, layout);
     if profile_id.is_empty() {
         vec![
             game_dir.clone(),
@@ -250,7 +294,7 @@ pub fn collect_selected_files(save_dir: &Path, selection: &SyncSelectionMode) ->
 // ---- Scheduling -----------------------------------------------------------------------
 
 /// Returns IDs of all enabled games whose effective sync rate is `SyncRate::OnStartup`.
-pub fn games_due_on_startup(config: &AppConfig) -> Vec<String> {
+pub fn games_due_on_startup(config: &AppConfig) -> Vec<GameId> {
     if !config.sync_enabled {
         return Vec::new();
     }
@@ -263,7 +307,7 @@ pub fn games_due_on_startup(config: &AppConfig) -> Vec<String> {
 }
 
 /// Returns IDs of all enabled games on a periodic schedule whose interval has elapsed as of `now`.
-pub fn games_due_periodic(config: &AppConfig, now: DateTime<Utc>) -> Vec<String> {
+pub fn games_due_periodic(config: &AppConfig, now: DateTime<Utc>) -> Vec<GameId> {
     if !config.sync_enabled {
         return Vec::new();
     }
@@ -302,7 +346,7 @@ pub struct LiveState {
 pub fn live_state(config: &AppConfig, game: &GameEntry) -> LiveState {
     // Registry saves are noticed here only where that costs nothing (a Wine prefix whose
     // registry files changed on disk); the full export runs right before a snapshot.
-    let _ = crate::registry::refresh_export(game, true);
+    let _ = crate::registry::refresh_export(game, crate::registry::ExportEffort::OnlyIfCheap);
     let mut hasher = Sha256::new();
     hasher.update(format!(
         "split={};threshold={};chunk={}\n",
@@ -380,7 +424,7 @@ pub fn mirror_digest(tree: &TreeListing, config: &AppConfig, game: &GameEntry, p
     let mut hasher = Sha256::new();
     let mut count = 0usize;
     for root in game.active_roots() {
-        let dir = root_repo_dir(game, config.separate_folder_per_provider, profile_id, &root);
+        let dir = root_repo_dir(game, config.repo_layout(), profile_id, &root);
         let filter = root_filter(config, game, &root);
         for (rel, hash) in tree_entries_for_root(tree, &dir, &filter) {
             hasher.update(format!("{}\0{rel}\0{hash}\n", root.id));
@@ -442,7 +486,7 @@ fn hash_objects(repo: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
 fn live_matches_mirror(config: &AppConfig, game: &GameEntry, tree: &TreeListing) -> bool {
     let repo = &config.local_repo_path;
     for root in game.active_roots() {
-        let dir = root_repo_dir(game, config.separate_folder_per_provider, &game.active_profile, &root);
+        let dir = root_repo_dir(game, config.repo_layout(), &game.active_profile, &root);
         let filter = root_filter(config, game, &root);
         let mirror: BTreeMap<&str, &str> = tree_entries_for_root(tree, &dir, &filter).into_iter().collect();
         let Ok(live) = collect_root_files(&root, &game.exclude_globs, &config.global_exclude_globs) else {
@@ -537,6 +581,8 @@ pub enum GameHealth {
     Running,
     /// Tracking switched off by the user.
     Paused,
+    /// The game's store is switched off in Settings.
+    StorePaused,
 }
 
 impl GameHealth {
@@ -552,6 +598,7 @@ impl GameHealth {
             GameHealth::Unavailable => "Drive not connected",
             GameHealth::Running => "Playing now",
             GameHealth::Paused => "Paused",
+            GameHealth::StorePaused => "Paused (store off)",
         }
     }
 
@@ -567,12 +614,39 @@ impl GameHealth {
             GameHealth::Unavailable => "The game's drive or folder is not available right now.",
             GameHealth::Running => "A snapshot is taken when you close the game.",
             GameHealth::Paused => "Not being backed up.",
+            GameHealth::StorePaused => "Its store is turned off in Settings; not backed up automatically.",
+        }
+    }
+}
+
+/// Whether the game is running right now (from the process watcher).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessState {
+    Running,
+    NotRunning,
+}
+
+impl ProcessState {
+    pub fn of(game_id: &GameId, running_ids: &BTreeSet<GameId>) -> Self {
+        if running_ids.contains(game_id) {
+            ProcessState::Running
+        } else {
+            ProcessState::NotRunning
         }
     }
 }
 
 /// Derives a game's health from the configuration and (optionally) a fresh live state.
-pub fn game_health(game: &GameEntry, running: bool, live: Option<&LiveState>) -> GameHealth {
+/// What `game_health` needs besides the game itself.
+#[derive(Debug, Clone, Copy)]
+pub struct HealthInputs<'a> {
+    pub process: ProcessState,
+    pub store: StoreState,
+    pub live: Option<&'a LiveState>,
+}
+
+pub fn game_health(game: &GameEntry, inputs: HealthInputs<'_>) -> GameHealth {
+    let HealthInputs { process, store, live } = inputs;
     if game.sync_state.conflict.is_some() {
         return GameHealth::Conflict;
     }
@@ -587,8 +661,11 @@ pub fn game_health(game: &GameEntry, running: bool, live: Option<&LiveState>) ->
             GameHealth::NoSavesYet
         };
     }
-    if running {
+    if process == ProcessState::Running {
         return GameHealth::Running;
+    }
+    if store == StoreState::Off {
+        return GameHealth::StorePaused;
     }
     if !game.save_dir.exists() && !location_available(game) {
         return GameHealth::Unavailable;
@@ -639,142 +716,205 @@ pub fn reconcile_cross_provider_saves(
     games: &mut [GameEntry],
     game_slug: &str,
 ) -> Result<Option<String>> {
-    reconcile_cross_provider_inner(games, game_slug, &mut |_| {})
+    reconcile_cross_provider_inner(games, game_slug, &BTreeSet::new(), &mut |_| {})
 }
 
+/// `paused_stores`: copies on these stores neither give nor receive saves in this pass.
 fn reconcile_cross_provider_inner(
     games: &mut [GameEntry],
     game_slug: &str,
+    paused_stores: &BTreeSet<Provider>,
     before_overwrite: &mut dyn FnMut(&GameEntry),
 ) -> Result<Option<String>> {
-    let linked_indices: Vec<usize> = games
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| {
-            g.enabled && g.game_slug == game_slug && g.sync_across_providers && !g.is_placeholder()
-        })
-        .map(|(i, _)| i)
-        .collect();
-
+    let linked_indices = gather_linked_indices(games, game_slug, paused_stores);
     if linked_indices.len() < 2 {
         return Ok(None);
     }
 
-    struct ProviderSnapshot {
-        index: usize,
-        files: Vec<PathBuf>,
-        latest_mtime: Option<SystemTime>,
-    }
-
-    let mut snapshots = Vec::new();
-    for &idx in &linked_indices {
-        let game = &games[idx];
-        let files = collect_selected_files(&game.save_dir, &game.sync_selection)?;
-        let mut latest: Option<SystemTime> = None;
-        for rel in &files {
-            if let Ok(meta) = fs::metadata(game.save_dir.join(rel))
-                && let Ok(mtime) = meta.modified()
-            {
-                latest = Some(match latest {
-                    Some(cur) if cur >= mtime => cur,
-                    _ => mtime,
-                });
-            }
-        }
-        snapshots.push(ProviderSnapshot {
-            index: idx,
-            files,
-            latest_mtime: latest,
-        });
-    }
-
-    // Pick the snapshot with existing files and the newest modification timestamp.
-    let winner_pos = snapshots
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.files.is_empty())
-        .max_by(|(_, a), (_, b)| a.latest_mtime.cmp(&b.latest_mtime))
-        .map(|(pos, _)| pos);
-
-    let Some(winner_pos) = winner_pos else {
+    let snapshots = gather_provider_snapshots(games, &linked_indices)?;
+    let Some(winner) = select_newest_snapshot(&snapshots) else {
         return Ok(None);
     };
-
-    let src_idx = snapshots[winner_pos].index;
-    let src_save_dir = games[src_idx].save_dir.clone();
-    let src_provider_name = games[src_idx].provider.display_name().to_string();
-    let src_files = snapshots[winner_pos].files.clone();
-    let src_set: BTreeSet<String> = src_files.iter().map(|p| normalize_rel_path(p)).collect();
+    let source = prepare_cross_provider_source(games, winner);
 
     let mut copied_any = false;
 
     for &dst_idx in &linked_indices {
-        if dst_idx == src_idx {
+        if dst_idx == source.index {
             continue;
         }
         let dst_save_dir = games[dst_idx].save_dir.clone();
         let dst_selection = games[dst_idx].sync_selection.clone();
 
         // Work out what would change before touching anything.
-        let mut to_copy: Vec<&PathBuf> = Vec::new();
-        for rel in &src_files {
-            if !path_matches_selection(rel, &dst_selection) {
-                continue;
-            }
-            let src_file = src_save_dir.join(rel);
-            let dst_file = dst_save_dir.join(rel);
-            let same = dst_file.is_file() && {
-                let src_len = fs::metadata(&src_file).map(|m| m.len()).unwrap_or(u64::MAX);
-                let dst_len = fs::metadata(&dst_file).map(|m| m.len()).unwrap_or(u64::MAX - 1);
-                src_len == dst_len && sha256_file(&src_file).ok() == sha256_file(&dst_file).ok()
-            };
-            if !same {
-                to_copy.push(rel);
-            }
-        }
-        let stale: Vec<PathBuf> = collect_selected_files(&dst_save_dir, &dst_selection)?
-            .into_iter()
-            .filter(|rel| !src_set.contains(&normalize_rel_path(rel)))
-            .collect();
+        let to_copy = gather_changed_files(&source, &dst_save_dir, &dst_selection);
+        let stale = gather_stale_files(&source, &dst_save_dir, &dst_selection)?;
         if to_copy.is_empty() && stale.is_empty() {
             continue;
         }
 
         before_overwrite(&games[dst_idx]);
-        fs::create_dir_all(&dst_save_dir).with_context(|| {
-            format!(
-                "Failed to create cross-provider destination save dir {}",
-                dst_save_dir.display()
-            )
-        })?;
-        for rel in to_copy {
-            let src_file = src_save_dir.join(rel);
-            let dst_file = dst_save_dir.join(rel);
-            if let Some(parent) = dst_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&src_file, &dst_file).with_context(|| {
-                format!(
-                    "Failed to sync save file {} -> {}",
-                    src_file.display(),
-                    dst_file.display()
-                )
-            })?;
-        }
-        for rel in stale {
-            let path = dst_save_dir.join(&rel);
-            if path.is_file() {
-                fs::remove_file(&path)?;
-            }
-        }
+        overwrite_provider_saves(&source.save_dir, &dst_save_dir, to_copy, stale)?;
         copied_any = true;
     }
 
     if copied_any {
-        Ok(Some(src_provider_name))
+        Ok(Some(source.provider_name))
     } else {
         Ok(None)
     }
+}
+
+struct ProviderSnapshot {
+    index: usize,
+    files: Vec<PathBuf>,
+    latest_mtime: Option<SystemTime>,
+}
+
+/// The provider whose saves win the reconciliation and get copied to the others.
+struct CrossProviderSource {
+    index: usize,
+    save_dir: PathBuf,
+    provider_name: String,
+    files: Vec<PathBuf>,
+    normalized_files: BTreeSet<String>,
+}
+
+fn gather_linked_indices(games: &[GameEntry], game_slug: &str, paused_stores: &BTreeSet<Provider>) -> Vec<usize> {
+    games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            g.enabled && g.game_slug == game_slug && g.sync_across_providers && !g.is_placeholder()
+        })
+        .filter(|(_, g)| !paused_stores.contains(&g.provider))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn gather_provider_snapshots(
+    games: &[GameEntry],
+    linked_indices: &[usize],
+) -> Result<Vec<ProviderSnapshot>> {
+    let mut snapshots = Vec::new();
+    for &idx in linked_indices {
+        let game = &games[idx];
+        let files = collect_selected_files(&game.save_dir, &game.sync_selection)?;
+        let latest = gather_latest_mtime(&game.save_dir, &files);
+        snapshots.push(ProviderSnapshot {
+            index: idx,
+            files,
+            latest_mtime: latest,
+        });
+    }
+    Ok(snapshots)
+}
+
+fn gather_latest_mtime(save_dir: &Path, files: &[PathBuf]) -> Option<SystemTime> {
+    let mut latest: Option<SystemTime> = None;
+    for rel in files {
+        if let Ok(meta) = fs::metadata(save_dir.join(rel))
+            && let Ok(mtime) = meta.modified()
+        {
+            latest = Some(match latest {
+                Some(cur) if cur >= mtime => cur,
+                _ => mtime,
+            });
+        }
+    }
+    latest
+}
+
+/// Pick the snapshot with existing files and the newest modification timestamp.
+fn select_newest_snapshot(snapshots: &[ProviderSnapshot]) -> Option<&ProviderSnapshot> {
+    snapshots
+        .iter()
+        .filter(|s| !s.files.is_empty())
+        .max_by(|a, b| a.latest_mtime.cmp(&b.latest_mtime))
+}
+
+fn prepare_cross_provider_source(games: &[GameEntry], winner: &ProviderSnapshot) -> CrossProviderSource {
+    let src_idx = winner.index;
+    let files = winner.files.clone();
+    CrossProviderSource {
+        index: src_idx,
+        save_dir: games[src_idx].save_dir.clone(),
+        provider_name: games[src_idx].provider.display_name().to_string(),
+        normalized_files: files.iter().map(|p| normalize_rel_path(p)).collect(),
+        files,
+    }
+}
+
+/// Source files the destination selects whose contents differ from (or are missing in) it.
+fn gather_changed_files<'a>(
+    source: &'a CrossProviderSource,
+    dst_save_dir: &Path,
+    dst_selection: &SyncSelectionMode,
+) -> Vec<&'a PathBuf> {
+    let mut to_copy: Vec<&PathBuf> = Vec::new();
+    for rel in &source.files {
+        if !path_matches_selection(rel, dst_selection) {
+            continue;
+        }
+        let src_file = source.save_dir.join(rel);
+        let dst_file = dst_save_dir.join(rel);
+        let same = dst_file.is_file() && {
+            let src_len = fs::metadata(&src_file).map(|m| m.len()).unwrap_or(u64::MAX);
+            let dst_len = fs::metadata(&dst_file).map(|m| m.len()).unwrap_or(u64::MAX - 1);
+            src_len == dst_len && sha256_file(&src_file).ok() == sha256_file(&dst_file).ok()
+        };
+        if !same {
+            to_copy.push(rel);
+        }
+    }
+    to_copy
+}
+
+/// Destination files the source no longer has.
+fn gather_stale_files(
+    source: &CrossProviderSource,
+    dst_save_dir: &Path,
+    dst_selection: &SyncSelectionMode,
+) -> Result<Vec<PathBuf>> {
+    Ok(collect_selected_files(dst_save_dir, dst_selection)?
+        .into_iter()
+        .filter(|rel| !source.normalized_files.contains(&normalize_rel_path(rel)))
+        .collect())
+}
+
+fn overwrite_provider_saves(
+    src_save_dir: &Path,
+    dst_save_dir: &Path,
+    to_copy: Vec<&PathBuf>,
+    stale: Vec<PathBuf>,
+) -> Result<()> {
+    fs::create_dir_all(dst_save_dir).with_context(|| {
+        format!(
+            "Failed to create cross-provider destination save dir {}",
+            dst_save_dir.display()
+        )
+    })?;
+    for rel in to_copy {
+        let src_file = src_save_dir.join(rel);
+        let dst_file = dst_save_dir.join(rel);
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src_file, &dst_file).with_context(|| {
+            format!(
+                "Failed to sync save file {} -> {}",
+                src_file.display(),
+                dst_file.display()
+            )
+        })?;
+    }
+    for rel in stale {
+        let path = dst_save_dir.join(&rel);
+        if path.is_file() {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 // ---- Portable repository catalog ------------------------------------------------------
@@ -792,7 +932,7 @@ pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest 
             app_id: g.app_id.clone(),
             repo_subpath: normalize_rel_path(&repo_subpath_for_game(
                 g,
-                config.separate_folder_per_provider,
+                config.repo_layout(),
             )),
             sync_selection: g.sync_selection.clone(),
             sync_across_providers: g.sync_across_providers,
@@ -848,14 +988,21 @@ pub fn write_repo_metadata_manifest(config: &AppConfig) -> Result<()> {
 /// Reads `sgm_repo_metadata.json` from `repo_path` if present and valid.
 pub fn read_repo_metadata_manifest(repo_path: &Path) -> Option<RepoMetadataManifest> {
     let path = repo_path.join(REPO_METADATA_FILE);
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let raw = fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&raw) {
+        Ok(manifest) => Some(manifest),
+        Err(err) => {
+            // Without the catalog, games saved on other PCs are not offered here; say why.
+            eprintln!("SaveVault: the repository catalog {} could not be read: {err}", path.display());
+            None
+        }
+    }
 }
 
 /// Merges a catalog written by another machine into the local configuration: unknown games
 /// become placeholders (filled in once the game is found here), and labels / profiles are
 /// unioned. Returns the ids of newly added games.
-pub fn adopt_catalog(config: &mut AppConfig, catalog: &RepoMetadataManifest) -> Vec<String> {
+pub fn adopt_catalog(config: &mut AppConfig, catalog: &RepoMetadataManifest) -> Vec<GameId> {
     let mut added = Vec::new();
     for entry in &catalog.games {
         if let Some(existing) = config.games.iter_mut().find(|g| g.id == entry.id) {
@@ -915,7 +1062,7 @@ pub fn adopt_catalog(config: &mut AppConfig, catalog: &RepoMetadataManifest) -> 
         added.push(entry.id.clone());
     }
 
-    let mut known: BTreeSet<(String, String)> = config
+    let mut known: BTreeSet<(GameId, String)> = config
         .save_state_labels
         .iter()
         .map(|l| (l.game_id.clone(), l.commit_hash.clone()))
@@ -1023,24 +1170,24 @@ pub fn history_backup_dir(config: &AppConfig) -> PathBuf {
 pub fn compact_snapshot_history(
     config: &mut AppConfig,
     keep_days: u32,
-    use_remote: bool,
+    remote: RemoteMode,
 ) -> Result<Option<CompactionSummary>> {
     let cutoff = Utc::now() - chrono::Duration::days(i64::from(keep_days));
-    compact_snapshot_history_before(config, cutoff, use_remote)
+    compact_snapshot_history_before(config, cutoff, remote)
 }
 
 /// [`compact_snapshot_history`] with an exact point in time instead of a number of days.
 pub fn compact_snapshot_history_before(
     config: &mut AppConfig,
     cutoff: chrono::DateTime<Utc>,
-    use_remote: bool,
+    remote: RemoteMode,
 ) -> Result<Option<CompactionSummary>> {
     let repo = config.local_repo_path.clone();
     if head_commit(&repo).is_none() {
         return Ok(None);
     }
-    let remote = use_remote && config.remote_configured() && has_origin_remote(&repo);
-    if remote && fetch_remote(&repo, &config.auth)? {
+    let remote_ready = remote.uses_remote() && config.remote_configured() && has_origin_remote(&repo);
+    if remote_ready && fetch_remote(&repo, &config.auth)? {
         let integrated = integrate_remote(&repo, &config.machine_name)?;
         if !integrated.conflicts.is_empty() {
             bail!(
@@ -1096,7 +1243,7 @@ pub fn compact_snapshot_history_before(
         &format!("Update snapshot labels after compaction\n\nMachine: {}", config.machine_name),
     )?;
 
-    let (uploaded, upload_error) = if remote {
+    let (uploaded, upload_error) = if remote_ready {
         match push_to_remote(&repo, &config.auth) {
             Ok(()) => (Some(true), None),
             Err(err) => (Some(false), Some(format!("{err:#}"))),
@@ -1121,10 +1268,11 @@ pub fn compact_snapshot_history_before(
 /// first and falling back to `[Label: ...]` embedded in the git commit message.
 pub fn label_for_commit(
     config: &AppConfig,
-    game_id: &str,
-    commit_hash: &str,
+    game_id: &GameId,
+    commit_hash: &Revision,
     commit_message: Option<&str>,
 ) -> Option<String> {
+    let commit_hash = commit_hash.as_str();
     if let Some(entry) = config.save_state_labels.iter().rev().find(|l| {
         l.game_id == game_id
             && (l.commit_hash == commit_hash
@@ -1167,10 +1315,11 @@ fn with_machine(config: &AppConfig, subject: &str) -> String {
 /// into `sgm_repo_metadata.json` in the git repository.
 pub fn set_save_state_label(
     config: &mut AppConfig,
-    game_id: &str,
-    commit_hash: &str,
+    game_id: &GameId,
+    commit_hash: &Revision,
     label: &str,
 ) -> Result<()> {
+    let commit_hash = commit_hash.as_str();
     let idx = config
         .games
         .iter()
@@ -1187,14 +1336,14 @@ pub fn set_save_state_label(
         existing.created_at = Utc::now();
     } else {
         config.save_state_labels.push(SaveStateLabel {
-            game_id: game_id.to_string(),
+            game_id: game_id.clone(),
             commit_hash: commit_hash.to_string(),
             label: trimmed.clone(),
             created_at: Utc::now(),
         });
     }
 
-    let subpath = repo_subpath_for_game(&config.games[idx], config.separate_folder_per_provider);
+    let subpath = repo_subpath_for_game(&config.games[idx], config.repo_layout());
     let latest_hash = list_commits_for_paths(&config.local_repo_path, &[subpath], 1)
         .ok()
         .and_then(|list| list.into_iter().next().map(|c| c.commit_hash));
@@ -1228,8 +1377,9 @@ pub struct SnapshotMeta {
 }
 
 /// Reads the snapshot description of `profile_id` as of `rev`.
-pub fn read_snapshot_meta(config: &AppConfig, game: &GameEntry, profile_id: &str, rev: &str) -> Option<SnapshotMeta> {
-    let path = profile_base_dir(game, config.separate_folder_per_provider, profile_id).join(SNAPSHOT_META_FILE);
+pub fn read_snapshot_meta(config: &AppConfig, game: &GameEntry, profile_id: &str, rev: &Revision) -> Option<SnapshotMeta> {
+    let rev = rev.as_str();
+    let path = profile_base_dir(game, config.repo_layout(), profile_id).join(SNAPSHOT_META_FILE);
     let raw = read_file_at(&config.local_repo_path, rev, &path)?;
     serde_json::from_slice(&raw).ok()
 }
@@ -1342,7 +1492,7 @@ fn mirror_root(
     }
     let repo_dir = config.local_repo_path.join(root_repo_dir(
         game,
-        config.separate_folder_per_provider,
+        config.repo_layout(),
         &game.active_profile,
         root,
     ));
@@ -1373,14 +1523,16 @@ fn mirror_root(
         // later upload fails too. So it is split even when splitting is switched off.
         let size = fs::metadata(&src_file).map(|m| m.len()).unwrap_or(0);
         let forced = must_split_for_github(config, size);
-        let mut warn_opt = copy_or_split_file(
-            &src_file,
-            &dst_dir,
-            file_name,
-            if forced { threshold_bytes.min(GITHUB_SAFE_FILE_BYTES) } else { threshold_bytes },
-            chunk_size_bytes.min(GITHUB_SAFE_FILE_BYTES),
-            config.split_large_saves || forced,
-        )?;
+        let policy = LargeFilePolicy {
+            threshold_bytes: if forced { threshold_bytes.min(GITHUB_SAFE_FILE_BYTES) } else { threshold_bytes },
+            chunk_size_bytes: chunk_size_bytes.min(GITHUB_SAFE_FILE_BYTES),
+            oversized: if config.split_large_saves || forced {
+                Oversized::Split
+            } else {
+                Oversized::CopyWithWarning
+            },
+        };
+        let mut warn_opt = copy_or_split_file(&src_file, &dst_dir, file_name, policy)?;
         if forced && let Some(warn) = warn_opt.as_mut() {
             warn.message.push_str(
                 " It was split although splitting is switched off, because GitHub rejects files of 100 MB or more.",
@@ -1425,7 +1577,7 @@ fn mirror_root(
 fn write_snapshot_meta(config: &AppConfig, game: &GameEntry) -> Result<()> {
     let dir = config.local_repo_path.join(profile_base_dir(
         game,
-        config.separate_folder_per_provider,
+        config.repo_layout(),
         &game.active_profile,
     ));
     let path = dir.join(SNAPSHOT_META_FILE);
@@ -1580,25 +1732,32 @@ fn remove_emptied_parents(root: &Path, removed_files: &[PathBuf]) {
     }
 }
 
+/// What happens to a live save folder the profile has no copy of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingRoots {
+    /// Empty it: a fresh profile starts from nothing.
+    Clear,
+    Keep,
+}
+
 /// Replaces the live files of `game` with the repository working-tree copy of `profile_id`.
-/// With `clear_missing`, roots the profile has no copy of are emptied (fresh profile).
 pub(crate) fn apply_mirror_to_live(
     config: &AppConfig,
     game: &GameEntry,
     profile_id: &str,
-    clear_missing: bool,
+    missing_roots: MissingRoots,
 ) -> Result<usize> {
     let mut restored = 0usize;
     for root in game.active_roots() {
         let src = config.local_repo_path.join(root_repo_dir(
             game,
-            config.separate_folder_per_provider,
+            config.repo_layout(),
             profile_id,
             &root,
         ));
         if src.is_dir() {
             restored += restore_root_from(config, game, &root, &src)?;
-        } else if clear_missing && !root.shared_across_profiles {
+        } else if missing_roots == MissingRoots::Clear && !root.shared_across_profiles {
             let mut removed = Vec::new();
             for rel in collect_root_files(&root, &game.exclude_globs, &config.global_exclude_globs)? {
                 let full = root.path.join(&rel);
@@ -1628,17 +1787,37 @@ fn emit_progress(progress: Option<ProgressCallback<'_>>, level: LogLevel, msg: &
 }
 
 /// Options for [`sync_games`].
+/// Whether a sync pass leaves out games whose store is switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorePause {
+    /// Explicit actions on one game (restore, profile switch, a named `--sync`) and the
+    /// bookkeeping syncs they run.
+    #[default]
+    Ignore,
+    /// Automatic and bulk passes: startup, timed, after play, "Back up everything".
+    Respect,
+}
+
+/// Lets one sync overrule `config.conflict_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictOverride {
+    #[default]
+    FollowPolicy,
+    /// Keep this machine's saves instead of asking (rollback, profile switch, "keep mine").
+    KeepLocal,
+}
+
 #[derive(Default)]
 pub struct SyncOptions<'a> {
     /// Save state label to attach to the resulting snapshot.
     pub label: Option<&'a str>,
     /// Push to (and first pull from) the configured remote.
-    pub use_remote: bool,
+    pub remote: RemoteMode,
     pub progress: Option<ProgressCallback<'a>>,
     /// Ids of games that are currently running; they are left for later.
-    pub running: BTreeSet<String>,
-    /// On a conflict, keep this machine's saves instead of asking.
-    pub local_wins: bool,
+    pub running: BTreeSet<GameId>,
+    pub on_conflict: ConflictOverride,
+    pub store_pause: StorePause,
     /// Replaces the generated commit subject (used for "Rollback …" / "Switch profile …").
     pub subject_override: Option<String>,
 }
@@ -1647,14 +1826,14 @@ pub struct SyncOptions<'a> {
 /// and optionally pushes to GitHub.
 pub fn sync_game_in_config(
     config: &mut AppConfig,
-    game_id: &str,
-    push_remote: bool,
+    game_id: &GameId,
+    remote: RemoteMode,
 ) -> Result<SyncOutcome> {
     sync_games(
         config,
-        &[game_id.to_string()],
+        std::slice::from_ref(game_id),
         SyncOptions {
-            use_remote: push_remote,
+            remote,
             ..Default::default()
         },
     )
@@ -1663,16 +1842,16 @@ pub fn sync_game_in_config(
 /// Synchronizes a single game with an optional save state label attached to the resulting commit.
 pub fn sync_game_with_label(
     config: &mut AppConfig,
-    game_id: &str,
+    game_id: &GameId,
     label: Option<&str>,
-    push_remote: bool,
+    remote: RemoteMode,
 ) -> Result<SyncOutcome> {
     sync_games(
         config,
-        &[game_id.to_string()],
+        std::slice::from_ref(game_id),
         SyncOptions {
             label: label.map(str::trim).filter(|s| !s.is_empty()),
-            use_remote: push_remote,
+            remote,
             ..Default::default()
         },
     )
@@ -1681,14 +1860,14 @@ pub fn sync_game_with_label(
 /// Synchronizes the specified game IDs in one git commit & push batch.
 pub fn sync_multiple_games(
     config: &mut AppConfig,
-    game_ids: &[String],
-    push_remote: bool,
+    game_ids: &[GameId],
+    remote: RemoteMode,
 ) -> Result<SyncOutcome> {
     sync_games(
         config,
         game_ids,
         SyncOptions {
-            use_remote: push_remote,
+            remote,
             ..Default::default()
         },
     )
@@ -1697,9 +1876,9 @@ pub fn sync_multiple_games(
 /// Synchronizes the specified game IDs while streaming step-by-step progress log events.
 pub fn sync_multiple_games_with_progress(
     config: &mut AppConfig,
-    game_ids: &[String],
+    game_ids: &[GameId],
     label: Option<&str>,
-    push_remote: bool,
+    remote: RemoteMode,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<SyncOutcome> {
     sync_games(
@@ -1707,7 +1886,7 @@ pub fn sync_multiple_games_with_progress(
         game_ids,
         SyncOptions {
             label: label.map(str::trim).filter(|s| !s.is_empty()),
-            use_remote: push_remote,
+            remote,
             progress,
             ..Default::default()
         },
@@ -1727,7 +1906,7 @@ enum Action {
 fn unit_for(config: &AppConfig, game: &GameEntry) -> String {
     normalize_rel_path(&profile_base_dir(
         game,
-        config.separate_folder_per_provider,
+        config.repo_layout(),
         &game.active_profile,
     ))
 }
@@ -1738,7 +1917,7 @@ fn decide_action(
     live: &LiveState,
     tree: &TreeListing,
     integration: &IntegrationOutcome,
-    local_wins: bool,
+    on_conflict: ConflictOverride,
 ) -> Action {
     let (mirror_now, mirror_files) = mirror_digest(tree, config, game, &game.active_profile);
     let state = &game.sync_state;
@@ -1773,7 +1952,7 @@ fn decide_action(
         if live_matches_mirror(config, game, tree) {
             return Action::Nothing;
         }
-        if local_wins {
+        if on_conflict == ConflictOverride::KeepLocal {
             return Action::Upload;
         }
         match config.conflict_policy {
@@ -1797,45 +1976,95 @@ fn decide_action(
 }
 
 /// Runs one sync pass over `game_ids`.
-pub fn sync_games(config: &mut AppConfig, game_ids: &[String], opts: SyncOptions<'_>) -> Result<SyncOutcome> {
+pub fn sync_games(config: &mut AppConfig, game_ids: &[GameId], opts: SyncOptions<'_>) -> Result<SyncOutcome> {
     if game_ids.is_empty() {
         return Ok(SyncOutcome::default());
     }
-    let progress = opts.progress;
-    let repo = config.local_repo_path.clone();
-
-    emit_progress(
-        progress,
-        LogLevel::Info,
-        &format!("Checking {} game(s)...", game_ids.len()),
-    );
-
-    init_or_open_local_repo(&repo, remote_url_for(config).as_deref())?;
-
-    for id in game_ids {
-        if !config.games.iter().any(|g| &g.id == id) {
-            bail!("Game with id '{id}' was not found in configuration.");
+    let mut pass = SyncPass::open(config, game_ids, &opts)?;
+    let remote = pass.integrate_remote_history(config);
+    let targets = pass.expand_with_cross_provider_siblings(config, game_ids)?;
+    pass.record_history_conflicts(config, &remote.integration);
+    for idx in 0..config.games.len() {
+        if targets.contains(&config.games[idx].id) {
+            pass.sync_one_game(config, idx, &remote.integration);
         }
     }
+    pass.commit_snapshot(config)?;
+    pass.push_if_reachable(config, &remote);
+    Ok(pass.outcome)
+}
 
-    let mut outcome = SyncOutcome::default();
+/// What step 1 of a sync pass learned about the remote.
+struct RemoteStatus {
+    /// Remote sync was asked for, is configured, and the repository has an `origin`.
+    ready: bool,
+    /// The fetch worked (false after a network or auth failure: the pass carries on locally).
+    reachable: bool,
+    integration: IntegrationOutcome,
+}
 
-    // 1. Bring in what other machines pushed.
-    let remote_ready = opts.use_remote && config.remote_configured() && has_origin_remote(&repo);
-    let mut integration = IntegrationOutcome::default();
-    let mut remote_reachable = remote_ready;
-    if remote_ready {
-        match fetch_remote(&repo, &config.auth).and_then(|has_branch| {
+/// State shared by the steps of one `sync_games` pass.
+struct SyncPass<'a> {
+    opts: &'a SyncOptions<'a>,
+    progress: Option<ProgressCallback<'a>>,
+    repo: PathBuf,
+    layout: RepoLayout,
+    tree: TreeListing,
+    outcome: SyncOutcome,
+    /// `<provider>/<slug>` of every game in this snapshot, for the commit subject.
+    snapshot_names: Vec<String>,
+    /// (index, live state captured before copying) of games whose saves were copied in.
+    uploaded: Vec<(usize, LiveState)>,
+}
+
+impl<'a> SyncPass<'a> {
+    fn open(config: &AppConfig, game_ids: &[GameId], opts: &'a SyncOptions<'a>) -> Result<Self> {
+        let repo = config.local_repo_path.clone();
+        emit_progress(opts.progress, LogLevel::Info, &format!("Checking {} game(s)...", game_ids.len()));
+        init_or_open_local_repo(&repo, remote_url_for(config).as_deref())?;
+        for id in game_ids {
+            if !config.games.iter().any(|g| g.id == id) {
+                bail!("Game with id '{id}' was not found in configuration.");
+            }
+        }
+        Ok(SyncPass {
+            opts,
+            progress: opts.progress,
+            layout: config.repo_layout(),
+            tree: TreeListing::new(),
+            repo,
+            outcome: SyncOutcome::default(),
+            snapshot_names: Vec::new(),
+            uploaded: Vec::new(),
+        })
+    }
+
+    fn say(&self, level: LogLevel, message: &str) {
+        emit_progress(self.progress, level, message);
+    }
+
+    /// Step 1: bring in what other machines pushed.
+    fn integrate_remote_history(&mut self, config: &mut AppConfig) -> RemoteStatus {
+        let ready = self.opts.remote.uses_remote() && config.remote_configured() && has_origin_remote(&self.repo);
+        let mut status = RemoteStatus {
+            ready,
+            reachable: ready,
+            integration: IntegrationOutcome::default(),
+        };
+        if !ready {
+            return status;
+        }
+        let fetched = fetch_remote(&self.repo, &config.auth).and_then(|has_branch| {
             if has_branch {
-                integrate_remote(&repo, &config.machine_name)
+                integrate_remote(&self.repo, &config.machine_name)
             } else {
                 Ok(IntegrationOutcome::default())
             }
-        }) {
+        });
+        match fetched {
             Ok(result) => {
                 match result.kind {
-                    IntegrationKind::FastForward | IntegrationKind::Merged => emit_progress(
-                        progress,
+                    IntegrationKind::FastForward | IntegrationKind::Merged => self.say(
                         LogLevel::Info,
                         &format!(
                             "Received newer saves for {} game folder(s) from the cloud.",
@@ -1844,70 +2073,83 @@ pub fn sync_games(config: &mut AppConfig, game_ids: &[String], opts: SyncOptions
                     ),
                     IntegrationKind::UpToDate | IntegrationKind::LocalAhead => {}
                 }
-                integration = result;
+                status.integration = result;
             }
             Err(err) => {
-                remote_reachable = false;
+                status.reachable = false;
                 let msg = format!("Could not reach the cloud repository, working locally: {err}");
-                emit_progress(progress, LogLevel::Warning, &msg);
-                outcome.push_error = Some(msg);
+                self.say(LogLevel::Warning, &msg);
+                self.outcome.push_error = Some(msg);
             }
         }
-        if let Some(catalog) = read_repo_metadata_manifest(&repo) {
-            outcome.adopted_from_cloud = adopt_catalog(config, &catalog);
+        if let Some(catalog) = read_repo_metadata_manifest(&self.repo) {
+            self.outcome.adopted_from_cloud = adopt_catalog(config, &catalog);
         }
+        status
     }
 
-    // 2. Expand targets with cross-provider siblings and reconcile those.
-    let mut target_slugs = BTreeSet::new();
-    let mut target_ids: BTreeSet<String> = game_ids.iter().cloned().collect();
-    for id in game_ids {
-        if let Some(g) = config.games.iter().find(|g| &g.id == id)
-            && g.sync_across_providers
-        {
-            target_slugs.insert(g.game_slug.clone());
+    /// Step 2: add the same game on other stores (when it syncs across providers) and
+    /// reconcile those copies. Returns the ids this pass covers.
+    fn expand_with_cross_provider_siblings(
+        &mut self,
+        config: &mut AppConfig,
+        game_ids: &[GameId],
+    ) -> Result<BTreeSet<GameId>> {
+        let mut target_slugs = BTreeSet::new();
+        let mut target_ids: BTreeSet<GameId> = game_ids.iter().cloned().collect();
+        for id in game_ids {
+            if let Some(g) = config.games.iter().find(|g| g.id == id)
+                && g.sync_across_providers
+            {
+                target_slugs.insert(g.game_slug.clone());
+            }
         }
-    }
-    for g in &config.games {
-        if g.enabled && g.sync_across_providers && target_slugs.contains(&g.game_slug) {
-            target_ids.insert(g.id.clone());
+        for g in &config.games {
+            if g.enabled && g.sync_across_providers && target_slugs.contains(&g.game_slug) {
+                target_ids.insert(g.id.clone());
+            }
         }
-    }
-    for slug in &target_slugs {
-        let cfg_snapshot = config.clone();
-        let mut backup = |g: &GameEntry| {
-            let _ = create_safety_backup(&cfg_snapshot, g, "before cross-store sync");
-        };
-        if let Some(winner) = reconcile_cross_provider_inner(&mut config.games, slug, &mut backup)? {
-            outcome
-                .cross_provider_synced
-                .push(format!("{slug} (from {winner})"));
+        let paused_stores = self.gather_paused_stores(config);
+        for slug in &target_slugs {
+            let cfg_snapshot = config.clone();
+            let mut backup = |g: &GameEntry| {
+                let _ = create_safety_backup(&cfg_snapshot, g, "before cross-store sync");
+            };
+            if let Some(winner) = reconcile_cross_provider_inner(&mut config.games, slug, &paused_stores, &mut backup)? {
+                self.outcome.cross_provider_synced.push(format!("{slug} (from {winner})"));
+            }
         }
+        self.tree = current_tree(&self.repo);
+        Ok(target_ids)
     }
 
-    // 3. Decide and act per game.
-    let mut tree = current_tree(&repo);
-    let mut uploaded_names: Vec<String> = Vec::new();
-    // (index, live state captured before copying)
-    let mut uploaded: Vec<(usize, LiveState)> = Vec::new();
+    /// Stores whose games this pass leaves alone (none unless the pass respects the pause).
+    fn gather_paused_stores(&self, config: &AppConfig) -> BTreeSet<Provider> {
+        if self.opts.store_pause == StorePause::Ignore {
+            return BTreeSet::new();
+        }
+        Provider::all()
+            .iter()
+            .copied()
+            .filter(|provider| config.store_state(*provider) == StoreState::Off)
+            .collect()
+    }
 
-    // Git-level conflicts: both machines committed new saves for the same profile.
-    for c in &integration.conflicts {
-        if let Some(game) = config
-            .games
-            .iter_mut()
-            .find(|g| unit_matches(&c.unit, g, config.separate_folder_per_provider))
-        {
-            let info = commit_summary(&repo, &c.their_commit);
+    /// Git-level conflicts: both machines committed new saves for the same profile.
+    fn record_history_conflicts(&mut self, config: &mut AppConfig, integration: &IntegrationOutcome) {
+        for c in &integration.conflicts {
+            let Some(game) = config.games.iter_mut().find(|g| unit_matches(&c.unit, g, self.layout)) else {
+                continue;
+            };
+            let info = commit_summary(&self.repo, &c.their_commit);
             game.sync_state.conflict = Some(ConflictInfo {
                 detected_at: Utc::now(),
                 cloud_commit: c.their_commit.clone(),
                 cloud_machine: info.as_ref().and_then(|i| i.machine.clone()),
                 cloud_time: info.map(|i| i.timestamp),
             });
-            outcome.conflicts.push(game.id.clone());
-            emit_progress(
-                progress,
+            self.outcome.conflicts.push(game.id.clone());
+            self.say(
                 LogLevel::Warning,
                 &format!(
                     "{}: another PC also saved new progress. Kept this PC's saves; the other version is in the timeline.",
@@ -1917,38 +2159,58 @@ pub fn sync_games(config: &mut AppConfig, game_ids: &[String], opts: SyncOptions
         }
     }
 
-    for idx in 0..config.games.len() {
-        if !target_ids.contains(&config.games[idx].id) {
-            continue;
-        }
+    /// Step 3: decide and act for one game.
+    fn sync_one_game(&mut self, config: &mut AppConfig, idx: usize, integration: &IntegrationOutcome) {
         let game = config.games[idx].clone();
         let tag = format!("[{}] {}", game.provider.display_name(), game.name);
+        if let Some(reason) = self.reason_to_skip(config, idx, &tag) {
+            self.outcome.skipped.push((game.id.clone(), reason));
+            return;
+        }
+        let live = live_state(config, &game);
+        let mut action = decide_action(config, &game, &live, &self.tree, integration, self.opts.on_conflict);
+        // An unresolved earlier conflict keeps blocking automatic overwrites of live saves.
+        if game.sync_state.conflict.is_some()
+            && action == Action::Download
+            && self.opts.on_conflict == ConflictOverride::FollowPolicy
+        {
+            action = Action::Conflict;
+        }
+        match action {
+            Action::Nothing => self.keep_unchanged(config, idx, &game, &live, &tag),
+            Action::Upload => self.upload_live_saves(config, idx, &game, live, &tag),
+            Action::Download => self.restore_newer_saves(config, idx, &game, &tag),
+            Action::Conflict => self.mark_conflict(config, idx, &game, &tag),
+            Action::RemovedRemotely => self.pause_removed_game(config, idx, &tag),
+        }
+    }
 
+    /// Checks that leave a game out of this pass. Also refreshes registry saves first, so the
+    /// snapshot sees the registry as it is at this moment.
+    fn reason_to_skip(&mut self, config: &mut AppConfig, idx: usize, tag: &str) -> Option<SkipReason> {
+        let game = &config.games[idx];
         if game.is_placeholder() {
-            let why = "no save location on this PC yet".to_string();
             config.games[idx].last_sync_status = Some("Waiting: not located on this PC yet".to_string());
-            outcome.skipped.push((game.id.clone(), why));
-            continue;
+            return Some(SkipReason::NotLocatedHere);
         }
-        if opts.running.contains(&game.id) {
+        let store_off = config.store_state(game.provider) == StoreState::Off;
+        if store_off && self.opts.store_pause == StorePause::Respect {
+            let reason = SkipReason::StoreTurnedOff(game.provider);
+            self.say(LogLevel::Info, &format!("{tag}: {reason}."));
+            config.games[idx].last_sync_status = Some(format!("Paused: {} is turned off", game.provider.display_name()));
+            return Some(reason);
+        }
+        if self.opts.running.contains(&game.id) {
             config.games[idx].last_sync_status = Some("Waiting: game is running".to_string());
-            emit_progress(progress, LogLevel::Info, &format!("{tag}: running, will snapshot when it closes."));
-            outcome.skipped.push((game.id.clone(), "game is running".to_string()));
-            continue;
+            self.say(LogLevel::Info, &format!("{tag}: running, will snapshot when it closes."));
+            return Some(SkipReason::GameRunning);
         }
-        // Saves kept in the Windows registry: export the game's keys into its staging folder
-        // now, so the snapshot below sees the registry as it is at this moment.
-        if crate::registry::is_active(&game) {
-            if let Err(err) = fs::create_dir_all(crate::registry::staging_dir(&game))
+        if crate::registry::is_active(game)
+            && let Err(err) = fs::create_dir_all(crate::registry::staging_dir(game))
                 .map_err(anyhow::Error::from)
-                .and_then(|()| crate::registry::refresh_export(&game, false).map(|_| ()))
-            {
-                emit_progress(
-                    progress,
-                    LogLevel::Warning,
-                    &format!("{tag}: registry saves could not be read: {err:#}"),
-                );
-            }
+                .and_then(|()| crate::registry::refresh_export(game, crate::registry::ExportEffort::Full).map(|_| ()))
+        {
+            self.say(LogLevel::Warning, &format!("{tag}: registry saves could not be read: {err:#}"));
         }
         if game.install_dir.as_deref() == Some(game.save_dir.as_path()) {
             let msg = format!(
@@ -1957,295 +2219,256 @@ pub fn sync_games(config: &mut AppConfig, game_ids: &[String], opts: SyncOptions
                 game.provider.display_name(),
                 game.save_dir.display()
             );
-            config.games[idx].last_sync_status =
-                Some("Skipped: save folder points to install directory".to_string());
-            emit_progress(progress, LogLevel::Warning, &msg);
-            outcome.notes.push(msg);
-            outcome.skipped.push((game.id.clone(), "save folder is the install folder".to_string()));
-            continue;
+            config.games[idx].last_sync_status = Some("Skipped: save folder points to install directory".to_string());
+            self.say(LogLevel::Warning, &msg);
+            self.outcome.notes.push(msg);
+            return Some(SkipReason::SaveFolderIsInstallFolder);
         }
-        if !location_available(&game) {
+        if !location_available(game) {
             let msg = format!(
                 "{} ({}): save folder {} does not exist yet.",
                 game.name,
                 game.provider.display_name(),
                 game.save_dir.display()
             );
-            config.games[idx].last_sync_status = Some(format!(
-                "Skipped: save folder missing ({})",
-                game.save_dir.display()
-            ));
-            emit_progress(progress, LogLevel::Info, &msg);
-            outcome.notes.push(msg);
-            outcome.skipped.push((game.id.clone(), "drive or folder not available".to_string()));
-            continue;
+            config.games[idx].last_sync_status =
+                Some(format!("Skipped: save folder missing ({})", game.save_dir.display()));
+            self.say(LogLevel::Info, &msg);
+            self.outcome.notes.push(msg);
+            return Some(SkipReason::LocationUnavailable);
         }
+        None
+    }
 
-        let live = live_state(config, &game);
-        let mut action = decide_action(config, &game, &live, &tree, &integration, opts.local_wins);
-        // An unresolved earlier conflict keeps blocking automatic overwrites of live saves.
-        if game.sync_state.conflict.is_some() && action == Action::Download && !opts.local_wins {
-            action = Action::Conflict;
-        }
-
-        match action {
-            Action::Nothing => {
-                let (digest, files) = mirror_digest(&tree, config, &game, &game.active_profile);
-                let g = &mut config.games[idx];
-                if live.files == 0 && files == 0 {
-                    g.last_sync_status = Some("No saves yet".to_string());
-                    let msg = format!("{tag}: no save files yet.");
-                    outcome.notes.push(msg);
-                    outcome.skipped.push((g.id.clone(), "no saves yet".to_string()));
-                    continue;
-                }
-                g.sync_state.live_fingerprint = Some(live.fingerprint.clone());
-                g.sync_state.mirror_digest = Some(digest);
-                g.last_synced_at = Some(Utc::now());
-                g.last_sync_status = Some(match opts.label {
-                    Some(lbl) => format!("Synced {} file(s) [{}]", live.files, lbl),
-                    None => format!("Synced {} file(s)", live.files),
-                });
-                if let Some(lbl) = opts.label {
-                    g.active_save_label = Some(lbl.to_string());
-                }
-                outcome.synced_games += 1;
-                outcome.unchanged.push(g.id.clone());
-                uploaded_names.push(format!("{}/{}", game.provider.slug(), game.game_slug));
-            }
-            Action::Upload => {
-                emit_progress(
-                    progress,
-                    LogLevel::Info,
-                    &format!("{tag}: saving {} file(s)...", live.files),
-                );
-                let saved = (|| -> Result<usize> {
-                    let mut count = 0usize;
-                    for root in game.active_roots() {
-                        count += mirror_root(config, &game, &root, &mut outcome.warnings)?;
-                    }
-                    write_snapshot_meta(config, &game)?;
-                    Ok(count)
-                })();
-                let count = match saved {
-                    Ok(count) => count,
-                    Err(err) => {
-                        // Undo the partial copy and carry on with the other games.
-                        discard_uncommitted_under(
-                            &repo,
-                            &profile_pathspecs(&game, config.separate_folder_per_provider, &game.active_profile),
-                        );
-                        let why = format!("could not be saved: {err:#}");
-                        emit_progress(progress, LogLevel::Error, &format!("{tag}: {why}"));
-                        config.games[idx].last_sync_status = Some(format!("Failed: {err:#}"));
-                        outcome.skipped.push((game.id.clone(), why));
-                        continue;
-                    }
-                };
-                let g = &mut config.games[idx];
-                if let Some(lbl) = opts.label {
-                    g.active_save_label = Some(lbl.to_string());
-                }
-                g.last_synced_at = Some(Utc::now());
-                g.last_sync_status = Some(match opts.label {
-                    Some(lbl) => format!("Synced {count} file(s) [{lbl}]"),
-                    None => format!("Synced {count} file(s)"),
-                });
-                outcome.synced_games += 1;
-                outcome.uploaded.push(g.id.clone());
-                uploaded_names.push(format!("{}/{}", game.provider.slug(), game.game_slug));
-                uploaded.push((idx, live));
-            }
-            Action::Download => {
-                emit_progress(
-                    progress,
-                    LogLevel::Info,
-                    &format!("{tag}: newer saves found in the repository, restoring them here..."),
-                );
-                let applied = (|| -> Result<usize> {
-                    if let Some(zip) = create_safety_backup(config, &game, "before cloud update")? {
-                        emit_progress(
-                            progress,
-                            LogLevel::Info,
-                            &format!("{tag}: previous files kept in {}", zip.display()),
-                        );
-                    }
-                    apply_mirror_to_live(config, &game, &game.active_profile, false)
-                })();
-                let restored = match applied {
-                    Ok(restored) => restored,
-                    Err(err) => {
-                        let why = format!(
-                            "newer saves could not be restored here: {err:#}. Your previous files are in the safety backups folder if one was made"
-                        );
-                        emit_progress(progress, LogLevel::Error, &format!("{tag}: {why}"));
-                        config.games[idx].last_sync_status = Some(format!("Failed: {err:#}"));
-                        outcome.skipped.push((game.id.clone(), why));
-                        continue;
-                    }
-                };
-                let new_live = live_state(config, &game);
-                let (digest, _) = mirror_digest(&tree, config, &game, &game.active_profile);
-                let g = &mut config.games[idx];
-                g.sync_state.live_fingerprint = Some(new_live.fingerprint);
-                g.sync_state.mirror_digest = Some(digest);
-                g.sync_state.conflict = None;
-                g.last_synced_at = Some(Utc::now());
-                g.last_sync_status = Some(format!("Updated from the cloud ({restored} file(s))"));
-                outcome.synced_games += 1;
-                outcome.downloaded.push(g.id.clone());
-                emit_progress(
-                    progress,
-                    LogLevel::Success,
-                    &format!("{tag}: restored {restored} file(s) from the repository."),
-                );
-            }
-            Action::Conflict => {
-                let g = &mut config.games[idx];
-                if g.sync_state.conflict.is_none() {
-                    let head = head_commit(&repo).unwrap_or_default();
-                    let info = list_commits_for_paths(
-                        &repo,
-                        &profile_pathspecs(&game, config.separate_folder_per_provider, &game.active_profile),
-                        1,
-                    )
-                    .ok()
-                    .and_then(|l| l.into_iter().next());
-                    g.sync_state.conflict = Some(ConflictInfo {
-                        detected_at: Utc::now(),
-                        cloud_commit: info.as_ref().map(|i| i.commit_hash.clone()).unwrap_or(head),
-                        cloud_machine: info.as_ref().and_then(|i| i.machine.clone()),
-                        cloud_time: info.map(|i| i.timestamp),
-                    });
-                }
-                g.last_sync_status = Some("Needs your choice: this PC and the cloud both have new saves".to_string());
-                outcome.conflicts.push(g.id.clone());
-                emit_progress(
-                    progress,
-                    LogLevel::Warning,
-                    &format!("{tag}: this PC and the cloud both have new saves. Nothing was overwritten; choose which to keep."),
-                );
-            }
-            Action::RemovedRemotely => {
-                let g = &mut config.games[idx];
-                g.enabled = false;
-                g.sync_state.mirror_digest = Some(EMPTY_DIGEST.to_string());
-                g.last_sync_status = Some("Paused: removed from the cloud on another PC".to_string());
-                let msg = format!(
-                    "{tag}: its cloud folder was removed on another PC. Your local saves are untouched; tracking is paused."
-                );
-                emit_progress(progress, LogLevel::Warning, &msg);
-                outcome.notes.push(msg);
-                outcome.skipped.push((g.id.clone(), "removed from the cloud".to_string()));
-            }
+    fn synced_status(&self, files: usize) -> String {
+        match self.opts.label {
+            Some(label) => format!("Synced {files} file(s) [{label}]"),
+            None => format!("Synced {files} file(s)"),
         }
     }
 
-    // 4. Commit what was uploaded (plus the catalog).
-    if outcome.synced_games > 0 || !outcome.adopted_from_cloud.is_empty() {
-        write_repo_metadata_manifest(config)?;
-        let base_msg = match &opts.subject_override {
-            Some(subject) => subject.clone(),
-            None => {
-                if uploaded_names.len() == 1 {
-                    format!("Sync {}", uploaded_names[0])
-                } else {
-                    format!(
-                        "Sync {} game save folder(s): {}",
-                        uploaded_names.len(),
-                        uploaded_names.join(", ")
-                    )
-                }
+    fn keep_unchanged(&mut self, config: &mut AppConfig, idx: usize, game: &GameEntry, live: &LiveState, tag: &str) {
+        let (digest, files) = mirror_digest(&self.tree, config, game, &game.active_profile);
+        let synced_status = self.synced_status(live.files);
+        let g = &mut config.games[idx];
+        if live.files == 0 && files == 0 {
+            g.last_sync_status = Some("No saves yet".to_string());
+            self.outcome.notes.push(format!("{tag}: no save files yet."));
+            self.outcome.skipped.push((g.id.clone(), SkipReason::NoSavesYet));
+            return;
+        }
+        g.sync_state.live_fingerprint = Some(live.fingerprint.clone());
+        g.sync_state.mirror_digest = Some(digest);
+        g.last_synced_at = Some(Utc::now());
+        g.last_sync_status = Some(synced_status);
+        if let Some(label) = self.opts.label {
+            g.active_save_label = Some(label.to_string());
+        }
+        self.outcome.synced_games += 1;
+        self.outcome.unchanged.push(g.id.clone());
+        self.snapshot_names.push(format!("{}/{}", game.provider.slug(), game.game_slug));
+    }
+
+    fn upload_live_saves(&mut self, config: &mut AppConfig, idx: usize, game: &GameEntry, live: LiveState, tag: &str) {
+        self.say(LogLevel::Info, &format!("{tag}: saving {} file(s)...", live.files));
+        let warnings = &mut self.outcome.warnings;
+        let saved = (|| -> Result<usize> {
+            let mut count = 0usize;
+            for root in game.active_roots() {
+                count += mirror_root(config, game, &root, warnings)?;
+            }
+            write_snapshot_meta(config, game)?;
+            Ok(count)
+        })();
+        let count = match saved {
+            Ok(count) => count,
+            Err(err) => {
+                // Undo the partial copy and carry on with the other games.
+                discard_uncommitted_under(&self.repo, &profile_pathspecs(game, self.layout, &game.active_profile));
+                let why = SkipReason::SaveFailed(format!("{err:#}"));
+                self.say(LogLevel::Error, &format!("{tag}: {why}"));
+                config.games[idx].last_sync_status = Some(format!("Failed: {err:#}"));
+                self.outcome.skipped.push((game.id.clone(), why));
+                return;
             }
         };
-        let subject = match opts.label {
-            Some(lbl) => format!("{base_msg} [Label: {lbl}]"),
-            None => base_msg,
-        };
-        outcome.committed_sha = commit_all_if_changed(&repo, &with_machine(config, &subject))?;
-        if let Some(sha) = &outcome.committed_sha {
-            let short = &sha[..sha.len().min(7)];
-            emit_progress(
-                progress,
-                LogLevel::Success,
-                &format!("Snapshot saved ({short})."),
-            );
-            tree = current_tree(&repo);
-        } else {
-            emit_progress(
-                progress,
-                LogLevel::Info,
-                "Everything is already up to date (no new snapshot needed).",
-            );
+        let synced_status = self.synced_status(count);
+        let g = &mut config.games[idx];
+        if let Some(label) = self.opts.label {
+            g.active_save_label = Some(label.to_string());
         }
+        g.last_synced_at = Some(Utc::now());
+        g.last_sync_status = Some(synced_status);
+        self.outcome.synced_games += 1;
+        self.outcome.uploaded.push(g.id.clone());
+        self.snapshot_names.push(format!("{}/{}", game.provider.slug(), game.game_slug));
+        self.uploaded.push((idx, live));
+    }
 
-        for (idx, live) in &uploaded {
+    fn restore_newer_saves(&mut self, config: &mut AppConfig, idx: usize, game: &GameEntry, tag: &str) {
+        self.say(LogLevel::Info, &format!("{tag}: newer saves found in the repository, restoring them here..."));
+        let applied = (|| -> Result<usize> {
+            if let Some(zip) = create_safety_backup(config, game, "before cloud update")? {
+                self.say(LogLevel::Info, &format!("{tag}: previous files kept in {}", zip.display()));
+            }
+            apply_mirror_to_live(config, game, &game.active_profile, MissingRoots::Keep)
+        })();
+        let restored = match applied {
+            Ok(restored) => restored,
+            Err(err) => {
+                let why = SkipReason::RestoreFailed(format!("{err:#}"));
+                self.say(LogLevel::Error, &format!("{tag}: {why}"));
+                config.games[idx].last_sync_status = Some(format!("Failed: {err:#}"));
+                self.outcome.skipped.push((game.id.clone(), why));
+                return;
+            }
+        };
+        let new_live = live_state(config, game);
+        let (digest, _) = mirror_digest(&self.tree, config, game, &game.active_profile);
+        let g = &mut config.games[idx];
+        g.sync_state.live_fingerprint = Some(new_live.fingerprint);
+        g.sync_state.mirror_digest = Some(digest);
+        g.sync_state.conflict = None;
+        g.last_synced_at = Some(Utc::now());
+        g.last_sync_status = Some(format!("Updated from the cloud ({restored} file(s))"));
+        self.outcome.synced_games += 1;
+        self.outcome.downloaded.push(g.id.clone());
+        self.say(LogLevel::Success, &format!("{tag}: restored {restored} file(s) from the repository."));
+    }
+
+    fn mark_conflict(&mut self, config: &mut AppConfig, idx: usize, game: &GameEntry, tag: &str) {
+        let g = &mut config.games[idx];
+        if g.sync_state.conflict.is_none() {
+            let head = head_commit(&self.repo).unwrap_or_default();
+            let info = list_commits_for_paths(&self.repo, &profile_pathspecs(game, self.layout, &game.active_profile), 1)
+                .ok()
+                .and_then(|l| l.into_iter().next());
+            g.sync_state.conflict = Some(ConflictInfo {
+                detected_at: Utc::now(),
+                cloud_commit: info.as_ref().map(|i| i.commit_hash.clone()).unwrap_or(head),
+                cloud_machine: info.as_ref().and_then(|i| i.machine.clone()),
+                cloud_time: info.map(|i| i.timestamp),
+            });
+        }
+        g.last_sync_status = Some("Needs your choice: this PC and the cloud both have new saves".to_string());
+        self.outcome.conflicts.push(g.id.clone());
+        self.say(
+            LogLevel::Warning,
+            &format!("{tag}: this PC and the cloud both have new saves. Nothing was overwritten; choose which to keep."),
+        );
+    }
+
+    fn pause_removed_game(&mut self, config: &mut AppConfig, idx: usize, tag: &str) {
+        let g = &mut config.games[idx];
+        g.enabled = false;
+        g.sync_state.mirror_digest = Some(EMPTY_DIGEST.to_string());
+        g.last_sync_status = Some("Paused: removed from the cloud on another PC".to_string());
+        let msg = format!(
+            "{tag}: its cloud folder was removed on another PC. Your local saves are untouched; tracking is paused."
+        );
+        self.say(LogLevel::Warning, &msg);
+        self.outcome.notes.push(msg);
+        self.outcome.skipped.push((g.id.clone(), SkipReason::RemovedFromCloud));
+    }
+
+    /// Step 4: commit what was uploaded (plus the catalog).
+    fn commit_snapshot(&mut self, config: &mut AppConfig) -> Result<()> {
+        if self.outcome.synced_games == 0 && self.outcome.adopted_from_cloud.is_empty() {
+            return Ok(());
+        }
+        write_repo_metadata_manifest(config)?;
+        let subject = self.commit_subject();
+        self.outcome.committed_sha = commit_all_if_changed(&self.repo, &with_machine(config, &subject))?;
+        if let Some(sha) = &self.outcome.committed_sha {
+            let short = &sha[..sha.len().min(7)];
+            self.say(LogLevel::Success, &format!("Snapshot saved ({short})."));
+            self.tree = current_tree(&self.repo);
+        } else {
+            self.say(LogLevel::Info, "Everything is already up to date (no new snapshot needed).");
+        }
+        self.record_uploaded_fingerprints(config);
+        if let Some(label) = self.opts.label {
+            self.record_save_state_label(config, label)?;
+        }
+        Ok(())
+    }
+
+    fn commit_subject(&self) -> String {
+        let base = match &self.opts.subject_override {
+            Some(subject) => subject.clone(),
+            None if self.snapshot_names.len() == 1 => format!("Sync {}", self.snapshot_names[0]),
+            None => format!(
+                "Sync {} game save folder(s): {}",
+                self.snapshot_names.len(),
+                self.snapshot_names.join(", ")
+            ),
+        };
+        match self.opts.label {
+            Some(label) => format!("{base} [Label: {label}]"),
+            None => base,
+        }
+    }
+
+    fn record_uploaded_fingerprints(&self, config: &mut AppConfig) {
+        for (idx, live) in &self.uploaded {
             let game = config.games[*idx].clone();
-            let (digest, _) = mirror_digest(&tree, config, &game, &game.active_profile);
+            let (digest, _) = mirror_digest(&self.tree, config, &game, &game.active_profile);
             let g = &mut config.games[*idx];
             g.sync_state.live_fingerprint = Some(live.fingerprint.clone());
             g.sync_state.mirror_digest = Some(digest);
             // Uploading this machine's version settles any earlier conflict in its favour.
-            if opts.local_wins {
+            if self.opts.on_conflict == ConflictOverride::KeepLocal {
                 g.sync_state.conflict = None;
             }
         }
+    }
 
-        if let Some(lbl) = opts.label {
-            let labelled: Vec<String> = outcome
-                .uploaded
-                .iter()
-                .chain(outcome.unchanged.iter())
-                .cloned()
-                .collect();
-            if let Some(sha) = outcome.committed_sha.clone() {
-                for gid in &labelled {
-                    config.save_state_labels.push(SaveStateLabel {
-                        game_id: gid.clone(),
-                        commit_hash: sha.clone(),
-                        label: lbl.to_string(),
-                        created_at: Utc::now(),
-                    });
-                }
-                write_repo_metadata_manifest(config)?;
-                commit_all_if_changed(
-                    &repo,
-                    &with_machine(config, &format!("Record save state label metadata: {lbl}")),
-                )?;
-            } else {
-                for gid in &labelled {
-                    if let Some(g) = config.games.iter().find(|g| &g.id == gid) {
-                        let sub = repo_subpath_for_game(g, config.separate_folder_per_provider);
-                        if let Ok(commits) = list_commits_for_paths(&repo, &[sub], 1)
-                            && let Some(latest) = commits.first()
-                        {
-                            let latest_hash = latest.commit_hash.clone();
-                            let _ = set_save_state_label(config, gid, &latest_hash, lbl);
-                        }
-                    }
+    fn record_save_state_label(&self, config: &mut AppConfig, label: &str) -> Result<()> {
+        let labelled: Vec<GameId> =
+            self.outcome.uploaded.iter().chain(self.outcome.unchanged.iter()).cloned().collect();
+        let Some(sha) = self.outcome.committed_sha.clone() else {
+            // Nothing new was committed: label each game's latest snapshot instead.
+            for gid in &labelled {
+                let Some(g) = config.games.iter().find(|g| g.id == gid) else {
+                    continue;
+                };
+                let sub = repo_subpath_for_game(g, self.layout);
+                if let Ok(commits) = list_commits_for_paths(&self.repo, &[sub], 1)
+                    && let Some(latest) = commits.first()
+                {
+                    let latest_hash = latest.commit_hash.clone();
+                    let _ = set_save_state_label(config, gid, &Revision::new(latest_hash), label);
                 }
             }
+            return Ok(());
+        };
+        for gid in &labelled {
+            config.save_state_labels.push(SaveStateLabel {
+                game_id: gid.clone(),
+                commit_hash: sha.clone(),
+                label: label.to_string(),
+                created_at: Utc::now(),
+            });
+        }
+        write_repo_metadata_manifest(config)?;
+        commit_all_if_changed(&self.repo, &with_machine(config, &format!("Record save state label metadata: {label}")))?;
+        Ok(())
+    }
+
+    /// Step 5: push.
+    fn push_if_reachable(&mut self, config: &mut AppConfig, remote: &RemoteStatus) {
+        if remote.ready && remote.reachable {
+            push_with_retry(config, self.progress, &mut self.outcome);
+        } else if self.opts.remote.uses_remote() && !remote.ready {
+            self.say(LogLevel::Info, "Saved on this PC only. Connect GitHub in Settings to also keep a cloud copy.");
         }
     }
-
-    // 5. Push.
-    if remote_ready && remote_reachable {
-        push_with_retry(config, progress, &mut outcome);
-    } else if opts.use_remote && !remote_ready {
-        emit_progress(
-            progress,
-            LogLevel::Info,
-            "Saved on this PC only. Connect GitHub in Settings to also keep a cloud copy.",
-        );
-    }
-
-    Ok(outcome)
 }
 
 /// Fetches the remote and merges its game catalog into the configuration without syncing
 /// any game. Used on a fresh machine to discover what is in the cloud. Returns the ids of
 /// games that were added as "not installed here yet".
-pub fn pull_cloud_catalog(config: &mut AppConfig) -> Result<Vec<String>> {
+pub fn pull_cloud_catalog(config: &mut AppConfig) -> Result<Vec<GameId>> {
     let repo = config.local_repo_path.clone();
     init_or_open_local_repo(&repo, remote_url_for(config).as_deref())?;
     if config.remote_configured() && has_origin_remote(&repo) && fetch_remote(&repo, &config.auth)? {
@@ -2257,8 +2480,8 @@ pub fn pull_cloud_catalog(config: &mut AppConfig) -> Result<Vec<String>> {
     }
 }
 
-fn unit_matches(unit: &str, game: &GameEntry, separate: bool) -> bool {
-    normalize_rel_path(&profile_base_dir(game, separate, &game.active_profile)) == unit
+fn unit_matches(unit: &str, game: &GameEntry, layout: RepoLayout) -> bool {
+    normalize_rel_path(&profile_base_dir(game, layout, &game.active_profile)) == unit
 }
 
 fn commit_summary(repo: &Path, commit: &str) -> Option<CommitInfo> {
@@ -2412,7 +2635,7 @@ fn extract_profile_at(
     let tmp = TempDir::new()?;
     let mut extracted = Vec::new();
     for root in game.active_roots() {
-        let rel = root_repo_dir(game, config.separate_folder_per_provider, profile_id, &root);
+        let rel = root_repo_dir(game, config.repo_layout(), profile_id, &root);
         let dst = tmp.path().join(&root.id);
         if extract_path_at(&config.local_repo_path, commit, &rel, &dst)? {
             extracted.push((root, dst));
@@ -2422,7 +2645,8 @@ fn extract_profile_at(
 }
 
 /// Compares a snapshot with the live files without changing anything.
-pub fn preview_restore(config: &AppConfig, game_id: &str, commit: &str) -> Result<RestorePreview> {
+pub fn preview_restore(config: &AppConfig, game_id: &GameId, commit: &Revision) -> Result<RestorePreview> {
+    let commit = commit.as_str();
     let game = config
         .games
         .iter()
@@ -2430,7 +2654,8 @@ pub fn preview_restore(config: &AppConfig, game_id: &str, commit: &str) -> Resul
         .with_context(|| format!("Game '{game_id}' not found"))?;
     let (_tmp, extracted) = extract_profile_at(config, game, &game.active_profile, commit)?;
     let mut preview = RestorePreview {
-        snapshot_mods: read_snapshot_meta(config, game, &game.active_profile, commit).and_then(|m| m.mods),
+        snapshot_mods: read_snapshot_meta(config, game, &game.active_profile, &Revision::new(commit))
+            .and_then(|m| m.mods),
         ..Default::default()
     };
     for (root, dir) in &extracted {
@@ -2471,10 +2696,11 @@ pub fn preview_restore(config: &AppConfig, game_id: &str, commit: &str) -> Resul
 /// safety folder first.
 pub fn rollback_game_to_commit(
     config: &mut AppConfig,
-    game_id: &str,
-    commit_hash: &str,
-    push_remote: bool,
+    game_id: &GameId,
+    commit_hash: &Revision,
+    remote: RemoteMode,
 ) -> Result<usize> {
+    let commit_hash = commit_hash.as_str();
     let idx = config
         .games
         .iter()
@@ -2525,7 +2751,7 @@ pub fn rollback_game_to_commit(
     // Record the restored state as the newest snapshot so the mirror and live files agree.
     // Cross-provider reconciliation is skipped on purpose: every sibling already holds the
     // restored files.
-    let was_linked: Vec<(String, bool)> = config
+    let was_linked: Vec<(GameId, bool)> = config
         .games
         .iter()
         .map(|g| (g.id.clone(), g.sync_across_providers))
@@ -2537,8 +2763,8 @@ pub fn rollback_game_to_commit(
         config,
         &sync_ids,
         SyncOptions {
-            use_remote: push_remote,
-            local_wins: true,
+            remote,
+            on_conflict: ConflictOverride::KeepLocal,
             subject_override: Some(format!(
                 "Rollback {}/{} to {}",
                 target_game.provider.slug(),
@@ -2556,7 +2782,7 @@ pub fn rollback_game_to_commit(
     result?;
 
     for id in &sync_ids {
-        if let Some(g) = config.games.iter_mut().find(|g| &g.id == id) {
+        if let Some(g) = config.games.iter_mut().find(|g| g.id == id) {
             g.sync_state.conflict = None;
             g.last_sync_status = Some(if *id == target_game.id {
                 format!("Rolled back to {short} ({restored} files)")
@@ -2570,7 +2796,7 @@ pub fn rollback_game_to_commit(
 }
 
 /// Resolves a pending conflict by taking the cloud version (live files are zipped first).
-pub fn resolve_conflict_use_cloud(config: &mut AppConfig, game_id: &str, push_remote: bool) -> Result<usize> {
+pub fn resolve_conflict_use_cloud(config: &mut AppConfig, game_id: &GameId, remote: RemoteMode) -> Result<usize> {
     let commit = config
         .games
         .iter()
@@ -2578,17 +2804,17 @@ pub fn resolve_conflict_use_cloud(config: &mut AppConfig, game_id: &str, push_re
         .and_then(|g| g.sync_state.conflict.as_ref())
         .map(|c| c.cloud_commit.clone())
         .with_context(|| "This game has no pending conflict.".to_string())?;
-    rollback_game_to_commit(config, game_id, &commit, push_remote)
+    rollback_game_to_commit(config, game_id, &Revision::new(commit), remote)
 }
 
 /// Resolves a pending conflict by keeping this machine's saves (they become the newest snapshot).
-pub fn resolve_conflict_keep_local(config: &mut AppConfig, game_id: &str, push_remote: bool) -> Result<SyncOutcome> {
+pub fn resolve_conflict_keep_local(config: &mut AppConfig, game_id: &GameId, remote: RemoteMode) -> Result<SyncOutcome> {
     let out = sync_games(
         config,
-        &[game_id.to_string()],
+        std::slice::from_ref(game_id),
         SyncOptions {
-            use_remote: push_remote,
-            local_wins: true,
+            remote,
+            on_conflict: ConflictOverride::KeepLocal,
             ..Default::default()
         },
     )?;
@@ -2599,32 +2825,39 @@ pub fn resolve_conflict_keep_local(config: &mut AppConfig, game_id: &str, push_r
 }
 
 /// Loads the snapshot timeline of a game's profile, newest first, with labels resolved.
-pub fn list_snapshots(config: &AppConfig, game_id: &str, profile_id: &str, limit: usize) -> Result<Vec<CommitInfo>> {
+pub fn list_snapshots(config: &AppConfig, game_id: &GameId, profile_id: &str, limit: usize) -> Result<Vec<CommitInfo>> {
     let game = config
         .games
         .iter()
         .find(|g| g.id == game_id)
         .with_context(|| format!("Game '{game_id}' not found"))?;
-    let specs = profile_pathspecs(game, config.separate_folder_per_provider, profile_id);
+    let specs = profile_pathspecs(game, config.repo_layout(), profile_id);
     let mut list = list_commits_for_paths(&config.local_repo_path, &specs, limit)?;
     for c in &mut list {
-        c.label = label_for_commit(config, game_id, &c.commit_hash, Some(&c.message));
+        c.label = label_for_commit(config, game_id, &Revision::new(&c.commit_hash), Some(&c.message));
     }
     Ok(list)
 }
 
 // ---- Removal --------------------------------------------------------------------------
 
+/// What happens to a removed game's folder in the save repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotFolder {
+    Keep,
+    Delete,
+}
+
 /// Removes `game_id` from `config.games` and optionally removes its save folder from the Git
 /// repository (`<local_repo_path>/<repo_subpath>`), updates `sgm_repo_metadata.json`, commits the
-/// removal, and pushes to the remote when `push_remote` is true.
+/// removal, and pushes to the remote in `RemoteMode::PushAndPull`.
 ///
 /// Local game save files in `game.save_dir` are never modified or deleted.
 pub fn remove_game_entry(
     config: &mut AppConfig,
-    game_id: &str,
-    remove_from_git: bool,
-    push_remote: bool,
+    game_id: &GameId,
+    snapshot_folder: SnapshotFolder,
+    remote: RemoteMode,
 ) -> Result<RemoveGameOutcome> {
     let idx = config
         .games
@@ -2632,9 +2865,9 @@ pub fn remove_game_entry(
         .position(|g| g.id == game_id)
         .with_context(|| format!("Game '{game_id}' not found"))?;
     let removed_game = config.games.remove(idx);
-    let subpath = repo_subpath_for_game(&removed_game, config.separate_folder_per_provider);
+    let subpath = repo_subpath_for_game(&removed_game, config.repo_layout());
 
-    if !remove_from_git {
+    if snapshot_folder == SnapshotFolder::Keep {
         return Ok(RemoveGameOutcome {
             game_id: removed_game.id,
             game_name: removed_game.name,
@@ -2652,7 +2885,7 @@ pub fn remove_game_entry(
     let subpath_shared_by_remaining = config
         .games
         .iter()
-        .any(|g| repo_subpath_for_game(g, config.separate_folder_per_provider) == subpath);
+        .any(|g| repo_subpath_for_game(g, config.repo_layout()) == subpath);
 
     let repo_game_dir = config.local_repo_path.join(&subpath);
     let mut deleted_dir = false;
@@ -2689,7 +2922,7 @@ pub fn remove_game_entry(
         committed_sha = commit_all_if_changed(&config.local_repo_path, &with_machine(config, &msg))?;
 
         if committed_sha.is_some()
-            && push_remote
+            && remote.uses_remote()
             && config.remote_configured()
             && has_origin_remote(&config.local_repo_path)
         {

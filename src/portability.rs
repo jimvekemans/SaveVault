@@ -1,9 +1,10 @@
+use crate::models::GameId;
 use crate::chunker::{normalize_rel_path, reassemble_or_copy_dir};
 use crate::git_ops::{
     checkout_path_at_commit, init_or_open_local_repo, list_commits_for_path, pull_from_remote,
 };
-use crate::models::{
-    AppConfig, AuthMethod, GameEntry, Provider, RepoGameCatalogEntry, SaveStateLabel,
+use crate::models::{RemoteMode, 
+    AppConfig, AuthMethod, GameEntry, Provider, RepoGameCatalogEntry, RepoMetadataManifest, SaveStateLabel,
     SyncSelectionMode,
 };
 use crate::providers::{scan_provider_libraries, slugify_game_name};
@@ -35,7 +36,7 @@ pub struct ReinstateOutcome {
     pub games_reinstated: usize,
     pub files_restored: usize,
     pub labels_restored: usize,
-    pub game_ids: Vec<String>,
+    pub game_ids: Vec<GameId>,
 }
 
 /// Request to import a game's latest or historical save state from another accessible repository.
@@ -90,19 +91,71 @@ pub fn inspect_repository(repo_path: &Path) -> Result<RepoInspection> {
         .map(|m| m.separate_folder_per_provider)
         .unwrap_or(true);
 
-    let mut games: Vec<RepoGameCatalogEntry> = manifest
-        .as_ref()
-        .map(|m| m.games.clone())
-        .unwrap_or_default();
+    let mut catalog = RepoCatalog::from_games(
+        manifest
+            .as_ref()
+            .map(|m| m.games.clone())
+            .unwrap_or_default(),
+    );
     let mut labels: Vec<SaveStateLabel> = manifest
         .as_ref()
         .map(|m| m.save_state_labels.clone())
         .unwrap_or_default();
 
-    let mut seen_subpaths: BTreeSet<String> =
-        games.iter().map(|g| g.repo_subpath.clone()).collect();
-
     // Also scan disk directories in case folders were added without updating metadata.
+    let detected_provider_layout = gather_disk_games(repo_path, manifest.as_ref(), &mut catalog);
+
+    if manifest.is_none() {
+        separate_folder_per_provider = detected_provider_layout;
+    }
+
+    let mut games = catalog.games;
+    gather_commit_labels(repo_path, &mut games, &mut labels);
+
+    games.sort_by(|a, b| a.game_slug.cmp(&b.game_slug).then(a.provider.cmp(&b.provider)));
+
+    Ok(RepoInspection {
+        repo_path: repo_path.to_path_buf(),
+        separate_folder_per_provider,
+        games,
+        labels,
+    })
+}
+
+/// Games found so far, with their repository subpaths so a folder is never listed twice.
+struct RepoCatalog {
+    games: Vec<RepoGameCatalogEntry>,
+    seen_subpaths: BTreeSet<String>,
+}
+
+impl RepoCatalog {
+    fn from_games(games: Vec<RepoGameCatalogEntry>) -> Self {
+        let seen_subpaths = games.iter().map(|g| g.repo_subpath.clone()).collect();
+        Self { games, seen_subpaths }
+    }
+
+    fn insert_game(&mut self, provider: Provider, slug: String, subpath: String) {
+        if self.seen_subpaths.insert(subpath.clone()) {
+            self.games.push(RepoGameCatalogEntry {
+                id: GameId::for_slug(provider, &slug),
+                name: title_from_slug(&slug),
+                game_slug: slug,
+                provider,
+                app_id: None,
+                repo_subpath: subpath,
+                sync_selection: SyncSelectionMode::EntireFolder,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// Adds game folders found on disk to `catalog`; returns whether any provider folder exists.
+fn gather_disk_games(
+    repo_path: &Path,
+    manifest: Option<&RepoMetadataManifest>,
+    catalog: &mut RepoCatalog,
+) -> bool {
     let mut detected_provider_layout = false;
     if let Ok(top_entries) = fs::read_dir(repo_path) {
         for entry in top_entries.flatten() {
@@ -116,66 +169,51 @@ pub fn inspect_repository(repo_path: &Path) -> Result<RepoInspection> {
             }
             if let Some(provider) = provider_from_slug(dir_name) {
                 detected_provider_layout = true;
-                if let Ok(sub_entries) = fs::read_dir(&path) {
-                    for game_entry in sub_entries.flatten() {
-                        let gpath = game_entry.path();
-                        if !gpath.is_dir() {
-                            continue;
-                        }
-                        let slug = gpath
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if slug.starts_with('.') || slug.starts_with('@') || slug.is_empty() {
-                            continue;
-                        }
-                        let subpath = format!("{}/{}", provider.slug(), slug);
-                        if seen_subpaths.insert(subpath.clone()) {
-                            games.push(RepoGameCatalogEntry {
-                                id: format!("{}:{}", provider.slug(), slug),
-                                name: title_from_slug(&slug),
-                                game_slug: slug,
-                                provider,
-                                app_id: None,
-                                repo_subpath: subpath,
-                                sync_selection: SyncSelectionMode::EntireFolder,
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
+                gather_provider_folder_games(&path, provider, catalog);
             } else if manifest.is_none() {
                 // Flat `<game_slug>` layout
                 let slug = slugify_game_name(dir_name);
                 let subpath = dir_name.to_string();
-                if seen_subpaths.insert(subpath.clone()) {
-                    games.push(RepoGameCatalogEntry {
-                        id: format!("{}:{}", Provider::Steam.slug(), slug),
-                        name: title_from_slug(&slug),
-                        game_slug: slug,
-                        provider: Provider::Steam,
-                        app_id: None,
-                        repo_subpath: subpath,
-                        sync_selection: SyncSelectionMode::EntireFolder,
-                        ..Default::default()
-                    });
-                }
+                catalog.insert_game(Provider::Steam, slug, subpath);
             }
         }
     }
+    detected_provider_layout
+}
 
-    if manifest.is_none() {
-        separate_folder_per_provider = detected_provider_layout;
+fn gather_provider_folder_games(provider_dir: &Path, provider: Provider, catalog: &mut RepoCatalog) {
+    if let Ok(sub_entries) = fs::read_dir(provider_dir) {
+        for game_entry in sub_entries.flatten() {
+            let gpath = game_entry.path();
+            if !gpath.is_dir() {
+                continue;
+            }
+            let slug = gpath
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if slug.starts_with('.') || slug.starts_with('@') || slug.is_empty() {
+                continue;
+            }
+            let subpath = format!("{}/{}", provider.slug(), slug);
+            catalog.insert_game(provider, slug, subpath);
+        }
     }
+}
 
-    // Collect commit message labels from git history if not already listed in metadata.
-    let mut known_label_keys: BTreeSet<(String, String)> = labels
+/// Collect commit message labels from git history if not already listed in metadata.
+fn gather_commit_labels(
+    repo_path: &Path,
+    games: &mut [RepoGameCatalogEntry],
+    labels: &mut Vec<SaveStateLabel>,
+) {
+    let mut known_label_keys: BTreeSet<(GameId, String)> = labels
         .iter()
         .map(|l| (l.game_id.clone(), l.commit_hash.clone()))
         .collect();
 
-    for g in &mut games {
+    for g in games {
         if let Ok(commits) = list_commits_for_path(repo_path, Path::new(&g.repo_subpath)) {
             if g.active_save_label.is_none()
                 && let Some(first) = commits.first()
@@ -197,15 +235,6 @@ pub fn inspect_repository(repo_path: &Path) -> Result<RepoInspection> {
             }
         }
     }
-
-    games.sort_by(|a, b| a.game_slug.cmp(&b.game_slug).then(a.provider.cmp(&b.provider)));
-
-    Ok(RepoInspection {
-        repo_path: repo_path.to_path_buf(),
-        separate_folder_per_provider,
-        games,
-        labels,
-    })
 }
 
 fn clone_or_sync_source_into_local(
@@ -338,7 +367,7 @@ pub fn reinstate_full_structure(
         outcome.game_ids.push(entry.id.clone());
     }
 
-    let mut existing_label_keys: BTreeSet<(String, String)> = config
+    let mut existing_label_keys: BTreeSet<(GameId, String)> = config
         .save_state_labels
         .iter()
         .map(|l| (l.game_id.clone(), l.commit_hash.clone()))
@@ -378,7 +407,7 @@ pub fn import_game_from_external_repo(
     config: &mut AppConfig,
     external_repo_path: &Path,
     req: &ExternalImportRequest,
-    push_remote: bool,
+    remote: RemoteMode,
 ) -> Result<SyncOutcome> {
     let temp_holder: Option<TempDir>;
     let source_game_dir = if let Some(commit_hash) = req.commit_hash.as_deref() {
@@ -423,11 +452,7 @@ pub fn import_game_from_external_repo(
     )?;
     drop(temp_holder);
 
-    let target_id = format!(
-        "{}:{}",
-        req.target_provider.slug(),
-        req.source_game.game_slug
-    );
+    let target_id = GameId::for_slug(req.target_provider, &req.source_game.game_slug);
     if let Some(existing) = config.games.iter_mut().find(|g| g.id == target_id) {
         existing.save_dir = req.target_save_dir.clone();
         existing.enabled = true;
@@ -461,7 +486,7 @@ pub fn import_game_from_external_repo(
         .or_else(|| req.source_game.active_save_label.clone())
         .unwrap_or_else(|| "Imported from shared repo".to_string());
 
-    sync_game_with_label(config, &target_id, Some(&resolved_label), push_remote)
+    sync_game_with_label(config, &target_id, Some(&resolved_label), remote)
 }
 
 /// Imports a save file, folder, or archive from an online source into a game's local save
@@ -469,7 +494,7 @@ pub fn import_game_from_external_repo(
 pub fn import_online_save(
     config: &mut AppConfig,
     req: &OnlineSaveImportRequest,
-    push_remote: bool,
+    remote: RemoteMode,
 ) -> Result<SyncOutcome> {
     if !req.source_path.exists() {
         bail!(
@@ -483,7 +508,7 @@ pub fn import_online_save(
     }
 
     let slug = slugify_game_name(clean_name);
-    let game_id = format!("{}:{}", req.provider.slug(), slug);
+    let game_id = GameId::for_slug(req.provider, &slug);
 
     if let Some(existing) = config.games.iter_mut().find(|g| g.id == game_id) {
         existing.save_dir = req.target_save_dir.clone();
@@ -511,7 +536,7 @@ pub fn import_online_save(
 
     // Create a safety backup commit of any existing local saves before overwriting.
     if req.backup_existing_before_import && dir_has_any_file(&req.target_save_dir) {
-        sync_game_with_label(config, &game_id, Some("Pre-import backup"), false)?;
+        sync_game_with_label(config, &game_id, Some("Pre-import backup"), RemoteMode::LocalOnly)?;
     }
     if let Some(game) = config.games.iter().find(|g| g.id == game_id) {
         create_safety_backup(config, game, "before import")?;
@@ -557,7 +582,7 @@ pub fn import_online_save(
         .filter(|s| !s.is_empty())
         .unwrap_or("Online Import");
 
-    sync_game_with_label(config, &game_id, Some(label), push_remote)
+    sync_game_with_label(config, &game_id, Some(label), remote)
 }
 
 fn dir_has_any_file(dir: &Path) -> bool {

@@ -5,11 +5,12 @@
 //! folder and timeline in the repository; switching swaps the live files (after saving the
 //! outgoing profile and zipping a safety copy).
 
+use crate::models::GameId;
 use crate::git_ops::{PROFILES_DIR, ROOTS_DIR, SNAPSHOT_META_FILE, commit_all_if_changed, extract_path_at, init_or_open_local_repo};
-use crate::models::{AppConfig, CommitInfo, GameEntry, GameSyncState, SaveProfile};
+use crate::models::{AppConfig, CommitInfo, GameEntry, GameSyncState, RemoteMode, SaveProfile};
 use crate::safety::create_safety_backup;
 use crate::sync_engine::{
-    SyncOptions, apply_mirror_to_live, list_snapshots, live_state, mirror_digest, profile_base_dir,
+    ConflictOverride, MissingRoots, SyncOptions, apply_mirror_to_live, list_snapshots, live_state, mirror_digest, profile_base_dir,
     root_repo_dir, sync_games, write_repo_metadata_manifest,
 };
 use anyhow::{Context, Result, bail};
@@ -90,7 +91,7 @@ fn copy_profile_tree(src: &Path, dst: &Path) -> Result<usize> {
     Ok(copied)
 }
 
-fn find_game<'a>(config: &'a AppConfig, game_id: &str) -> Result<&'a GameEntry> {
+fn find_game<'a>(config: &'a AppConfig, game_id: &GameId) -> Result<&'a GameEntry> {
     config
         .games
         .iter()
@@ -113,7 +114,7 @@ fn commit(config: &AppConfig, subject: &str) -> Result<Option<String>> {
 /// [`switch_profile`] to start using it.
 pub fn create_profile(
     config: &mut AppConfig,
-    game_id: &str,
+    game_id: &GameId,
     name: &str,
     note: &str,
     start: ProfileStart,
@@ -140,9 +141,9 @@ pub fn create_profile(
             if !game.is_placeholder() {
                 sync_games(
                     config,
-                    &[game_id.to_string()],
+                    std::slice::from_ref(game_id),
                     SyncOptions {
-                        local_wins: true,
+                        on_conflict: ConflictOverride::KeepLocal,
                         ..Default::default()
                     },
                 )?;
@@ -151,13 +152,13 @@ pub fn create_profile(
             for root in game.active_roots().into_iter().filter(|r| !r.shared_across_profiles) {
                 let src = config.local_repo_path.join(root_repo_dir(
                     &game,
-                    config.separate_folder_per_provider,
+                    config.repo_layout(),
                     &game.active_profile,
                     &root,
                 ));
                 let dst = config.local_repo_path.join(root_repo_dir(
                     &game,
-                    config.separate_folder_per_provider,
+                    config.repo_layout(),
                     &id,
                     &root,
                 ));
@@ -167,12 +168,12 @@ pub fn create_profile(
         ProfileStart::FromSnapshot { profile, commit } => {
             let tmp = TempDir::new()?;
             for root in game.active_roots().into_iter().filter(|r| !r.shared_across_profiles) {
-                let rel = root_repo_dir(&game, config.separate_folder_per_provider, profile, &root);
+                let rel = root_repo_dir(&game, config.repo_layout(), profile, &root);
                 let staged = tmp.path().join(&root.id);
                 if extract_path_at(&config.local_repo_path, commit, &rel, &staged)? {
                     let dst = config.local_repo_path.join(root_repo_dir(
                         &game,
-                        config.separate_folder_per_provider,
+                        config.repo_layout(),
                         &id,
                         &root,
                     ));
@@ -202,9 +203,9 @@ pub fn create_profile(
 /// swaps the files in the game's folders. Returns the number of files put in place.
 pub fn switch_profile(
     config: &mut AppConfig,
-    game_id: &str,
+    game_id: &GameId,
     target_profile: &str,
-    use_remote: bool,
+    remote: RemoteMode,
 ) -> Result<usize> {
     let game = find_game(config, game_id)?.clone();
     if game.is_placeholder() {
@@ -223,9 +224,9 @@ pub fn switch_profile(
     // 1. Capture the outgoing profile.
     sync_games(
         config,
-        &[game_id.to_string()],
+        std::slice::from_ref(game_id),
         SyncOptions {
-            local_wins: true,
+            on_conflict: ConflictOverride::KeepLocal,
             ..Default::default()
         },
     )?;
@@ -241,7 +242,7 @@ pub fn switch_profile(
         last_played_at: game.sync_state.last_played_at,
         ..Default::default()
     };
-    let restored = apply_mirror_to_live(config, &switched, target_profile, true)?;
+    let restored = apply_mirror_to_live(config, &switched, target_profile, MissingRoots::Clear)?;
 
     // 3. Record the new baseline so the next sync sees "nothing changed".
     let tree: BTreeMap<String, String> = crate::git_ops::list_tree(&config.local_repo_path, "HEAD")
@@ -261,13 +262,13 @@ pub fn switch_profile(
     }
     commit(config, &format!("Switch {slug} from \"{from_name}\" to \"{to_name}\""))?;
 
-    if use_remote {
+    if remote.uses_remote() {
         // Push the captured outgoing profile; failures only delay the upload.
         let _ = sync_games(
             config,
-            &[game_id.to_string()],
+            std::slice::from_ref(game_id),
             SyncOptions {
-                use_remote: true,
+                remote: RemoteMode::PushAndPull,
                 ..Default::default()
             },
         );
@@ -276,7 +277,7 @@ pub fn switch_profile(
 }
 
 /// Renames a profile ("" = the main profile).
-pub fn rename_profile(config: &mut AppConfig, game_id: &str, profile_id: &str, new_name: &str) -> Result<()> {
+pub fn rename_profile(config: &mut AppConfig, game_id: &GameId, profile_id: &str, new_name: &str) -> Result<()> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
         bail!("Give the profile a name.");
@@ -304,7 +305,7 @@ pub fn rename_profile(config: &mut AppConfig, game_id: &str, profile_id: &str, n
 
 /// Deletes a profile and its repository folder. The main profile and the active profile
 /// cannot be deleted. Earlier snapshots stay in history.
-pub fn delete_profile(config: &mut AppConfig, game_id: &str, profile_id: &str) -> Result<()> {
+pub fn delete_profile(config: &mut AppConfig, game_id: &GameId, profile_id: &str) -> Result<()> {
     if profile_id.is_empty() {
         bail!("The main profile cannot be deleted.");
     }
@@ -315,7 +316,7 @@ pub fn delete_profile(config: &mut AppConfig, game_id: &str, profile_id: &str) -
     let name = game.profile_name(profile_id);
     let dir = config
         .local_repo_path
-        .join(profile_base_dir(&game, config.separate_folder_per_provider, profile_id));
+        .join(profile_base_dir(&game, config.repo_layout(), profile_id));
     if dir.is_dir() {
         fs::remove_dir_all(&dir)
             .with_context(|| format!("Failed to remove {}", dir.display()))?;
@@ -331,7 +332,7 @@ pub fn delete_profile(config: &mut AppConfig, game_id: &str, profile_id: &str) -
 }
 
 /// Lists a game's profiles with their most recent snapshot.
-pub fn profile_summaries(config: &AppConfig, game_id: &str) -> Vec<ProfileSummary> {
+pub fn profile_summaries(config: &AppConfig, game_id: &GameId) -> Vec<ProfileSummary> {
     let Ok(game) = find_game(config, game_id) else {
         return Vec::new();
     };

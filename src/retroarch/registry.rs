@@ -1,5 +1,6 @@
 //! Multi-game KBM profile registry persistence (`retroarch_kbm_profiles.json`).
 
+use crate::models::GameId;
 use crate::config::write_private_atomic;
 use crate::kbm::keys::KbmProfile;
 use crate::models::{AppConfig, Provider};
@@ -33,7 +34,7 @@ impl Default for KbmProfileRegistry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KbmGameProfileEntry {
-    pub game_id: String,
+    pub game_id: GameId,
     pub name: String,
     pub rom_path: PathBuf,
     pub rom_stem: String,

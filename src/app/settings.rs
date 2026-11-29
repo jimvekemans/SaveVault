@@ -46,116 +46,96 @@ fn render_github_username_row(
                 *changed = true;
             }
             if username_missing {
-                render_badge(ui, pal, "REQUIRED", true);
+                render_badge(ui, pal, "REQUIRED", BadgeStyle::Accent);
             }
         });
     });
 }
 
 impl SaveGameManagerApp {
-    pub(super) fn render_libraries_section(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    /// One switch per game store. Off stops finding its games and pauses the tracked ones.
+    pub(super) fn render_game_stores(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let platform = Platform::current();
         glass_frame_1(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong(format!("Where to look for games ({})", platform.display_name()));
-                if outline_orange_button(ui, pal, !self.busy, "Find games now").clicked()
-                {
+                ui.strong("Game stores");
+                if outline_orange_button(ui, pal, !self.busy, "Find games now").clicked() {
                     self.scan_libraries_into_config();
                 }
             });
             ui.label(
                 egui::RichText::new(
-                    "The usual launcher folders are checked automatically. Add a folder here if your games live somewhere unusual (another drive, a custom library).",
+                    "Turn a store off to stop looking for its games. Games already tracked from it are paused: \
+                     kept, but not backed up automatically until you turn it back on.",
                 )
                 .color(pal.text_2),
             );
             ui.separator();
-
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            let mut changed = false;
-
-            egui::ScrollArea::vertical()
-                .id_salt("libraries_scroll")
-                .auto_shrink([false, false])
-                .max_height(280.0)
+            let tracked = self.gather_tracked_counts();
+            let mut toggled: Option<(Provider, bool)> = None;
+            let mut folders_changed = false;
+            egui::Grid::new("game_store_switches").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                for library in &mut self.config.provider_libraries {
+                    let tracked_here = tracked.get(&library.provider).copied().unwrap_or(0);
+                    if ui.checkbox(&mut library.enabled, library.provider.display_name()).changed() {
+                        toggled = Some((library.provider, library.enabled));
+                    }
+                    let summary = store_summary(library, tracked_here, platform);
+                    ui.small(egui::RichText::new(summary).color(pal.text_3));
+                    ui.end_row();
+                }
+            });
+            egui::CollapsingHeader::new("Folders for each store")
+                .id_salt("store_folders")
                 .show(ui, |ui| {
-                    for lib in &mut self.config.provider_libraries {
-                        glass_frame_2(pal).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .checkbox(&mut lib.enabled, lib.provider.display_name())
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                if ui.button("Add Library Folder...").clicked()
-                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                                    && !lib.library_paths.contains(&dir)
-                                {
-                                    lib.library_paths.push(dir);
-                                    changed = true;
-                                }
-                                if ui.button("Reset to Platform Defaults").clicked() {
-                                    lib.library_paths =
-                                        default_library_paths(lib.provider, platform, &home);
-                                    changed = true;
-                                }
-                            });
-
-                            let mut remove_idx = None;
-                            for (idx, path) in lib.library_paths.iter_mut().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let exists = path.exists();
-                                    render_badge(
-                                        ui,
-                                        pal,
-                                        if exists { "FOUND" } else { "MISSING" },
-                                        exists,
-                                    );
-                                    let mut path_str = path.display().to_string();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut path_str)
-                                                .desired_width((ui.available_width() - 90.0).max(180.0)),
-                                        )
-                                        .changed()
-                                    {
-                                        *path = PathBuf::from(path_str);
-                                        changed = true;
-                                    }
-                                    if ui.button("Remove").clicked() {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                            }
-                            if let Some(i) = remove_idx {
-                                lib.library_paths.remove(i);
-                                changed = true;
-                            }
-                        });
+                    for library in &mut self.config.provider_libraries {
+                        ui.strong(library.provider.display_name());
+                        folders_changed |= render_library_folders(ui, pal, library, platform);
                         ui.add_space(6.0);
                     }
                 });
-
-            if changed {
+            if let Some((provider, enabled)) = toggled {
+                self.announce_store_toggle(provider, enabled, tracked.get(&provider).copied().unwrap_or(0));
+            }
+            if toggled.is_some() || folders_changed {
                 self.persist_config();
             }
         });
+    }
+
+    fn gather_tracked_counts(&self) -> HashMap<Provider, usize> {
+        let mut counts = HashMap::new();
+        for game in &self.config.games {
+            *counts.entry(game.provider).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    fn announce_store_toggle(&mut self, provider: Provider, enabled: bool, tracked: usize) {
+        let name = provider.display_name();
+        let message = match (enabled, tracked) {
+            (true, 0) => format!("{name} turned on. Use Find games now to look for its games."),
+            (true, _) => format!("{name} turned on: its {tracked} game(s) are backed up again."),
+            (false, 0) => format!("{name} turned off."),
+            (false, _) => format!("{name} turned off: {tracked} tracked game(s) paused (kept, not deleted)."),
+        };
+        self.set_status(message, false);
     }
 
     pub(super) fn render_settings_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let mut changed = false;
         let mut refresh_ssh = false;
         let mut apply_theme = false;
-        let mut toggle_autostart: Option<bool> = None;
+        let mut toggle_autostart: Option<Autostart> = None;
         let mut pending_status: Option<(String, bool)> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.render_game_stores(ui, pal);
+                ui.add_space(8.0);
                 glass_frame_1(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.strong("General");
@@ -227,7 +207,11 @@ impl SaveGameManagerApp {
                         .changed()
                     {
                         changed = true;
-                        toggle_autostart = Some(self.config.run_on_system_startup);
+                        toggle_autostart = Some(if self.config.run_on_system_startup {
+                            Autostart::Enabled
+                        } else {
+                            Autostart::Disabled
+                        });
                     }
 
                     ui.separator();
@@ -395,9 +379,7 @@ impl SaveGameManagerApp {
                                     "SIGN-IN NEEDED"
                                 } else {
                                     "READY TO CONNECT"
-                                },
-                                true,
-                            );
+                                }, BadgeStyle::Accent);
                         }
                     });
                     if highlight_cloud {
@@ -485,12 +467,12 @@ impl SaveGameManagerApp {
                             .unwrap_or_else(|| PathBuf::from("."))
                             .join(".ssh");
                         let existing_user = self.config.auth.github_username().to_string();
-                        let existing_pat = self.config.auth.pat_token().map(str::to_string);
+                        let existing_pat = self.config.auth.pat_token().map(Secret::new);
                         self.config.auth = match choice {
                             AuthKindChoice::ExistingSshKey => AuthMethod::ExistingSshKey {
                                 private_key_path: ssh_dir.join("id_ed25519"),
                                 public_key_path: Some(ssh_dir.join("id_ed25519.pub")),
-                                passphrase: String::new(),
+                                passphrase: Secret::default(),
                                 github_username: existing_user,
                                 pat_for_api: existing_pat,
                             },
@@ -499,7 +481,7 @@ impl SaveGameManagerApp {
                                 AuthMethod::NewSshKey {
                                     public_key_path: public_key_path_for(&priv_path),
                                     private_key_path: priv_path,
-                                    passphrase: String::new(),
+                                    passphrase: Secret::default(),
                                     github_username: existing_user,
                                     pat_for_api: existing_pat,
                                     key_generated: false,
@@ -519,8 +501,8 @@ impl SaveGameManagerApp {
                     let pub_preview_snapshot = self.ssh_pub_key_preview.clone();
                     let detected_keys = detect_existing_ssh_keys();
                     let mut generated_ok: Option<String> = None;
-                    let mut upload_key_request: Option<(String, String)> = None;
-                    let mut verify_token_request: Option<String> = None;
+                    let mut upload_key_request: Option<(Secret, String)> = None;
+                    let mut verify_token_request: Option<Secret> = None;
                     let mut copied_pub_key = false;
 
                     pub(super) fn render_ssh_key_preview(
@@ -634,7 +616,7 @@ impl SaveGameManagerApp {
                                         refresh_ssh = true;
                                     }
                                     if key_missing {
-                                        render_badge(ui, pal, "MISSING KEY", true);
+                                        render_badge(ui, pal, "MISSING KEY", BadgeStyle::Accent);
                                     }
                                 });
                             });
@@ -654,7 +636,7 @@ impl SaveGameManagerApp {
                                         )
                                         .color(pal.text_3),
                                     );
-                                    let mut pat_buf = pat_for_api.clone().unwrap_or_default();
+                                    let mut pat_buf = pat_for_api.as_ref().map(|pat| pat.expose().to_string()).unwrap_or_default();
                                     ui.horizontal(|ui| {
                                         ui.label("Optional PAT:");
                                         if ui
@@ -668,7 +650,7 @@ impl SaveGameManagerApp {
                                             *pat_for_api = if pat_buf.is_empty() {
                                                 None
                                             } else {
-                                                Some(pat_buf)
+                                                Some(Secret::new(pat_buf))
                                             };
                                             changed = true;
                                         }
@@ -734,7 +716,7 @@ impl SaveGameManagerApp {
                                         ui.label("Passphrase (optional):");
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(passphrase)
+                                                egui::TextEdit::singleline(passphrase.expose_mut())
                                                     .password(true)
                                                     .desired_width(ui.available_width().max(180.0)),
                                             )
@@ -743,7 +725,7 @@ impl SaveGameManagerApp {
                                             changed = true;
                                         }
                                     });
-                                    let mut pat_buf = pat_for_api.clone().unwrap_or_default();
+                                    let mut pat_buf = pat_for_api.as_ref().map(|pat| pat.expose().to_string()).unwrap_or_default();
                                     ui.horizontal(|ui| {
                                         ui.label("Optional PAT (to upload key & create repo):");
                                         if ui
@@ -757,7 +739,7 @@ impl SaveGameManagerApp {
                                             *pat_for_api = if pat_buf.is_empty() {
                                                 None
                                             } else {
-                                                Some(pat_buf)
+                                                Some(Secret::new(pat_buf))
                                             };
                                             changed = true;
                                         }
@@ -776,7 +758,7 @@ impl SaveGameManagerApp {
                                         )
                                         .clicked()
                                         {
-                                            match generate_ssh_keypair(&priv_clone, &pass_clone) {
+                                            match generate_ssh_keypair(&priv_clone, pass_clone.expose()) {
                                                 Ok(pub_key) => {
                                                     *key_generated = true;
                                                     generated_ok = Some(pub_key);
@@ -788,12 +770,12 @@ impl SaveGameManagerApp {
                                             }
                                         }
                                         if *key_generated || priv_clone.is_file() {
-                                            render_badge(ui, pal, "Key Ready", true);
+                                            render_badge(ui, pal, "Key Ready", BadgeStyle::Accent);
                                         } else if new_key_missing {
-                                            render_badge(ui, pal, "KEY NEEDED", true);
+                                            render_badge(ui, pal, "KEY NEEDED", BadgeStyle::Accent);
                                         }
                                         if let Some(tok) =
-                                            pat_clone.as_deref().filter(|s| !s.trim().is_empty())
+                                            pat_clone.as_ref().filter(|pat| !pat.is_blank())
                                             && !pub_preview_snapshot.is_empty()
                                             && ui
                                                 .add_enabled(
@@ -803,7 +785,7 @@ impl SaveGameManagerApp {
                                                 .clicked()
                                         {
                                             upload_key_request =
-                                                Some((tok.to_string(), pub_preview_snapshot.clone()));
+                                                Some((tok.clone(), pub_preview_snapshot.clone()));
                                         }
                                     });
                                 },
@@ -839,7 +821,7 @@ impl SaveGameManagerApp {
                                 missing_github_creds,
                                 &mut changed,
                             );
-                            let pat_missing = missing_github_creds && token.trim().is_empty();
+                            let pat_missing = missing_github_creds && token.is_blank();
                             sign_in_field_frame(pal, highlight_cloud, pat_missing).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
@@ -847,7 +829,7 @@ impl SaveGameManagerApp {
                                     let reserve = if pat_missing { 330.0 } else { 230.0 };
                                     if ui
                                         .add(
-                                            egui::TextEdit::singleline(token)
+                                            egui::TextEdit::singleline(token.expose_mut())
                                                 .password(true)
                                                 .desired_width((ui.available_width() - reserve).max(180.0)),
                                         )
@@ -867,7 +849,7 @@ impl SaveGameManagerApp {
                                         verify_token_request = Some(tok_clone);
                                     }
                                     if pat_missing {
-                                        render_badge(ui, pal, "REQUIRED", true);
+                                        render_badge(ui, pal, "REQUIRED", BadgeStyle::Accent);
                                     }
                                 });
                             });
@@ -934,10 +916,10 @@ impl SaveGameManagerApp {
         if refresh_ssh {
             self.refresh_ssh_preview();
         }
-        if let Some(enable) = toggle_autostart {
-            match set_system_autostart(enable) {
+        if let Some(autostart) = toggle_autostart {
+            match set_system_autostart(autostart) {
                 Ok(path) => {
-                    let msg = if enable {
+                    let msg = if autostart == Autostart::Enabled {
                         format!("Enabled startup launch entry at {}", path.display())
                     } else {
                         format!("Disabled startup launch entry ({})", path.display())
@@ -945,7 +927,7 @@ impl SaveGameManagerApp {
                     self.set_status(msg, false);
                 }
                 Err(err) => {
-                    self.config.run_on_system_startup = !enable;
+                    self.config.run_on_system_startup = autostart == Autostart::Disabled;
                     self.persist_config();
                     self.set_status(format!("Failed to update system startup setting: {err}"), true);
                 }
@@ -966,7 +948,7 @@ impl SaveGameManagerApp {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong("RetroArch Launcher & Default KBM Override Template");
-                render_badge(ui, pal, "NEW GAMES", false);
+                render_badge(ui, pal, "NEW GAMES", BadgeStyle::Subtle);
             });
             ui.small(
                 egui::RichText::new(
@@ -1141,6 +1123,7 @@ impl SaveGameManagerApp {
             );
         });
 
+
         ui.add_space(8.0);
         glass_frame_1(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1175,7 +1158,7 @@ impl SaveGameManagerApp {
             ui.horizontal_wrapped(|ui| {
                 match &self.db {
                     Some(db) => {
-                        render_badge(ui, pal, &format!("{} GAMES KNOWN", db.len()), true);
+                        render_badge(ui, pal, &format!("{} GAMES KNOWN", db.len()), BadgeStyle::Accent);
                         if let Some(t) = db.meta.fetched_at {
                             ui.small(
                                 egui::RichText::new(format!("database from {}", t.format("%Y-%m-%d")))
@@ -1184,7 +1167,7 @@ impl SaveGameManagerApp {
                         }
                     }
                     None => {
-                        render_badge(ui, pal, "DATABASE NOT LOADED", false);
+                        render_badge(ui, pal, "DATABASE NOT LOADED", BadgeStyle::Subtle);
                         ui.small(
                             egui::RichText::new("Steam Cloud folders, smart scan and learn-while-playing still work.")
                                 .color(pal.text_3),
@@ -1215,12 +1198,80 @@ impl SaveGameManagerApp {
                     .collect();
                 *changed = true;
             }
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new("Launcher folders")
-                .id_salt("launcher_folders")
-                .show(ui, |ui| {
-                    self.render_libraries_section(ui, pal);
-                });
         });
     }
+}
+
+/// "3 tracked · 2 of 3 folders found", or why there is nothing to show.
+fn store_summary(library: &ProviderLibraryConfig, tracked: usize, platform: Platform) -> String {
+    let found = library.library_paths.iter().filter(|p| p.exists()).count();
+    let folders = if library.library_paths.is_empty() {
+        match library.provider {
+            Provider::Rockstar | Provider::BattleNet | Provider::Humble if platform != Platform::Windows => {
+                "looked for inside Wine prefixes (Lutris, Bottles, Heroic, Faugus, ~/Games)".to_string()
+            }
+            _ => "no folders".to_string(),
+        }
+    } else if found == 0 {
+        "not found on this PC".to_string()
+    } else {
+        format!("{found} of {} folders found", library.library_paths.len())
+    };
+    match (library.enabled, tracked) {
+        (_, 0) => folders,
+        (true, _) => format!("{tracked} tracked · {folders}"),
+        (false, _) => format!("{tracked} paused · {folders}"),
+    }
+}
+
+/// The folders one store is looked for in. Returns whether the user changed them.
+fn render_library_folders(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    library: &mut ProviderLibraryConfig,
+    platform: Platform,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.button("Add Library Folder...").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            && !library.library_paths.contains(&dir)
+        {
+            library.library_paths.push(dir);
+            changed = true;
+        }
+        if ui.button("Reset to Platform Defaults").clicked() {
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            library.library_paths = default_library_paths(library.provider, platform, &home);
+            changed = true;
+        }
+    });
+    let mut remove_idx = None;
+    for (idx, path) in library.library_paths.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let exists = path.exists();
+            render_badge(
+                ui,
+                pal,
+                if exists { "FOUND" } else { "MISSING" },
+                if exists { BadgeStyle::Accent } else { BadgeStyle::Subtle },
+            );
+            let mut path_str = path.display().to_string();
+            if ui
+                .add(egui::TextEdit::singleline(&mut path_str).desired_width((ui.available_width() - 90.0).max(180.0)))
+                .changed()
+            {
+                *path = PathBuf::from(path_str);
+                changed = true;
+            }
+            if ui.button("Remove").clicked() {
+                remove_idx = Some(idx);
+            }
+        });
+    }
+    if let Some(i) = remove_idx {
+        library.library_paths.remove(i);
+        changed = true;
+    }
+    changed
 }

@@ -58,12 +58,12 @@ impl SaveGameManagerApp {
     /// Bring saves over from a Ludusavi backup folder.
     fn render_import_ludusavi_card(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let mut pick = false;
-        let mut import: Option<(PathBuf, String)> = None;
+        let mut import: Option<(PathBuf, GameId)> = None;
         glass_frame_1(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Move over from Ludusavi");
-                render_badge(ui, pal, "BACKUP FOLDER", false);
+                render_badge(ui, pal, "BACKUP FOLDER", BadgeStyle::Subtle);
             });
             ui.small(
                 egui::RichText::new(
@@ -102,9 +102,9 @@ impl SaveGameManagerApp {
                                 .config
                                 .games
                                 .iter()
-                                .find(|g| &g.id == id)
+                                .find(|g| g.id == id)
                                 .map(|g| format!("{} ({})", g.name, g.provider.display_name()))
-                                .unwrap_or_else(|| id.clone());
+                                .unwrap_or_else(|| id.to_string());
                             if ui
                                 .add_enabled(!self.busy, egui::Button::new("Import").small())
                                 .on_hover_text(format!("Into {name}"))
@@ -137,7 +137,7 @@ impl SaveGameManagerApp {
         glass_frame_1(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                render_badge(ui, pal, "SYSTEM RESET RECOVERY", true);
+                render_badge(ui, pal, "SYSTEM RESET RECOVERY", BadgeStyle::Accent);
                 ui.heading("Re-instate Full Structure from Save Repository");
             });
             ui.label(
@@ -208,7 +208,7 @@ impl SaveGameManagerApp {
             ui.set_min_height(min_inner_h);
             let card_start_y = ui.cursor().top();
             ui.horizontal_wrapped(|ui| {
-                render_badge(ui, pal, "SHARED REPO", false);
+                render_badge(ui, pal, "SHARED REPO", BadgeStyle::Subtle);
                 ui.heading("Import Game States from Another Accessible Repository");
             });
             ui.label(
@@ -282,7 +282,7 @@ impl SaveGameManagerApp {
                     let selected_summary = self
                         .import_state
                         .ext_selected_game_id
-                        .as_deref()
+                        .as_ref()
                         .and_then(|id| inspection.games.iter().find(|g| g.id == id))
                         .map(format_repo_entry_summary)
                         .unwrap_or_else(|| "Select a game...".to_string());
@@ -502,7 +502,7 @@ impl SaveGameManagerApp {
                                                 .color(pal.text_3),
                                         );
                                         if let Some(lbl) = &c.label {
-                                            render_badge(ui, pal, lbl, true);
+                                            render_badge(ui, pal, lbl, BadgeStyle::Accent);
                                         }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -551,7 +551,7 @@ impl SaveGameManagerApp {
                 ui.set_min_height(h);
             }
             ui.horizontal_wrapped(|ui| {
-                render_badge(ui, pal, "ONLINE SAVE", true);
+                render_badge(ui, pal, "ONLINE SAVE", BadgeStyle::Accent);
                 ui.heading("Import Save Game from Online Sources");
             });
             ui.label(
@@ -587,7 +587,7 @@ impl SaveGameManagerApp {
                 let existing_text = self
                     .import_state
                     .online_target_existing_id
-                    .as_deref()
+                    .as_ref()
                     .and_then(|id| self.config.games.iter().find(|g| g.id == id))
                     .map(|g| format!("[{}] {}", g.provider.display_name(), g.name))
                     .unwrap_or_else(|| "Create New Game Entry".to_string());

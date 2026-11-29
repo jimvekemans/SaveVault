@@ -361,17 +361,25 @@ fn wine_source_stamp(prefix: &Path) -> String {
         .join(",")
 }
 
-/// Brings the staging folder up to date with the real registry. With `only_if_cheap`, work is
-/// done only where a change can be noticed without reading the registry (Wine prefixes); the
-/// full export always runs right before a snapshot. Returns true when the export changed.
-pub fn refresh_export(game: &GameEntry, only_if_cheap: bool) -> Result<bool> {
+/// How much work a registry export may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportEffort {
+    /// Only where a change shows without reading the registry (a Wine prefix's files).
+    OnlyIfCheap,
+    /// Always export; runs right before a snapshot.
+    Full,
+}
+
+/// Brings the staging folder up to date with the real registry. Returns true when the export
+/// changed.
+pub fn refresh_export(game: &GameEntry, effort: ExportEffort) -> Result<bool> {
     if !is_active(game) {
         return Ok(false);
     }
-    refresh_export_in(game, &staging_dir(game), only_if_cheap)
+    refresh_export_in(game, &staging_dir(game), effort)
 }
 
-fn refresh_export_in(game: &GameEntry, staging: &Path, only_if_cheap: bool) -> Result<bool> {
+fn refresh_export_in(game: &GameEntry, staging: &Path, effort: ExportEffort) -> Result<bool> {
     if let Some(prefix) = wine_prefix(game) {
         // Kept outside the staging folder so it never becomes part of a snapshot.
         let stamp_file = staging.with_extension("stamp");
@@ -386,7 +394,7 @@ fn refresh_export_in(game: &GameEntry, staging: &Path, only_if_cheap: bool) -> R
         fs::write(&stamp_file, stamp)?;
         return Ok(changed);
     }
-    if only_if_cheap {
+    if effort == ExportEffort::OnlyIfCheap {
         return Ok(false);
     }
     export_from_windows(game, staging)
@@ -473,13 +481,13 @@ mod tests {
         let staging = tmp.path().join("staging");
         assert!(is_active(&game));
 
-        assert!(refresh_export_in(&game, &staging, false).unwrap());
+        assert!(refresh_export_in(&game, &staging, ExportEffort::Full).unwrap());
         let exported = fs::read_to_string(staging.join("user.reg.sections")).unwrap();
         assert!(exported.contains("\"Progress\"=dword:00000007"));
         assert!(exported.contains("[Software\\\\Vendor\\\\Game\\\\Slots]"), "sub-keys are included");
         assert!(!exported.contains("OtherVendor") && !exported.contains("GameTwo"));
         // Nothing changed in the prefix: the next look costs no work and reports no change.
-        assert!(!refresh_export_in(&game, &staging, true).unwrap());
+        assert!(!refresh_export_in(&game, &staging, ExportEffort::OnlyIfCheap).unwrap());
 
         // The game then overwrites its progress and drops a slot, and some other program
         // changes its own key.

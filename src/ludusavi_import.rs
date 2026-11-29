@@ -10,6 +10,7 @@
 //! Importing never deletes anything: files from the backup are laid over the game's current
 //! save folders after a safety zip of what is there now.
 
+use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
 use crate::safety::create_safety_backup;
 use anyhow::{Context, Result, bail};
@@ -308,7 +309,7 @@ pub struct ImportOutcome {
 
 /// Lays the newest state of a Ludusavi backup over the save folders of tracked game `game_id`.
 /// Existing files are zipped first; nothing is deleted. Take a snapshot afterwards to record it.
-pub fn import_into_game(config: &AppConfig, game_dir: &Path, game_id: &str) -> Result<ImportOutcome> {
+pub fn import_into_game(config: &AppConfig, game_dir: &Path, game_id: &GameId) -> Result<ImportOutcome> {
     let target = config
         .games
         .iter()
@@ -413,7 +414,7 @@ mod tests {
             cfg.games.push(game_with_saves(&saves));
 
             // "X:/file1.txt" has no folder in common with the save dir: nothing is guessed.
-            let none = import_into_game(&cfg, &fixtures().join(fixture), "other:game1");
+            let none = import_into_game(&cfg, &fixtures().join(fixture), &GameId::new("other:game1"));
             assert!(none.is_err(), "{fixture}: files outside every tracked folder are not imported");
             assert!(!saves.join("file1.txt").exists());
         }
@@ -497,7 +498,7 @@ backups:
         assert_eq!(plan.matched.len(), 3);
         assert_eq!(plan.unmatched, ["C:/Users/alice/Documents/Elsewhere/notes.txt"]);
 
-        let outcome = import_into_game(&cfg, &backup, "other:game1").unwrap();
+        let outcome = import_into_game(&cfg, &backup, &GameId::new("other:game1")).unwrap();
         assert_eq!(outcome.restored, 3);
         assert_eq!(fs::read(saves.join("slot1.sav")).unwrap(), b"newer!", "differential wins");
         assert_eq!(fs::read(saves.join("slot2.sav")).unwrap(), b"two", "inherited from the full backup");
@@ -524,7 +525,7 @@ backups:
             b"x",
         )
         .unwrap();
-        assert!(import_into_game(&cfg, &backup, "other:game1").is_err());
+        assert!(import_into_game(&cfg, &backup, &GameId::new("other:game1")).is_err());
         assert_eq!(fs::read(saves.join("slot1.sav")).unwrap(), b"local");
         assert!(!saves.join("slot2.sav").exists());
 

@@ -290,9 +290,17 @@ pub fn outline_orange_button(
     ui.add_enabled(enabled, btn)
 }
 
-/// Renders a semi-rectangular pill badge (accent orange or subtle glass).
-pub fn render_badge(ui: &mut egui::Ui, pal: &JizihubPalette, text: &str, is_accent: bool) {
-    let (fill, border, fg) = if is_accent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeStyle {
+    /// Accent orange.
+    Accent,
+    /// Subtle glass.
+    Subtle,
+}
+
+/// Renders a semi-rectangular pill badge.
+pub fn render_badge(ui: &mut egui::Ui, pal: &JizihubPalette, text: &str, style: BadgeStyle) {
+    let (fill, border, fg) = if style == BadgeStyle::Accent {
         (pal.accent_soft, pal.accent_border, pal.accent_text)
     } else {
         (pal.glass_1, pal.border_strong, pal.text_2)

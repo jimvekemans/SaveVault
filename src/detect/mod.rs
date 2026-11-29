@@ -15,9 +15,10 @@ pub mod heuristics;
 pub mod mods;
 pub mod template;
 
+use crate::models::GameId;
 use crate::chunker::normalize_rel_path;
 use crate::models::{
-    AppConfig, DetectionInfo, DetectionSource, GameEntry, Platform, Provider, ProviderLibraryConfig,
+    AppConfig, DetectionInfo, DetectionSource, GameEntry, ModSource, Platform, Provider, ProviderLibraryConfig,
     RootKind, SaveRoot, SyncSelectionMode,
 };
 use crate::pattern::PathFilter;
@@ -27,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use template::{PathContext, resolve_template, tokenize_path};
+use template::{PathContext, PathView, resolve_template, tokenize_path};
 use walkdir::WalkDir;
 
 /// Confidence at or above which a detected location is trusted without review.
@@ -170,9 +171,9 @@ fn store_matches(constraint: Option<&str>, provider: Provider) -> bool {
     }
 }
 
-/// Which interpretations (`windows_mode`) of a database path apply to this game.
-fn applicable_modes(file: &DbFile, provider: Provider, ctx: &PathContext) -> Vec<bool> {
-    let mut modes = Vec::new();
+/// Which readings of a database path apply to this game.
+fn applicable_views(file: &DbFile, provider: Provider, ctx: &PathContext) -> Vec<PathView> {
+    let mut views = Vec::new();
     let windows_ok = ctx.has_windows_view();
     let native_os = match ctx.host {
         Platform::Linux => Some("linux"),
@@ -181,29 +182,29 @@ fn applicable_modes(file: &DbFile, provider: Provider, ctx: &PathContext) -> Vec
     };
     let mut consider = |os: Option<&str>| match os {
         None => {
-            if windows_ok && !modes.contains(&true) {
-                modes.push(true);
+            if windows_ok && !views.contains(&PathView::Windows) {
+                views.push(PathView::Windows);
             }
-            if native_os.is_some() && !modes.contains(&false) {
-                modes.push(false);
+            if native_os.is_some() && !views.contains(&PathView::Native) {
+                views.push(PathView::Native);
             }
         }
         Some("windows") => {
-            if windows_ok && !modes.contains(&true) {
-                modes.push(true);
+            if windows_ok && !views.contains(&PathView::Windows) {
+                views.push(PathView::Windows);
             }
         }
         Some("dos") => {
-            if !modes.contains(&false) {
-                modes.push(false);
+            if !views.contains(&PathView::Native) {
+                views.push(PathView::Native);
             }
-            if windows_ok && !modes.contains(&true) {
-                modes.push(true);
+            if windows_ok && !views.contains(&PathView::Windows) {
+                views.push(PathView::Windows);
             }
         }
         Some(os) => {
-            if native_os == Some(os) && !modes.contains(&false) {
-                modes.push(false);
+            if native_os == Some(os) && !views.contains(&PathView::Native) {
+                views.push(PathView::Native);
             }
         }
     };
@@ -216,15 +217,15 @@ fn applicable_modes(file: &DbFile, provider: Provider, ctx: &PathContext) -> Vec
             }
         }
     }
-    modes
+    views
 }
 
 fn roots_from_db(entry: &DbGame, game: &GameEntry, ctx: &PathContext) -> (Vec<DetectedRoot>, Vec<DetectedRoot>) {
     // (path, kind) -> (includes, track_everything, template)
     let mut grouped: BTreeMap<(PathBuf, RootKind), (Vec<String>, bool, String)> = BTreeMap::new();
     for file in &entry.files {
-        for windows_mode in applicable_modes(file, game.provider, ctx) {
-            for resolved in resolve_template(&file.path, ctx, windows_mode) {
+        for view in applicable_views(file, game.provider, ctx) {
+            for resolved in resolve_template(&file.path, ctx, view) {
                 let kind = if file.save { RootKind::Saves } else { RootKind::Config };
                 let slot = grouped
                     .entry((resolved.root.clone(), kind))
@@ -386,115 +387,146 @@ fn detect_game_files(game: &GameEntry, db: Option<&SaveDb>, secondary: Option<&S
 
     // 1. Database, with real files on disk.
     if db_saves.iter().any(|r| r.stats.files > 0) {
-        let title = db_entry.map(|e| e.title.clone());
-        let found: Vec<DetectedRoot> = db_saves.into_iter().filter(|r| r.stats.files > 0).collect();
-        return Detection {
-            info: DetectionInfo {
-                source: DetectionSource::Database,
-                confidence: 97,
-                reason: format!(
-                    "Matched \"{}\" in the save location database.",
-                    title.clone().unwrap_or_else(|| game.name.clone())
-                ),
-                database_title: title,
-            },
-            saves: found,
-            configs: db_configs.into_iter().filter(|r| r.stats.files > 0).collect(),
-            mod_sources,
-            alternatives: Vec::new(),
-            registry_keys: Vec::new(),
-        };
+        return prepare_database_detection(game, db_entry, db_saves, db_configs, mod_sources);
     }
 
     // 2. Steam Cloud folder with files.
     if let Some(cloud) = steam_cloud_root(game, &ctx) {
-        return Detection {
-            info: DetectionInfo {
-                source: DetectionSource::SteamCloud,
-                confidence: 85,
-                reason: "Found this game's Steam Cloud save folder.".to_string(),
-                database_title: db_entry.map(|e| e.title.clone()),
-            },
-            saves: vec![cloud],
-            configs: Vec::new(),
-            mod_sources,
-            alternatives: Vec::new(),
-            registry_keys: Vec::new(),
-        };
+        return prepare_steam_cloud_detection(cloud, db_entry, mod_sources);
     }
 
     // 3. Smart scan.
     let guesses = heuristics::guess_save_dirs(game, &ctx);
-    if let Some(best) = guesses.first().filter(|c| c.score >= AUTO_ENABLE_CONFIDENCE) {
-        let stats = measure_root(&best.path, &[], &[]);
-        return Detection {
-            info: DetectionInfo {
-                source: DetectionSource::Heuristic,
-                confidence: best.score,
-                reason: format!("Smart scan: {}.", best.reason),
-                database_title: None,
-            },
-            saves: vec![DetectedRoot {
-                kind: RootKind::Saves,
-                id_hint: None,
-                label_hint: None,
-                template: tokenize_path(&best.path, &ctx),
-                path: best.path.clone(),
-                include: Vec::new(),
-                exclude: Vec::new(),
-                stats,
-            }],
-            configs: Vec::new(),
-            mod_sources,
-            alternatives: guesses.into_iter().skip(1).take(4).collect(),
-            registry_keys: Vec::new(),
-        };
+    if guesses.first().is_some_and(|c| c.score >= AUTO_ENABLE_CONFIDENCE) {
+        return prepare_guess_detection(guesses, GuessCertainty::SmartScan, &ctx, mod_sources);
     }
 
     // 4. Database knows the location but the game has not written saves yet.
     if let Some(expected) = db_saves.into_iter().next() {
-        return Detection {
-            info: DetectionInfo {
-                source: DetectionSource::Database,
-                confidence: 70,
-                reason: "Save location is known; no saves have been written yet.".to_string(),
-                database_title: db_entry.map(|e| e.title.clone()),
-            },
-            saves: vec![expected],
-            configs: Vec::new(),
-            mod_sources,
-            alternatives: guesses.into_iter().take(4).collect(),
-            registry_keys: Vec::new(),
-        };
+        return prepare_expected_detection(expected, guesses, db_entry, mod_sources);
     }
 
     // 5. A weak guess the user should confirm.
-    if let Some(best) = guesses.first() {
-        let stats = measure_root(&best.path, &[], &[]);
-        return Detection {
-            info: DetectionInfo {
-                source: DetectionSource::Heuristic,
-                confidence: best.score,
-                reason: format!("Best guess, please check: {}.", best.reason),
-                database_title: None,
-            },
-            saves: vec![DetectedRoot {
-                kind: RootKind::Saves,
-                id_hint: None,
-                label_hint: None,
-                template: tokenize_path(&best.path, &ctx),
-                path: best.path.clone(),
-                include: Vec::new(),
-                exclude: Vec::new(),
-                stats,
-            }],
-            configs: Vec::new(),
-            mod_sources,
-            alternatives: guesses.into_iter().skip(1).take(4).collect(),
-            registry_keys: Vec::new(),
-        };
+    if !guesses.is_empty() {
+        return prepare_guess_detection(guesses, GuessCertainty::BestGuess, &ctx, mod_sources);
     }
 
+    prepare_empty_detection(db_entry, mod_sources)
+}
+
+fn prepare_database_detection(
+    game: &GameEntry,
+    db_entry: Option<&DbGame>,
+    db_saves: Vec<DetectedRoot>,
+    db_configs: Vec<DetectedRoot>,
+    mod_sources: Vec<ModSource>,
+) -> Detection {
+    let title = db_entry.map(|e| e.title.clone());
+    let found: Vec<DetectedRoot> = db_saves.into_iter().filter(|r| r.stats.files > 0).collect();
+    Detection {
+        info: DetectionInfo {
+            source: DetectionSource::Database,
+            confidence: 97,
+            reason: format!(
+                "Matched \"{}\" in the save location database.",
+                title.clone().unwrap_or_else(|| game.name.clone())
+            ),
+            database_title: title,
+        },
+        saves: found,
+        configs: db_configs.into_iter().filter(|r| r.stats.files > 0).collect(),
+        mod_sources,
+        alternatives: Vec::new(),
+        registry_keys: Vec::new(),
+    }
+}
+
+fn prepare_steam_cloud_detection(
+    cloud: DetectedRoot,
+    db_entry: Option<&DbGame>,
+    mod_sources: Vec<ModSource>,
+) -> Detection {
+    Detection {
+        info: DetectionInfo {
+            source: DetectionSource::SteamCloud,
+            confidence: 85,
+            reason: "Found this game's Steam Cloud save folder.".to_string(),
+            database_title: db_entry.map(|e| e.title.clone()),
+        },
+        saves: vec![cloud],
+        configs: Vec::new(),
+        mod_sources,
+        alternatives: Vec::new(),
+        registry_keys: Vec::new(),
+    }
+}
+
+/// How sure the smart scan is about its best candidate; only changes the wording.
+#[derive(Debug, Clone, Copy)]
+enum GuessCertainty {
+    SmartScan,
+    BestGuess,
+}
+
+/// Picks the first of `guesses` (which must not be empty); the next four become alternatives.
+fn prepare_guess_detection(
+    guesses: Vec<heuristics::Candidate>,
+    certainty: GuessCertainty,
+    ctx: &PathContext,
+    mod_sources: Vec<ModSource>,
+) -> Detection {
+    let best = &guesses[0];
+    let stats = measure_root(&best.path, &[], &[]);
+    let reason = match certainty {
+        GuessCertainty::SmartScan => format!("Smart scan: {}.", best.reason),
+        GuessCertainty::BestGuess => format!("Best guess, please check: {}.", best.reason),
+    };
+    Detection {
+        info: DetectionInfo {
+            source: DetectionSource::Heuristic,
+            confidence: best.score,
+            reason,
+            database_title: None,
+        },
+        saves: vec![DetectedRoot {
+            kind: RootKind::Saves,
+            id_hint: None,
+            label_hint: None,
+            template: tokenize_path(&best.path, ctx),
+            path: best.path.clone(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            stats,
+        }],
+        configs: Vec::new(),
+        mod_sources,
+        alternatives: guesses.into_iter().skip(1).take(4).collect(),
+        registry_keys: Vec::new(),
+    }
+}
+
+fn prepare_expected_detection(
+    expected: DetectedRoot,
+    guesses: Vec<heuristics::Candidate>,
+    db_entry: Option<&DbGame>,
+    mod_sources: Vec<ModSource>,
+) -> Detection {
+    Detection {
+        info: DetectionInfo {
+            source: DetectionSource::Database,
+            confidence: 70,
+            reason: "Save location is known; no saves have been written yet.".to_string(),
+            database_title: db_entry.map(|e| e.title.clone()),
+        },
+        saves: vec![expected],
+        configs: Vec::new(),
+        mod_sources,
+        alternatives: guesses.into_iter().take(4).collect(),
+        registry_keys: Vec::new(),
+    }
+}
+
+fn prepare_empty_detection(db_entry: Option<&DbGame>, mod_sources: Vec<ModSource>) -> Detection {
     Detection {
         info: DetectionInfo {
             source: DetectionSource::Heuristic,
@@ -523,9 +555,16 @@ fn unique_root_id(existing: &[SaveRoot], base: &str) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
+/// Whether settings folders found by detection are tracked from the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigRoots {
+    Track,
+    Skip,
+}
+
 /// Writes a detection into a game entry: primary save folder, extra save folders, optional
 /// settings folders, and mod sources. Locations the user set by hand are left alone.
-pub fn apply_detection(game: &mut GameEntry, det: &Detection, include_config: bool) {
+pub fn apply_detection(game: &mut GameEntry, det: &Detection, config_roots: ConfigRoots) {
     let manual = game
         .detection
         .as_ref()
@@ -617,7 +656,7 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, include_config: bo
             path: cfg.path.clone(),
             include: cfg.include.clone(),
             exclude: cfg.exclude.clone(),
-            enabled: previously_enabled.get(&cfg.path).copied().unwrap_or(include_config),
+            enabled: previously_enabled.get(&cfg.path).copied().unwrap_or(config_roots == ConfigRoots::Track),
             // Graphics / key binding settings normally belong to the machine, not the character.
             shared_across_profiles: true,
             template: cfg.template.clone(),
@@ -651,14 +690,14 @@ pub fn detection_differs(game: &GameEntry, det: &Detection) -> bool {
 pub fn scan_installed_games(
     libraries: &[ProviderLibraryConfig],
     db: Option<&SaveDb>,
-    include_config: bool,
+    config_roots: ConfigRoots,
 ) -> Vec<(GameEntry, Detection)> {
     scan_provider_libraries(libraries)
         .into_iter()
         .map(|mut game| {
             let legacy_dir = std::mem::take(&mut game.save_dir);
             let det = detect_game(&game, db);
-            apply_detection(&mut game, &det, include_config);
+            apply_detection(&mut game, &det, config_roots);
             if !det.has_location() {
                 // Keep the launcher-level guess only when it really exists.
                 if legacy_dir.is_dir() && game.install_dir.as_deref() != Some(legacy_dir.as_path()) {
@@ -681,18 +720,19 @@ pub fn scan_installed_games(
 #[derive(Debug, Clone, Default)]
 pub struct ScanSummary {
     pub installed: usize,
-    pub added: Vec<String>,
+    pub added: Vec<GameId>,
     /// Games that were waiting for a location (cloud placeholders, not-yet-played) and now have one.
-    pub located: Vec<String>,
+    pub located: Vec<GameId>,
     /// Better locations for games that are already tracked (applied only on request).
-    pub suggestions: HashMap<String, Detection>,
-    pub needs_review: Vec<String>,
+    pub suggestions: HashMap<GameId, Detection>,
+    pub needs_review: Vec<GameId>,
     /// Installed games that were found but not added (automatic tracking is off).
     pub untracked: Vec<GameEntry>,
 }
 
 /// Merges scan results into the configuration without overriding the user's choices.
 pub fn merge_scan_results(config: &mut AppConfig, scanned: Vec<(GameEntry, Detection)>) -> ScanSummary {
+    let config_roots = config.config_roots();
     let mut summary = ScanSummary {
         installed: scanned.len(),
         ..Default::default()
@@ -753,7 +793,7 @@ pub fn merge_scan_results(config: &mut AppConfig, scanned: Vec<(GameEntry, Detec
                         existing.mod_sources = det.mod_sources.clone();
                     }
                 } else {
-                    apply_detection(existing, &det, config.include_config_roots);
+                    apply_detection(existing, &det, config_roots);
                 }
                 for root in &mut existing.extra_roots {
                     if root.path.as_os_str().is_empty()

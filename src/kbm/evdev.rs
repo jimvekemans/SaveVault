@@ -292,15 +292,23 @@ fn classify(ev_bits: &[u8], rel_bits: &[u8], key_bits: &[u8]) -> Option<SourceKi
     is_mouse.then_some(SourceKind::Mouse)
 }
 
-/// Opens the input devices the bridge translates: mice always, keyboards only when the active
-/// profile opted into keyboard capture. Devices that can type are never opened otherwise.
-pub fn scan_input_devices(include_keyboards: bool) -> Vec<(PathBuf, EvdevSource)> {
+/// Whether keyboards are opened alongside mice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyboards {
+    /// The active profile opted into key combos.
+    Open,
+    Skip,
+}
+
+/// Opens the input devices the bridge translates: mice always, keyboards only with
+/// `Keyboards::Open`. Devices that can type are never opened otherwise.
+pub fn scan_input_devices(keyboards: Keyboards) -> Vec<(PathBuf, EvdevSource)> {
     let mut out = Vec::new();
     for path in event_nodes() {
         // Decide from sysfs first so a keyboard is not even opened unless it was asked for.
         match sysfs_kind(&path) {
             Some(SourceKind::Mouse) => {}
-            Some(SourceKind::Keyboard) if include_keyboards => {}
+            Some(SourceKind::Keyboard) if keyboards == Keyboards::Open => {}
             _ => continue,
         }
         let Ok(file) = OpenOptions::new()
@@ -324,7 +332,7 @@ pub fn scan_input_devices(include_keyboards: bool) -> Vec<(PathBuf, EvdevSource)
         let Some(kind) = classify(&ev_bits, &rel_bits, &key_bits) else {
             continue;
         };
-        if kind == SourceKind::Keyboard && !include_keyboards {
+        if kind == SourceKind::Keyboard && keyboards == Keyboards::Skip {
             continue;
         }
         out.push((

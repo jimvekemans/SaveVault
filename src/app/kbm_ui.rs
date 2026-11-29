@@ -4,7 +4,8 @@
 
 use crate::kbm::keys::{KbmAction, KbmProfile, RetroArchHotkey, egui_key_to_binding_name};
 use crate::kbm::mapping::{builtin_aim_overhaul_presets, resolve_aim_overhaul_preset};
-use crate::theme::{JizihubPalette, glass_frame_2, render_badge};
+use crate::models::GameId;
+use crate::theme::{BadgeStyle, JizihubPalette, glass_frame_2, render_badge};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -15,7 +16,7 @@ pub struct KbmEditorOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KbmRebindScope {
-    Game(String),
+    Game(GameId),
     DefaultTemplate,
 }
 
@@ -200,18 +201,32 @@ fn poll_capture_for_scope(
     None
 }
 
+/// One editable binding row: what it binds and the values in its two slots.
+struct BindingRow<'a, K> {
+    id_salt: &'a str,
+    scope: &'a KbmRebindScope,
+    target: KbmRebindTarget,
+    key_id: K,
+    label: &'a str,
+    slot_values: [&'a str; 2],
+    quick_picks: &'a [&'a str],
+}
+
 fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
-    id_salt: &str,
-    scope: &KbmRebindScope,
-    target: KbmRebindTarget,
-    key_id: K,
-    label: &str,
-    slot_values: [&str; 2],
-    quick_picks: &[&str],
+    row: BindingRow<'_, K>,
     rebind: &mut Option<KbmRebindState>,
 ) -> Option<(usize, String)> {
+    let BindingRow {
+        id_salt,
+        scope,
+        target,
+        key_id,
+        label,
+        slot_values,
+        quick_picks,
+    } = row;
     let mut updated = None;
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(
@@ -222,8 +237,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
             },
         );
 
-        for slot in 0..2 {
-            let current_val = slot_values[slot];
+        for (slot, &current_val) in slot_values.iter().enumerate() {
             let is_capturing = rebind.as_ref().is_some_and(|r| {
                 r.scope == *scope && r.target == target && r.slot == slot
             });
@@ -336,9 +350,9 @@ pub fn render_kbm_profile_editor(
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.strong("Mouse Aim, DPI & Sensitivity");
-            render_badge(ui, pal, "LIVE 250 HZ", true);
+            render_badge(ui, pal, "LIVE 250 HZ", BadgeStyle::Accent);
             if profile.aiming_overhaul_enabled {
-                render_badge(ui, pal, "AIM OVERHAUL ON", true);
+                render_badge(ui, pal, "AIM OVERHAUL ON", BadgeStyle::Accent);
             }
         });
         ui.add_space(4.0);
@@ -573,13 +587,15 @@ pub fn render_kbm_profile_editor(
         if let Some((slot, val)) = render_binding_row(
             ui,
             pal,
-            id_salt,
-            &scope,
-            KbmRebindTarget::Action(action),
-            action,
-            action.label(),
-            [&s0, &s1],
-            ACTION_QUICK_PICKS,
+            BindingRow {
+                id_salt,
+                scope: &scope,
+                target: KbmRebindTarget::Action(action),
+                key_id: action,
+                label: action.label(),
+                slot_values: [&s0, &s1],
+                quick_picks: ACTION_QUICK_PICKS,
+            },
             rebind,
         ) {
             profile.set_binding(action, slot, val);
@@ -594,7 +610,7 @@ pub fn render_kbm_profile_editor(
         ui.horizontal_wrapped(|ui| {
             ui.strong("RetroArch Hotkeys");
             if profile.capture_keyboard {
-                render_badge(ui, pal, "KEY COMBOS ON", true);
+                render_badge(ui, pal, "KEY COMBOS ON", BadgeStyle::Accent);
             }
         });
         ui.small(
@@ -657,13 +673,15 @@ pub fn render_kbm_profile_editor(
             if let Some((slot, val)) = render_binding_row(
                 ui,
                 pal,
-                id_salt,
-                &scope,
-                KbmRebindTarget::Hotkey(hk),
-                hk,
-                hk.label(),
-                [&s0, &s1],
-                HOTKEY_QUICK_PICKS,
+                BindingRow {
+                    id_salt,
+                    scope: &scope,
+                    target: KbmRebindTarget::Hotkey(hk),
+                    key_id: hk,
+                    label: hk.label(),
+                    slot_values: [&s0, &s1],
+                    quick_picks: HOTKEY_QUICK_PICKS,
+                },
                 rebind,
             ) {
                 profile.set_hotkey(hk, slot, val);

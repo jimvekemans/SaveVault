@@ -90,153 +90,167 @@ fn cleanup_split_artifacts(dst_dir: &Path, file_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copies `src_file` into `dst_dir` or splits it into `.sgm_part.NNN` chunks + `.sgm_manifest.json`
-/// when it exceeds `threshold_bytes` and `split_enabled` is true.
+/// What happens to a save file larger than the policy's threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Oversized {
+    /// Split into `.sgm_part.NNN` chunks plus a `.sgm_manifest.json`.
+    Split,
+    /// Copy it whole and report a warning.
+    CopyWithWarning,
+}
+
+/// Size rules for copying one save file into the repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LargeFilePolicy {
+    pub threshold_bytes: u64,
+    /// `0` means [`DEFAULT_CHUNK_SIZE_BYTES`].
+    pub chunk_size_bytes: u64,
+    pub oversized: Oversized,
+}
+
+/// Copies `src_file` into `dst_dir` as `file_name`; a file above the threshold is split or
+/// copied with a warning, as `policy` says.
 pub fn copy_or_split_file(
     src_file: &Path,
     dst_dir: &Path,
     file_name: &str,
-    threshold_bytes: u64,
-    chunk_size_bytes: u64,
-    split_enabled: bool,
+    policy: LargeFilePolicy,
 ) -> Result<Option<LargeFileWarning>> {
     fs::create_dir_all(dst_dir)
         .with_context(|| format!("Failed to create destination directory {}", dst_dir.display()))?;
+    let total_size = fs::metadata(src_file)
+        .with_context(|| format!("Failed to stat source save file {}", src_file.display()))?
+        .len();
 
-    let meta = fs::metadata(src_file)
-        .with_context(|| format!("Failed to stat source save file {}", src_file.display()))?;
-    let total_size = meta.len();
-    let effective_chunk_size = if chunk_size_bytes == 0 {
-        DEFAULT_CHUNK_SIZE_BYTES
-    } else {
-        chunk_size_bytes
-    };
-
-    if total_size > threshold_bytes {
-        let size_mb = total_size as f64 / (1024.0 * 1024.0);
-        let threshold_mb = threshold_bytes as f64 / (1024.0 * 1024.0);
-        let lfs_note = if total_size >= GITHUB_LFS_MAX_FILE_BYTES {
-            " (exceeds GitHub LFS 2 GB single-file limit)"
-        } else {
-            ""
-        };
-
-        if split_enabled {
-            let raw_dst = dst_dir.join(file_name);
-            if raw_dst.exists() {
-                fs::remove_file(&raw_dst)?;
-            }
-            cleanup_split_artifacts(dst_dir, file_name)?;
-
-            let file = File::open(src_file)
-                .with_context(|| format!("Failed to open {} for splitting", src_file.display()))?;
-            let mut reader = BufReader::new(file);
-            let mut full_hasher = Sha256::new();
-            let mut buf = [0u8; STREAM_BUF_SIZE];
-            let mut chunks = Vec::new();
-            let mut chunk_index = 0usize;
-
-            loop {
-                let part_name = format!("{file_name}.sgm_part.{chunk_index:03}");
-                let part_path = dst_dir.join(&part_name);
-                let mut part_writer = BufWriter::new(
-                    File::create(&part_path)
-                        .with_context(|| format!("Failed to create chunk {}", part_path.display()))?,
-                );
-                let mut part_hasher = Sha256::new();
-                let mut written_in_part: u64 = 0;
-
-                while written_in_part < effective_chunk_size {
-                    let remaining = (effective_chunk_size - written_in_part) as usize;
-                    let to_read = remaining.min(buf.len());
-                    let n = reader.read(&mut buf[..to_read])?;
-                    if n == 0 {
-                        break;
-                    }
-                    part_writer.write_all(&buf[..n])?;
-                    part_hasher.update(&buf[..n]);
-                    full_hasher.update(&buf[..n]);
-                    written_in_part += n as u64;
-                }
-
-                part_writer.flush()?;
-
-                if written_in_part == 0 {
-                    drop(part_writer);
-                    let _ = fs::remove_file(&part_path);
-                    break;
-                }
-
-                chunks.push(ChunkPartInfo {
-                    part_file_name: part_name,
-                    index: chunk_index,
-                    size: written_in_part,
-                    sha256: to_hex(&part_hasher.finalize()),
-                });
-                chunk_index += 1;
-            }
-
-            let manifest = ChunkManifest {
-                original_file_name: file_name.to_string(),
-                total_size,
-                full_sha256: to_hex(&full_hasher.finalize()),
-                chunk_size: effective_chunk_size,
-                chunks,
-            };
-
-            let manifest_path = dst_dir.join(manifest_file_name(file_name));
-            let manifest_json = serde_json::to_string_pretty(&manifest)?;
-            fs::write(&manifest_path, manifest_json)?;
-
-            let chunk_count = manifest.chunks.len();
-            return Ok(Some(LargeFileWarning {
-                game_name: String::new(),
-                provider: Provider::Steam,
-                file_path: src_file.to_path_buf(),
-                relative_path: file_name.to_string(),
-                size_bytes: total_size,
-                threshold_bytes,
-                split_applied: true,
-                message: format!(
-                    "Save file '{}' ({:.2} MB) exceeded the {:.2} MB GitHub/LFS warning threshold{} and was split into {} chunks.",
-                    file_name, size_mb, threshold_mb, lfs_note, chunk_count
-                ),
-            }));
-        } else {
-            cleanup_split_artifacts(dst_dir, file_name)?;
-            fs::copy(src_file, dst_dir.join(file_name)).with_context(|| {
-                format!(
-                    "Failed to copy large save file {} to {}",
-                    src_file.display(),
-                    dst_dir.display()
-                )
-            })?;
-
-            return Ok(Some(LargeFileWarning {
-                game_name: String::new(),
-                provider: Provider::Steam,
-                file_path: src_file.to_path_buf(),
-                relative_path: file_name.to_string(),
-                size_bytes: total_size,
-                threshold_bytes,
-                split_applied: false,
-                message: format!(
-                    "Warning: Save file '{}' ({:.2} MB) exceeds the {:.2} MB GitHub/LFS warning threshold{} and auto-splitting is disabled.",
-                    file_name, size_mb, threshold_mb, lfs_note
-                ),
-            }));
-        }
+    if total_size <= policy.threshold_bytes {
+        cleanup_split_artifacts(dst_dir, file_name)?;
+        fs::copy(src_file, dst_dir.join(file_name)).with_context(|| {
+            format!("Failed to copy {} to {}", src_file.display(), dst_dir.join(file_name).display())
+        })?;
+        return Ok(None);
     }
 
+    let size_mb = total_size as f64 / (1024.0 * 1024.0);
+    let threshold_mb = policy.threshold_bytes as f64 / (1024.0 * 1024.0);
+    let lfs_note = if total_size >= GITHUB_LFS_MAX_FILE_BYTES {
+        " (exceeds GitHub LFS 2 GB single-file limit)"
+    } else {
+        ""
+    };
+    let (split_applied, message) = match policy.oversized {
+        Oversized::Split => {
+            let chunk_size = match policy.chunk_size_bytes {
+                0 => DEFAULT_CHUNK_SIZE_BYTES,
+                size => size,
+            };
+            let chunk_count = split_into_chunks(src_file, dst_dir, file_name, total_size, chunk_size)?;
+            let message = format!(
+                "Save file '{file_name}' ({size_mb:.2} MB) exceeded the {threshold_mb:.2} MB GitHub/LFS warning threshold{lfs_note} and was split into {chunk_count} chunks."
+            );
+            (true, message)
+        }
+        Oversized::CopyWithWarning => {
+            cleanup_split_artifacts(dst_dir, file_name)?;
+            fs::copy(src_file, dst_dir.join(file_name)).with_context(|| {
+                format!("Failed to copy large save file {} to {}", src_file.display(), dst_dir.display())
+            })?;
+            let message = format!(
+                "Warning: Save file '{file_name}' ({size_mb:.2} MB) exceeds the {threshold_mb:.2} MB GitHub/LFS warning threshold{lfs_note} and auto-splitting is disabled."
+            );
+            (false, message)
+        }
+    };
+    Ok(Some(LargeFileWarning {
+        game_name: String::new(),
+        provider: Provider::Steam,
+        file_path: src_file.to_path_buf(),
+        relative_path: file_name.to_string(),
+        size_bytes: total_size,
+        threshold_bytes: policy.threshold_bytes,
+        split_applied,
+        message,
+    }))
+}
+
+/// Replaces any whole copy and old chunks of `file_name` in `dst_dir` with fresh chunks and a
+/// manifest. Returns the number of chunks.
+fn split_into_chunks(
+    src_file: &Path,
+    dst_dir: &Path,
+    file_name: &str,
+    total_size: u64,
+    chunk_size: u64,
+) -> Result<usize> {
+    let raw_dst = dst_dir.join(file_name);
+    if raw_dst.exists() {
+        fs::remove_file(&raw_dst)?;
+    }
     cleanup_split_artifacts(dst_dir, file_name)?;
-    fs::copy(src_file, dst_dir.join(file_name)).with_context(|| {
-        format!(
-            "Failed to copy {} to {}",
-            src_file.display(),
-            dst_dir.join(file_name).display()
-        )
-    })?;
-    Ok(None)
+
+    let file = File::open(src_file)
+        .with_context(|| format!("Failed to open {} for splitting", src_file.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut full_hasher = Sha256::new();
+    let mut chunks = Vec::new();
+    loop {
+        let index = chunks.len();
+        let part_name = format!("{file_name}.sgm_part.{index:03}");
+        let part_path = dst_dir.join(&part_name);
+        let Some((size, sha256)) = write_next_chunk(&mut reader, &part_path, chunk_size, &mut full_hasher)? else {
+            break;
+        };
+        chunks.push(ChunkPartInfo {
+            part_file_name: part_name,
+            index,
+            size,
+            sha256,
+        });
+    }
+
+    let manifest = ChunkManifest {
+        original_file_name: file_name.to_string(),
+        total_size,
+        full_sha256: to_hex(&full_hasher.finalize()),
+        chunk_size,
+        chunks,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(dst_dir.join(manifest_file_name(file_name)), manifest_json)?;
+    Ok(manifest.chunks.len())
+}
+
+/// Copies up to `chunk_size` bytes from `reader` into `part_path`. Returns the part's size and
+/// hash, or `None` (and no file) once the input is used up.
+fn write_next_chunk(
+    reader: &mut impl Read,
+    part_path: &Path,
+    chunk_size: u64,
+    full_hasher: &mut Sha256,
+) -> Result<Option<(u64, String)>> {
+    let mut part_writer = BufWriter::new(
+        File::create(part_path).with_context(|| format!("Failed to create chunk {}", part_path.display()))?,
+    );
+    let mut part_hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_BUF_SIZE];
+    let mut written: u64 = 0;
+    while written < chunk_size {
+        let to_read = ((chunk_size - written) as usize).min(buf.len());
+        let n = reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        part_writer.write_all(&buf[..n])?;
+        part_hasher.update(&buf[..n]);
+        full_hasher.update(&buf[..n]);
+        written += n as u64;
+    }
+    part_writer.flush()?;
+    if written == 0 {
+        drop(part_writer);
+        let _ = fs::remove_file(part_path);
+        return Ok(None);
+    }
+    Ok(Some((written, to_hex(&part_hasher.finalize()))))
 }
 
 /// Checks whether a normalized relative path matches the game's `SyncSelectionMode`.
@@ -460,7 +474,16 @@ mod tests {
         let original: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
         fs::write(&src, &original).unwrap();
         // Threshold 1 KiB, chunks of 1 KiB: the file is split into five verified parts.
-        copy_or_split_file(&src, &stored, "big.sav", 1024, 1024, true).unwrap();
+        copy_or_split_file(
+            &src,
+            &stored,
+            "big.sav",
+            LargeFilePolicy {
+                threshold_bytes: 1024,
+                chunk_size_bytes: 1024,
+                oversized: Oversized::Split,
+            },
+        ).unwrap();
         let manifest: ChunkManifest =
             serde_json::from_str(&fs::read_to_string(stored.join(manifest_file_name("big.sav"))).unwrap())
                 .unwrap();
