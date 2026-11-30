@@ -9,9 +9,9 @@ fn account(raw: &str) -> SteamAccountId {
 }
 use save_game_manager::config::{default_config, load_config, save_config};
 use save_game_manager::detect::db::SaveDb;
-use save_game_manager::detect::{ConfigRoots, 
-    AUTO_ENABLE_CONFIDENCE, apply_detection, detect_game, merge_scan_results, scan_installed_games,
-};
+use save_game_manager::detect::{ConfigRoots, detect_game, merge_scan_results, scan_installed_games};
+#[cfg(target_os = "linux")]
+use save_game_manager::detect::{AUTO_ENABLE_CONFIDENCE, apply_detection};
 use save_game_manager::git_ops::{Revision, PROFILES_DIR, ROOTS_DIR, SNAPSHOT_META_FILE, apply_auth_to_git_command};
 use save_game_manager::models::{
     AppConfig, AuthMethod, ConflictPolicy, DetectionSource, GameEntry, ModSource, ModSourceKind,
@@ -607,6 +607,7 @@ fn removing_a_game_from_the_cloud_pauses_it_elsewhere_without_touching_saves() {
     assert!(b.games[0].last_sync_status.as_deref().unwrap().contains("removed"));
 }
 
+#[cfg(target_os = "linux")]
 const DB_FIXTURE: &str = r#"
 "Elden Ring":
   files:
@@ -680,6 +681,9 @@ fn fake_steam(root: &Path, apps: &[(&str, &str, &str)]) -> Vec<ProviderLibraryCo
     }]
 }
 
+// Proton scenario: needs Linux (Steam on Windows has no compatdata prefixes, and macOS
+// filesystems ignore case, which this test relies on).
+#[cfg(target_os = "linux")]
 #[test]
 fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
     let tmp = TempDir::new().unwrap();
@@ -809,6 +813,9 @@ fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
     assert_eq!(g.save_dir, PathBuf::from("/somewhere/else"));
 }
 
+// Proton scenario: needs Linux (Steam on Windows has no compatdata prefixes, and macOS
+// filesystems ignore case, which this test relies on).
+#[cfg(target_os = "linux")]
 #[test]
 fn cloud_placeholder_is_located_by_scan_and_restored_into_the_right_prefix() {
     let tmp = TempDir::new().unwrap();
