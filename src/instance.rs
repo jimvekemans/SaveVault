@@ -63,7 +63,18 @@ mod tests {
         assert!(is_locked_at(&path));
 
         drop(held);
-        assert!(!is_locked_at(&path), "released when the holder goes away");
-        assert!(try_lock_at(&path).is_some());
+        assert!(released_soon(&path), "released when the holder goes away");
+    }
+
+    /// Other tests start git processes in parallel; a child that has not yet replaced itself
+    /// with git still shares our open files, so the release can lag `drop` by a moment.
+    fn released_soon(path: &Path) -> bool {
+        (0..100).any(|_| {
+            let free = !is_locked_at(path);
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        })
     }
 }
