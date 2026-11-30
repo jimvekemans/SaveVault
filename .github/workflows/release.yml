@@ -34,11 +34,18 @@ jobs:
           "$appimage" --version
           # As AppImageHub's test does: start under X11 with no network; it must still be
           # running after 20 seconds (timeout's exit code 124), not exit with an error.
+          # The X server runs outside the offline namespace; the app reaches it through the
+          # socket file in /tmp/.X11-unix.
+          Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
+          xvfb_pid=$!
+          for _ in $(seq 20); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
+          export DISPLAY=:99
           export HOME="$(mktemp -d)"
           set +e
-          timeout 20 unshare --user --net xvfb-run -a "$appimage"
+          timeout 20 unshare --user --net "$appimage"
           status=$?
           set -e
+          kill "$xvfb_pid" || true
           echo "exit status: $status"
           test "$status" -eq 124
       - uses: actions/upload-artifact@v4
