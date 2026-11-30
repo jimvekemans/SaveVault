@@ -1,7 +1,9 @@
 //! Multi-game Mouse & Keyboard (`evdev` -> `uinput`) bridge and playlist utility for RetroArch.
 
-use anyhow::{Context, Result, bail};
-use save_game_manager::retroarch::{default_kbm_profiles_path, ensure_playlist_item};
+use anyhow::{Result, bail};
+use save_game_manager::retroarch::ensure_playlist_item;
+#[cfg(target_os = "linux")]
+use {anyhow::Context, save_game_manager::retroarch::default_kbm_profiles_path};
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
