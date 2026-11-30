@@ -6,7 +6,7 @@ use crate::models::{
 use crate::providers::{default_provider_libraries, scan_provider_libraries};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -57,6 +57,7 @@ pub fn default_config() -> AppConfig {
         ignored_game_ids: Vec::new(),
         default_kbm_profile: KbmProfile::default(),
         retroarch_binary: default_retroarch_binary(),
+        steam_account_labels: BTreeMap::new(),
     }
 }
 

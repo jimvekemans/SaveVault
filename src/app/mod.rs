@@ -34,7 +34,7 @@ use crate::logo::{APP_NAME, APP_SUBTITLE, WINDOW_TITLE, build_app_icon, paint_lo
 use crate::models::{
     AppConfig, AuthMethod, CommitInfo, ConflictPolicy, DetectionInfo, DetectionSource, GameEntry,
     LargeFileWarning, LogEntry, LogLevel, ModSource, ModSourceKind, Platform, Provider, RootKind,
-    ProviderLibraryConfig, SaveRoot, Secret, StoreState, SyncRate, SyncSelectionMode, ThemeMode,
+    AccountSync, ProviderLibraryConfig, SaveRoot, Secret, StoreState, SyncRate, SyncSelectionMode, ThemeMode,
 };
 use crate::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, RepoInspection,
@@ -65,6 +65,7 @@ use crate::theme::{
     self, BadgeStyle, JizihubPalette, accent_button, glass_frame_1, glass_frame_2, glass_frame_3,
     outline_orange_button, paint_ambient_backdrop, render_badge,
 };
+use crate::steam_accounts::{SteamAccountId, display_name_of, gather_steam_accounts};
 use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
 use anyhow::Result;
 use chrono::{Local, Utc};
@@ -429,6 +430,11 @@ pub struct SaveGameManagerApp {
     /// has been asked to confirm.
     compact_keep_days: u32,
     compact_confirming: bool,
+    /// Discovered local Steam accounts (`loginusers.vdf` + `userdata/`), plus Settings drafts.
+    discovered_steam_accounts: Vec<crate::steam_accounts::DiscoveredSteamAccount>,
+    steam_account_drafts: std::collections::BTreeMap<SteamAccountId, String>,
+    new_steam_account_id: String,
+    new_steam_account_label: String,
     /// Import > Ludusavi: chosen backup folder and the games found in it with their match here.
     ludusavi_folder: Option<PathBuf>,
     ludusavi_games: Vec<(crate::ludusavi_import::LudusaviGame, Option<GameId>)>,
@@ -575,6 +581,9 @@ impl SaveGameManagerApp {
         let wake_ctx = cc.egui_ctx.clone();
         let watcher = spawn_watcher(&config, watch_tx, Box::new(move || wake_ctx.request_repaint()));
 
+        let discovered_steam_accounts =
+            gather_steam_accounts(&config.provider_libraries);
+        let steam_account_drafts = config.steam_account_labels.clone();
         let applied_theme = Some(config.theme_mode);
         let mut app = Self {
             config,
@@ -648,6 +657,10 @@ impl SaveGameManagerApp {
             job_lock: None,
             compact_keep_days: 90,
             compact_confirming: false,
+            discovered_steam_accounts,
+            steam_account_drafts,
+            new_steam_account_id: String::new(),
+            new_steam_account_label: String::new(),
             ludusavi_folder: None,
             ludusavi_games: Vec::new(),
             ludusavi_error: None,
@@ -1154,6 +1167,33 @@ impl SaveGameManagerApp {
             .collect();
     }
 
+    pub(super) fn steam_account_display(&self, account: &SteamAccountId) -> String {
+        let persona = display_name_of(&self.discovered_steam_accounts, account);
+        self.config.format_steam_account(account, persona)
+    }
+
+    /// One Activity line per account folder a scan attached, saying whether it starts off.
+    fn log_added_account_folders(&mut self, added: &[crate::detect::AddedAccountFolder]) {
+        for folder in added {
+            let game = self
+                .config
+                .games
+                .iter()
+                .find(|g| g.id == folder.game)
+                .map_or_else(|| folder.game.to_string(), |g| g.name.clone());
+            let note = match folder.sync {
+                AccountSync::On => String::new(),
+                AccountSync::Off => " It starts switched off because it is large; turn it on in the game's Folders tab.".to_string(),
+            };
+            let message = format!(
+                "{game}: added the save folder of {} ({}).{note}",
+                self.steam_account_display(&folder.account),
+                folder.path.display()
+            );
+            self.push_log(LogLevel::Info, "scan", message);
+        }
+    }
+
     fn handle_payload(&mut self, payload: JobPayload) {
         match payload {
             JobPayload::None | JobPayload::Refresh => {}
@@ -1179,6 +1219,8 @@ impl SaveGameManagerApp {
                 }
             }
             JobPayload::Scan(summary) => {
+                self.discovered_steam_accounts =
+                    gather_steam_accounts(&self.config.provider_libraries);
                 for (id, det) in &summary.suggestions {
                     self.suggestions.insert(id.clone(), det.clone());
                 }
@@ -1201,6 +1243,13 @@ impl SaveGameManagerApp {
                 }
                 if !self.untracked.is_empty() {
                     parts.push(format!("{} installed game(s) are not protected yet", self.untracked.len()));
+                }
+                if !summary.account_folders_added.is_empty() {
+                    parts.push(format!(
+                        "{} new Steam account folder(s) added (see Activity)",
+                        summary.account_folders_added.len()
+                    ));
+                    self.log_added_account_folders(&summary.account_folders_added);
                 }
                 self.scan_banner = if parts.is_empty() { None } else { Some(parts.join(" · ")) };
                 // Newly located games get their first snapshot / cloud restore right away.

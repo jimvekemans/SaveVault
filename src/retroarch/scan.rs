@@ -107,6 +107,7 @@ pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
         path: save_dir,
         include: save_includes,
         exclude: Vec::new(),
+        ..Default::default()
     };
     let states = DetectedRoot {
         kind: RootKind::Saves,
@@ -117,6 +118,7 @@ pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
         path: states_dir,
         include: state_includes,
         exclude: Vec::new(),
+        ..Default::default()
     };
 
     Detection {

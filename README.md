@@ -64,6 +64,11 @@ only the game's sections of `user.reg` / `system.reg` are touched.
 A link whose target is gone is reported. When two games track the same whole folder, SaveVault
 warns, because restoring one would roll back the other.
 
+**Multi-account Steam saves.** For family-shared or multi-user Steam games with saves in separate
+`userdata/<id>/` or SteamID64 subfolders, SaveVault detects each account separately so you can
+uncheck accounts you do not want to sync (partial sync), and lets you assign global labels to
+Steam account IDs in Settings > Steam accounts.
+
 ### Snapshots, timeline, restore
 
 - Every backup is a snapshot in a local git repository; only changes are stored.
@@ -162,31 +167,41 @@ presets are starting points that have not been measured in-game.
 ## Command line
 
 ```text
-save_game_manager                     open the desktop app
-  --minimized                         open minimized (used by start-at-login)
-  --status                            settings and every game with its state
-  --scan | --detect                   find games and save locations (--detect only prints)
-  --update-db | --import-db <file>    refresh / build the save location database
-  --sync-all | --sync-startup         snapshot (and sync) games, then exit
-  --sync <GAME>                       snapshot one game (id or part of its name)
-  --pull                              list games saved on other PCs
-  --history <GAME>                    list snapshots
-  --restore <GAME> <SNAPSHOT>         restore a snapshot (a safety zip is kept)
-  --profiles <GAME>                   list profiles
-  --new-profile <GAME> <NAME>         create an empty profile
-  --switch-profile <GAME> <PROFILE>   swap the live saves to another profile
-  --reinstate [REPO_OR_PATH]          rebuild games and saves from a repository
-  --wrap <GAME> -- <command...>       newest saves here, run the game, snapshot when it closes
-  --import-ludusavi <FOLDER> [...]    list / import backups made by Ludusavi
-  --compact-history <DAYS>            fold snapshots older than DAYS into one (labelled ones stay)
-  --json                              JSON on stdout for --status, --sync*, --history, --restore, --wrap
-  --launch <GAME>                     start a RetroArch game with its control profile
-  --print-udev-rule                   print the udev rule mouse look needs
+save_game_manager                       open the desktop app
+  -h, --help                            show CLI help
+  -V, --version                         show version
+  --minimized                           open minimized (used by start-at-login)
+  --status                              settings and every game with its state
+  --scan | --detect                     find games and save locations (--detect only prints)
+  --protect <GAME_OR_PROVIDER>          track matching scanned game(s)
+  --label-steam-account <ID> <LABEL>    set (or clear) a global label for a Steam account ID
+  --steam-accounts <GAME> <LIST|all>    sync only the chosen Steam account(s) for a game
+  --update-db | --import-db <file>      refresh / build the save location database
+  --launch <GAME>                       start a RetroArch game with its control profile
+  --print-udev-rule                     print the udev rule mouse look needs
+  --sync-all | --sync-startup           snapshot (and sync) games, then exit
+  --sync <GAME>                         snapshot one game (id or part of its name)
+  --pull                                list games saved on other PCs
+  --history <GAME>                      list snapshots
+  --restore <GAME> <SNAPSHOT> [--force] restore a snapshot (a safety zip is kept; --force allows while running)
+  --profiles <GAME>                     list profiles
+  --new-profile <GAME> <NAME>           create an empty profile
+  --switch-profile <GAME> <PROFILE>     swap the live saves to another profile
+  --reinstate [REPO_OR_PATH]            rebuild games and saves from a repository
+  --wrap <GAME> -- <command...>         newest saves here, run the game, snapshot when it closes
+  --import-ludusavi <FOLDER> [...]      list / import backups made by Ludusavi
+  --compact-history <DAYS>              fold snapshots older than DAYS into one (labelled ones stay)
+  --json                                JSON on stdout for --status, --sync*, --history, --restore,
+                                        --wrap, --compact-history, --import-ludusavi
 ```
 
+Environment: `SAVEVAULT_DATA_DIR` overrides SaveVault's own data directory (default `~/.local/share/save_game_manager`).
+
 Exit codes: `0` done, `1` error, `2` unknown option, `3` done but something needs you (a save
-conflict, a failed upload, or a game that could not be saved). Commands that change the config
-or the repository wait for a running SaveVault window or another command to finish first.
+conflict, a failed upload, or a game that could not be saved). `--wrap` returns the wrapped game's
+own exit code (or `3` if the game exited with `0` and pre/post sync failed or needs attention).
+Commands that change the config or the repository wait for a running SaveVault window or another
+command to finish first.
 
 ### Using it from a launcher
 
@@ -247,22 +262,22 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| `src/app/` | UI: `mod.rs` (state, job system, top bar, dialogs), `games.rs` (list, Overview / Timeline / Profiles / Folders & Mods / More), `settings.rs`, `import.rs`, `editor.rs`, `logs.rs`. Every operation runs as a background job on a copy of the configuration. |
-| `src/detect/db.rs` | Save location database: download with ETag, YAML → compact gzip index, lookups by store id / title / install folder. |
-| `src/detect/template.rs` | Resolves path templates against a game (prefix-aware, case-insensitive) and turns absolute paths back into templates. |
-| `src/detect/heuristics.rs` | Smart scan ranking and learn-while-playing. |
-| `src/detect/mods.rs` | Mod source discovery, fingerprints and diffs. |
-| `src/detect/mod.rs` | Orchestration: detect, apply, merge scan results without overriding user choices. |
-| `src/providers.rs` | Launcher scanning (Steam incl. binary `shortcuts.vdf`, Heroic stores, Legendary, Epic, GOG, Lutris, Bottles). |
-| `src/launchers/` | Windows-only launchers (Rockstar, Battle.net, Humble) and the Windows drives / Wine prefixes they are looked for in. |
-| `src/sync_engine.rs` | Fingerprints, the sync decision table, mirroring, restore + preview, conflicts, cloud catalog, health states. |
-| `src/git_ops.rs` | Non-interactive git: no hooks / signing / line-ending conversion, credentials via environment and scoped to `github.com`, per-game integration of remote history, extraction of old snapshots without touching the working tree. |
+| `src/app/` | UI: `mod.rs` (state, job system, top bar, dialogs), `games.rs` (list, Overview / Timeline / Profiles / Folders & Mods / Controls & KBM / More), `kbm_ui.rs`, `settings.rs`, `import.rs`, `editor.rs`, `logs.rs`. Every operation runs as a background job on a copy of the configuration. |
+| `src/cli/` | Command line: `mod.rs` (dispatch, `--help`, job locking), `scan.rs`, `status.rs`, `sync.rs` (`--sync*`, `--wrap`, `--pull`), `history.rs`, `import.rs` (`--reinstate`, `--import-ludusavi`). |
+| `src/detect/` | Detection: `db.rs` (ETag download + compact gzip index), `title.rs` (fuzzy matching), `template.rs` (prefix-aware, case-insensitive templates), `heuristics.rs` (smart scan + session learning), `mods.rs` (mod fingerprints), `mod.rs` (orchestration). |
+| `src/providers.rs`, `src/launchers/` | Launcher scanning (Steam incl. binary `shortcuts.vdf`, Heroic stores, Legendary, Epic v1/v2, GOG, Lutris, Bottles, Faugus, EA app, Ubisoft Connect, Microsoft Store, Rockstar, Battle.net, Humble; delegates RetroArch to `src/retroarch/`). |
+| `src/retroarch/`, `src/kbm/`, `src/bin/retroarch_mkb_bridge.rs` | RetroArch playlist/ROM discovery, core/override resolution, reversible per-game `.cfg`/`.opt` fencing, KBM profile registry, and the Linux `evdev`/`uinput` mouse-look bridge. |
+| `src/sync_engine.rs` | Fingerprints, the sync decision table, mirroring, restore + preview, conflicts, cloud catalog, history compaction, health states. |
+| `src/git_ops.rs` | Non-interactive git: no hooks / signing / line-ending conversion, credentials via environment and scoped to `github.com`, per-game integration of remote history, history compaction, extraction without touching the working tree. |
 | `src/profiles.rs` | Create / switch / rename / delete profiles. |
 | `src/safety.rs` | Safety zips with retention; zip / tar extraction that cannot escape its destination. |
+| `src/registry.rs` | Per-game Wine/Proton (`user.reg`/`system.reg`) and native Windows registry export/restore. |
+| `src/ludusavi_import.rs` | Inspect and import Ludusavi backup folders/zips (full + differential) into tracked games. |
 | `src/watcher.rs` | Recognises running games from process command lines; session tracking; periodic save-change polling. |
-| `src/config.rs` | Atomic `0600` config writes, schema migration with one-time backup, credentials in a separate `secrets.json`. |
-| `src/pattern.rs` | Include / exclude matching (globs, case-insensitive). |
-| `src/chunker.rs`, `src/portability.rs`, `src/save_editor.rs`, `src/auth.rs`, `src/autostart.rs`, `src/theme.rs`, `src/logo.rs` | Large-file splitting, imports and reinstatement, save viewer/editor, GitHub auth, login autostart (AppImage-aware), visuals. |
+| `src/config.rs`, `src/models.rs`, `src/instance.rs` | Data models (`Provider`, `GameId`, `AppConfig`), atomic `0600` config writes, schema migration with secret-redacted backup, credentials in `secrets.json`, cross-process `flock` locks. |
+| `src/steam_accounts.rs` | Steam3 AccountID / SteamID64 canonicalization, `loginusers.vdf` / `userdata` discovery, and multi-account save subfolder splitting. |
+| `src/pattern.rs` | Include / exclude matching (globs, case-insensitive, built-in excludes incl. `.sgm.bak`). |
+| `src/chunker.rs`, `src/portability.rs`, `src/save_editor.rs`, `src/auth.rs`, `src/autostart.rs`, `src/theme.rs`, `src/logo.rs` | Large-file splitting, imports and reinstatement, atomic save viewer/editor, GitHub auth, login autostart (AppImage-aware), visuals. |
 
 ### Repository layout
 

@@ -83,6 +83,8 @@ pub enum SkipReason {
     NoSavesYet,
     RemovedFromCloud,
     StoreTurnedOff(Provider),
+    /// The user switched off every save folder of the game (for example every Steam account).
+    AllFoldersOff,
     SaveFailed(String),
     RestoreFailed(String),
 }
@@ -104,6 +106,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::LocationUnavailable => f.write_str("drive or folder not available"),
             SkipReason::NoSavesYet => f.write_str("no saves yet"),
             SkipReason::RemovedFromCloud => f.write_str("removed from the cloud"),
+            SkipReason::AllFoldersOff => f.write_str("every save folder is switched off"),
             SkipReason::StoreTurnedOff(provider) => {
                 write!(f, "paused: {} is turned off in Settings", provider.display_name())
             }
@@ -1050,6 +1053,7 @@ pub fn adopt_catalog(config: &mut AppConfig, catalog: &RepoMetadataManifest) -> 
                     enabled: true,
                     shared_across_profiles: r.shared_across_profiles,
                     template: r.template.clone(),
+                    steam_account_id: None,
                 })
                 .collect(),
             exclude_globs: entry.exclude_globs.clone(),
@@ -2250,6 +2254,10 @@ impl<'a> SyncPass<'a> {
             self.outcome.notes.push(msg);
             return Some(SkipReason::SaveFolderIsInstallFolder);
         }
+        if game.active_roots().is_empty() {
+            config.games[idx].last_sync_status = Some("Skipped: every save folder is switched off".to_string());
+            return Some(SkipReason::AllFoldersOff);
+        }
         if !location_available(game) {
             let msg = format!(
                 "{} ({}): save folder {} does not exist yet.",
@@ -2783,7 +2791,9 @@ pub fn rollback_game_to_commit(
             .collect();
         for sib in siblings {
             create_safety_backup(config, &sib, "before restore")?;
-            if let Some((_, dir)) = extracted.iter().find(|(r, _)| r.id == PRIMARY_ROOT_ID) {
+            if sib.primary_root_enabled
+                && let Some((_, dir)) = extracted.iter().find(|(r, _)| r.id == PRIMARY_ROOT_ID)
+            {
                 restore_root_from(config, &sib, &sib.primary_root(), dir)?;
             }
             sync_ids.push(sib.id.clone());
@@ -3024,5 +3034,112 @@ mod pipe_tests {
         assert!(hashes.iter().all(|h| h.len() == 40));
         // Same content gives the same blob id; different content does not.
         assert_ne!(hashes[0], hashes[1]);
+    }
+
+    #[test]
+    fn rollback_preserves_sync_across_providers_in_repo_metadata() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg.local_repo_path = tmp.path().join("repo");
+        let steam_dir = tmp.path().join("steam_saves");
+        let gog_dir = tmp.path().join("gog_saves");
+        fs::create_dir_all(&steam_dir).unwrap();
+        fs::create_dir_all(&gog_dir).unwrap();
+        fs::write(steam_dir.join("slot.sav"), b"v1").unwrap();
+
+        let mk_game = |provider: Provider, dir: PathBuf| GameEntry {
+            id: GameId::for_slug(provider, "shared_quest"),
+            name: "Shared Quest".into(),
+            game_slug: "shared_quest".into(),
+            provider,
+            save_dir: dir,
+            sync_across_providers: true,
+            ..Default::default()
+        };
+        cfg.games.push(mk_game(Provider::Steam, steam_dir.clone()));
+        cfg.games.push(mk_game(Provider::Gog, gog_dir.clone()));
+
+        let id = GameId::new("steam:shared_quest");
+        sync_game_in_config(&mut cfg, &id, RemoteMode::LocalOnly).unwrap();
+        let first = list_snapshots(&cfg, &id, "", 10).unwrap()[0].commit_hash.clone();
+
+        fs::write(steam_dir.join("slot.sav"), b"v2").unwrap();
+        sync_game_in_config(&mut cfg, &id, RemoteMode::LocalOnly).unwrap();
+
+        rollback_game_to_commit(&mut cfg, &id, &Revision::new(first), RemoteMode::LocalOnly).unwrap();
+        assert_eq!(fs::read(steam_dir.join("slot.sav")).unwrap(), b"v1");
+        let manifest = read_repo_metadata_manifest(&cfg.local_repo_path).unwrap();
+        assert!(manifest.games.iter().all(|g| g.sync_across_providers));
+    }
+
+    #[test]
+    fn preview_restore_recognizes_unchanged_split_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg.local_repo_path = tmp.path().join("repo");
+        cfg.split_large_saves = true;
+        cfg.lfs_warning_threshold_mb = 1;
+        cfg.chunk_size_mb = 1;
+        let save_dir = tmp.path().join("saves");
+        fs::create_dir_all(&save_dir).unwrap();
+        let big = vec![0x42u8; 2 * 1024 * 1024];
+        fs::write(save_dir.join("huge.sav"), &big).unwrap();
+
+        let id = GameId::new("steam:big_game");
+        cfg.games.push(GameEntry {
+            id: id.clone(),
+            name: "Big Game".into(),
+            game_slug: "big_game".into(),
+            provider: Provider::Steam,
+            save_dir: save_dir.clone(),
+            ..Default::default()
+        });
+        sync_game_in_config(&mut cfg, &id, RemoteMode::LocalOnly).unwrap();
+        let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0].commit_hash.clone();
+
+        let preview = preview_restore(&cfg, &id, &Revision::new(snap)).unwrap();
+        assert!(preview.will_replace.is_empty(), "{preview:?}");
+        assert!(preview.will_add.is_empty());
+        assert!(preview.will_remove.is_empty());
+    }
+
+    #[test]
+    fn restore_root_files_leaves_live_files_intact_if_chunk_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = crate::config::default_config();
+        let save_dir = tmp.path().join("saves");
+        let repo_dir = tmp.path().join("snap");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::write(save_dir.join("live_only.sav"), b"keep me").unwrap();
+
+        let bad_manifest = ChunkManifest {
+            original_file_name: "broken.sav".into(),
+            total_size: 4,
+            full_sha256: "00".repeat(32),
+            chunk_size: 1024,
+            chunks: vec![crate::chunker::ChunkPartInfo {
+                part_file_name: "broken.sav.sgm_part.000".into(),
+                index: 0,
+                size: 4,
+                sha256: "00".repeat(32),
+            }],
+        };
+        fs::write(
+            repo_dir.join("broken.sav.sgm_manifest.json"),
+            serde_json::to_string(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let game = GameEntry {
+            id: GameId::new("steam:test"),
+            name: "Test".into(),
+            game_slug: "test".into(),
+            provider: Provider::Steam,
+            save_dir: save_dir.clone(),
+            ..Default::default()
+        };
+        assert!(restore_root_files_from(&cfg, &game, &game.primary_root(), &repo_dir).is_err());
+        assert_eq!(fs::read(save_dir.join("live_only.sav")).unwrap(), b"keep me");
     }
 }

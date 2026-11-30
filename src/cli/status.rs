@@ -1,5 +1,6 @@
 //! `--status`: settings and every tracked game with its state.
 
+use crate::steam_accounts::{display_name_of, gather_steam_accounts};
 use super::{Exit, Output, load, load_db, print_json, running_game_ids};
 use crate::config::redact_url_credentials;
 use crate::models::{AppConfig, GameEntry, GameId, Platform};
@@ -46,6 +47,18 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
         .iter()
         .map(|g| {
             let live = (!g.is_placeholder()).then(|| live_state(config, g));
+            let steam_accounts: Vec<serde_json::Value> = g
+                .steam_account_roots()
+                .into_iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "account_id": r.account,
+                        "label": config.steam_account_label(&r.account),
+                        "enabled": r.enabled,
+                        "path": r.path,
+                    })
+                })
+                .collect();
             serde_json::json!({
                 "id": g.id,
                 "name": g.name,
@@ -60,6 +73,7 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
                 "conflict": g.sync_state.conflict.is_some(),
                 "last_synced_at": g.last_synced_at,
                 "last_sync_status": g.last_sync_status,
+                "steam_accounts": steam_accounts,
             })
         })
         .collect();
@@ -69,6 +83,7 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
         "config": config_path,
         "repository": config.local_repo_path,
         "sync_enabled": config.sync_enabled,
+        "steam_account_labels": config.steam_account_labels,
         "shared_save_folders": shared_save_folders(config),
         "games": games,
     })
@@ -102,6 +117,14 @@ fn print_settings(config: &AppConfig, config_path: &Path) {
         ),
         None => println!("Save location database: not downloaded yet (run --update-db)"),
     }
+    if !config.steam_account_labels.is_empty() {
+        let labels: Vec<String> = config
+            .steam_account_labels
+            .iter()
+            .map(|(id, label)| format!("{id}={label}"))
+            .collect();
+        println!("Steam account labels: {}", labels.join(", "));
+    }
 }
 
 fn print_launchers(config: &AppConfig) {
@@ -124,6 +147,7 @@ fn print_launchers(config: &AppConfig) {
 }
 
 fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
+    let discovered_accounts = gather_steam_accounts(&config.provider_libraries);
     println!("\nGames ({}):", config.games.len());
     for g in &config.games {
         let live = (!g.is_placeholder()).then(|| live_state(config, g));
@@ -148,6 +172,20 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
         println!("      saves: {saves}");
         if let Some(d) = &g.detection {
             println!("      found by: {} ({}%) - {}", d.source.display_name(), d.confidence, d.reason);
+        }
+        let steam_accounts = g.steam_account_roots();
+        if steam_accounts.len() >= 2 {
+            let formatted: Vec<String> = steam_accounts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{} [{}]",
+                        config.format_steam_account(&a.account, display_name_of(&discovered_accounts, &a.account)),
+                        if a.enabled { "on" } else { "off" }
+                    )
+                })
+                .collect();
+            println!("      steam accounts: {}", formatted.join(", "));
         }
         println!("      repository folder: {}", repo_subpath_for_game(g, config.repo_layout()).display());
     }

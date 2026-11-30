@@ -15,7 +15,10 @@ pub mod heuristics;
 pub mod mods;
 pub mod template;
 
-use crate::models::GameId;
+use crate::models::{AccountSync, GameId};
+use crate::steam_accounts::{
+    SteamAccountId, extract_steam_account, gather_known_steam_accounts, gather_steam_account_folders,
+};
 use crate::chunker::normalize_rel_path;
 use crate::models::{
     AppConfig, DetectionInfo, DetectionSource, GameEntry, ModSource, Platform, Provider, ProviderLibraryConfig,
@@ -24,7 +27,7 @@ use crate::models::{
 use crate::pattern::PathFilter;
 use crate::providers::scan_provider_libraries;
 use db::{DbFile, DbGame, SaveDb};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -35,6 +38,10 @@ use walkdir::WalkDir;
 pub const AUTO_ENABLE_CONFIDENCE: u8 = 60;
 const MEASURE_LIMIT: usize = 20_000;
 /// Secondary save folders above this size are not enabled automatically.
+/// Confidence of a location the database names but the game has not created yet.
+const EXPECTED_LOCATION_CONFIDENCE: u8 = 70;
+/// A smart scan replaces such a location only when it is surer than the database.
+const BEATS_EXPECTED_LOCATION: u8 = EXPECTED_LOCATION_CONFIDENCE + 1;
 pub const LARGE_SECONDARY_ROOT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Size / freshness of a tracked folder under its include patterns.
@@ -85,7 +92,7 @@ pub fn measure_root(path: &Path, include: &[String], exclude: &[String]) -> Root
 }
 
 /// A folder detection proposes to track.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetectedRoot {
     pub kind: RootKind,
     pub id_hint: Option<String>,
@@ -95,6 +102,7 @@ pub struct DetectedRoot {
     pub exclude: Vec<String>,
     pub template: Option<String>,
     pub stats: RootStats,
+    pub steam_account_id: Option<SteamAccountId>,
 }
 
 /// Result of detecting one game's save locations.
@@ -257,6 +265,7 @@ fn roots_from_db(entry: &DbGame, game: &GameEntry, ctx: &PathContext) -> (Vec<De
             exclude: Vec::new(),
             template: Some(template),
             stats,
+            steam_account_id: None,
         };
         match kind {
             RootKind::Saves => saves.push(root),
@@ -301,36 +310,105 @@ fn roots_from_db(entry: &DbGame, game: &GameEntry, ctx: &PathContext) -> (Vec<De
     (saves, configs)
 }
 
-fn steam_cloud_root(game: &GameEntry, ctx: &PathContext) -> Option<DetectedRoot> {
+/// Steam Cloud folders (`userdata/<account>/<appid>/remote`) that hold files, one per account,
+/// newest first.
+fn steam_cloud_roots(game: &GameEntry, ctx: &PathContext) -> Vec<DetectedRoot> {
     if game.provider != Provider::Steam {
+        return Vec::new();
+    }
+    let (Some(appid), Some(steam_folder)) = (game.app_id.as_deref(), ctx.library_root.as_deref()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<DetectedRoot> = fs::read_dir(steam_folder.join("userdata"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|user| prepare_cloud_root(&user.path(), appid, ctx))
+        .collect();
+    found.sort_by(|a, b| b.stats.newest.cmp(&a.stats.newest).then_with(|| a.path.cmp(&b.path)));
+    found
+}
+
+fn prepare_cloud_root(user_folder: &Path, appid: &str, ctx: &PathContext) -> Option<DetectedRoot> {
+    let remote = user_folder.join(appid).join("remote");
+    if !remote.is_dir() {
         return None;
     }
-    let appid = game.app_id.as_deref()?;
-    let userdata = ctx.library_root.as_deref()?.join("userdata");
-    let mut best: Option<DetectedRoot> = None;
-    for user in fs::read_dir(&userdata).ok()?.flatten() {
-        let remote = user.path().join(appid).join("remote");
-        if !remote.is_dir() {
-            continue;
-        }
-        let stats = measure_root(&remote, &[], &[]);
-        if stats.files == 0 {
-            continue;
-        }
-        if best.as_ref().is_none_or(|b| stats.newest > b.stats.newest) {
-            best = Some(DetectedRoot {
-                kind: RootKind::Saves,
-                id_hint: None,
-                label_hint: None,
-                template: tokenize_path(&remote, ctx),
-                path: remote,
-                include: Vec::new(),
-                exclude: Vec::new(),
-                stats,
-            });
-        }
+    let stats = measure_root(&remote, &[], &[]);
+    if stats.files == 0 {
+        return None;
     }
-    best
+    let account = SteamAccountId::parse(&user_folder.file_name()?.to_string_lossy());
+    Some(DetectedRoot {
+        kind: RootKind::Saves,
+        id_hint: account.as_ref().map(SteamAccountId::root_id),
+        label_hint: account.as_ref().map(SteamAccountId::root_label),
+        template: tokenize_path(&remote, ctx),
+        path: remote,
+        stats,
+        steam_account_id: account,
+        ..Default::default()
+    })
+}
+
+/// For Steam games: one root per account where a save folder keeps a folder per account, and
+/// every root that belongs to an account tagged with it.
+fn split_saves_by_steam_account(game: &GameEntry, mut detection: Detection, ctx: &PathContext) -> Detection {
+    if game.provider != Provider::Steam || detection.saves.is_empty() {
+        return detection;
+    }
+    let known = gather_known_steam_accounts(ctx.library_root.as_deref());
+    let mut saves: Vec<DetectedRoot> = std::mem::take(&mut detection.saves)
+        .into_iter()
+        .flat_map(|root| split_root_by_account(root, &known, ctx))
+        .map(|root| tag_steam_account(root, &known))
+        .collect();
+    sort_by_recent_files(&mut saves);
+    detection.saves = saves;
+    detection
+}
+
+fn split_root_by_account(root: DetectedRoot, known: &BTreeSet<SteamAccountId>, ctx: &PathContext) -> Vec<DetectedRoot> {
+    if !root.include.is_empty() {
+        return vec![root];
+    }
+    let account_folders = gather_steam_account_folders(&root.path, known);
+    if account_folders.is_empty() {
+        return vec![root];
+    }
+    account_folders
+        .into_iter()
+        .map(|folder| DetectedRoot {
+            kind: root.kind,
+            id_hint: Some(folder.account.root_id()),
+            label_hint: Some(folder.account.root_label()),
+            template: tokenize_path(&folder.path, ctx),
+            stats: measure_root(&folder.path, &[], &root.exclude),
+            exclude: root.exclude.clone(),
+            path: folder.path,
+            include: Vec::new(),
+            steam_account_id: Some(folder.account),
+        })
+        .collect()
+}
+
+fn tag_steam_account(mut root: DetectedRoot, known: &BTreeSet<SteamAccountId>) -> DetectedRoot {
+    let account = root.steam_account_id.take().or_else(|| extract_steam_account(&root.path, known));
+    if let Some(account) = &account {
+        root.id_hint.get_or_insert_with(|| account.root_id());
+        root.label_hint.get_or_insert_with(|| account.root_label());
+    }
+    root.steam_account_id = account;
+    root
+}
+
+/// Folders with files first, then the most recently changed.
+fn sort_by_recent_files(saves: &mut [DetectedRoot]) {
+    saves.sort_by(|a, b| {
+        (b.stats.files > 0, b.stats.newest, b.stats.exists)
+            .cmp(&(a.stats.files > 0, a.stats.newest, a.stats.exists))
+            .then(a.path.cmp(&b.path))
+    });
 }
 
 /// Detects where `game` keeps its saves on this machine.
@@ -359,6 +437,7 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
                 include: Vec::new(),
                 exclude: Vec::new(),
                 template: None,
+                steam_account_id: None,
             }];
             det.info = DetectionInfo {
                 source: DetectionSource::Database,
@@ -376,29 +455,33 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
 
 /// Save folders of `game` (everything except registry keys).
 fn detect_game_files(game: &GameEntry, db: Option<&SaveDb>, secondary: Option<&SaveDb>) -> Detection {
-
     let ctx = PathContext::for_game(game);
-    let mod_sources = mods::suggest_mod_sources(game, &ctx);
     let db_entry = db_entry_for(game, db, secondary);
+    let detection = choose_save_detection(game, db_entry, &ctx);
+    split_saves_by_steam_account(game, detection, &ctx)
+}
 
-    let (db_saves, db_configs) = db_entry
-        .map(|e| roots_from_db(e, game, &ctx))
-        .unwrap_or_default();
+/// The first source that knows where the saves are, most trusted first.
+fn choose_save_detection(game: &GameEntry, db_entry: Option<&DbGame>, ctx: &PathContext) -> Detection {
+    let mod_sources = mods::suggest_mod_sources(game, ctx);
+    let (db_saves, db_configs) = db_entry.map(|e| roots_from_db(e, game, ctx)).unwrap_or_default();
 
     // 1. Database, with real files on disk.
     if db_saves.iter().any(|r| r.stats.files > 0) {
         return prepare_database_detection(game, db_entry, db_saves, db_configs, mod_sources);
     }
 
-    // 2. Steam Cloud folder with files.
-    if let Some(cloud) = steam_cloud_root(game, &ctx) {
-        return prepare_steam_cloud_detection(cloud, db_entry, mod_sources);
+    // 2. Steam Cloud folders with files (one per Steam account).
+    let clouds = steam_cloud_roots(game, ctx);
+    if !clouds.is_empty() {
+        return prepare_steam_cloud_detection(clouds, db_entry, mod_sources);
     }
 
-    // 3. Smart scan.
-    let guesses = heuristics::guess_save_dirs(game, &ctx);
-    if guesses.first().is_some_and(|c| c.score >= AUTO_ENABLE_CONFIDENCE) {
-        return prepare_guess_detection(guesses, GuessCertainty::SmartScan, &ctx, mod_sources);
+    // 3. Smart scan; it must beat a location the database already names.
+    let guesses = heuristics::guess_save_dirs(game, ctx);
+    let smart_scan_needs = if db_saves.is_empty() { AUTO_ENABLE_CONFIDENCE } else { BEATS_EXPECTED_LOCATION };
+    if guesses.first().is_some_and(|c| c.score >= smart_scan_needs) {
+        return prepare_guess_detection(guesses, GuessCertainty::SmartScan, ctx, mod_sources);
     }
 
     // 4. Database knows the location but the game has not written saves yet.
@@ -408,9 +491,8 @@ fn detect_game_files(game: &GameEntry, db: Option<&SaveDb>, secondary: Option<&S
 
     // 5. A weak guess the user should confirm.
     if !guesses.is_empty() {
-        return prepare_guess_detection(guesses, GuessCertainty::BestGuess, &ctx, mod_sources);
+        return prepare_guess_detection(guesses, GuessCertainty::BestGuess, ctx, mod_sources);
     }
-
     prepare_empty_detection(db_entry, mod_sources)
 }
 
@@ -442,18 +524,23 @@ fn prepare_database_detection(
 }
 
 fn prepare_steam_cloud_detection(
-    cloud: DetectedRoot,
+    clouds: Vec<DetectedRoot>,
     db_entry: Option<&DbGame>,
     mod_sources: Vec<ModSource>,
 ) -> Detection {
+    let reason = if clouds.len() >= 2 {
+        format!("Found Steam Cloud save folders for {} Steam accounts.", clouds.len())
+    } else {
+        "Found this game's Steam Cloud save folder.".to_string()
+    };
     Detection {
         info: DetectionInfo {
             source: DetectionSource::SteamCloud,
             confidence: 85,
-            reason: "Found this game's Steam Cloud save folder.".to_string(),
+            reason,
             database_title: db_entry.map(|e| e.title.clone()),
         },
-        saves: vec![cloud],
+        saves: clouds,
         configs: Vec::new(),
         mod_sources,
         alternatives: Vec::new(),
@@ -497,6 +584,7 @@ fn prepare_guess_detection(
             include: Vec::new(),
             exclude: Vec::new(),
             stats,
+            steam_account_id: None,
         }],
         configs: Vec::new(),
         mod_sources,
@@ -514,7 +602,7 @@ fn prepare_expected_detection(
     Detection {
         info: DetectionInfo {
             source: DetectionSource::Database,
-            confidence: 70,
+            confidence: EXPECTED_LOCATION_CONFIDENCE,
             reason: "Save location is known; no saves have been written yet.".to_string(),
             database_title: db_entry.map(|e| e.title.clone()),
         },
@@ -585,8 +673,21 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, config_roots: Conf
         return;
     };
 
+    let mut previously_enabled: HashMap<PathBuf, bool> = game
+        .extra_roots
+        .iter()
+        .map(|r| (r.path.clone(), r.enabled))
+        .collect();
+    if !game.save_dir.as_os_str().is_empty() {
+        previously_enabled
+            .entry(game.save_dir.clone())
+            .or_insert(game.primary_root_enabled);
+    }
+
     game.save_dir = primary.path.clone();
     game.save_dir_template = primary.template.clone();
+    game.primary_steam_account_id = primary.steam_account_id.clone();
+    game.primary_root_enabled = previously_enabled.get(&primary.path).copied().unwrap_or(true);
     game.sync_selection = if primary.include.is_empty() {
         SyncSelectionMode::EntireFolder
     } else {
@@ -600,11 +701,6 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, config_roots: Conf
         .iter()
         .filter(|r| r.kind == RootKind::Mods || r.template.is_none())
         .cloned()
-        .collect();
-    let previously_enabled: HashMap<PathBuf, bool> = game
-        .extra_roots
-        .iter()
-        .map(|r| (r.path.clone(), r.enabled))
         .collect();
 
     for extra in det.saves.iter().skip(1) {
@@ -642,6 +738,7 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, config_roots: Conf
                 .unwrap_or(extra.stats.bytes <= LARGE_SECONDARY_ROOT_BYTES),
             shared_across_profiles: false,
             template: extra.template.clone(),
+            steam_account_id: extra.steam_account_id.clone(),
         });
     }
     for cfg in &det.configs {
@@ -660,6 +757,7 @@ pub fn apply_detection(game: &mut GameEntry, det: &Detection, config_roots: Conf
             // Graphics / key binding settings normally belong to the machine, not the character.
             shared_across_profiles: true,
             template: cfg.template.clone(),
+            steam_account_id: None,
         });
     }
     game.extra_roots = roots;
@@ -728,6 +826,18 @@ pub struct ScanSummary {
     pub needs_review: Vec<GameId>,
     /// Installed games that were found but not added (automatic tracking is off).
     pub untracked: Vec<GameEntry>,
+    /// Steam account folders newly attached to games that were already tracked.
+    pub account_folders_added: Vec<AddedAccountFolder>,
+}
+
+/// One Steam account's save folder that a scan attached to an already-tracked game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedAccountFolder {
+    pub game: GameId,
+    pub account: SteamAccountId,
+    pub path: PathBuf,
+    /// `Off` when the folder is large enough that it starts switched off.
+    pub sync: AccountSync,
 }
 
 /// Merges scan results into the configuration without overriding the user's choices.
@@ -812,10 +922,14 @@ pub fn merge_scan_results(config: &mut AppConfig, scanned: Vec<(GameEntry, Detec
                 summary.located.push(existing.id.clone());
             } else if detection_differs(existing, &det) && det.has_files() {
                 summary.suggestions.insert(existing.id.clone(), det);
-            } else if existing.detection.is_none() && det.has_location() {
-                // Same place the older version picked: record why we trust it.
-                existing.detection = Some(det.info.clone());
-                existing.save_dir_template = det.saves[0].template.clone();
+            } else {
+                let added = merge_new_steam_account_roots(existing, &det);
+                summary.account_folders_added.extend(added);
+                if existing.detection.is_none() && det.has_location() {
+                    // Same place the older version picked: record why we trust it.
+                    existing.detection = Some(det.info.clone());
+                    existing.save_dir_template = det.saves[0].template.clone();
+                }
             }
             continue;
         }
@@ -838,4 +952,58 @@ pub fn merge_scan_results(config: &mut AppConfig, scanned: Vec<(GameEntry, Detec
         config.games.push(found);
     }
     summary
+}
+
+/// Attaches newly discovered Steam account folders to an already-tracked Steam game, keeping
+/// the user's switches and manual choices. Returns what was added, for the scan summary.
+fn merge_new_steam_account_roots(existing: &mut GameEntry, det: &Detection) -> Vec<AddedAccountFolder> {
+    let chosen_by_hand = existing.detection.as_ref().is_some_and(|d| d.source == DetectionSource::Manual);
+    if existing.provider != Provider::Steam || chosen_by_hand {
+        return Vec::new();
+    }
+    if existing.primary_steam_account_id.is_none()
+        && let Some(primary) = det.saves.iter().find(|r| r.path == existing.save_dir)
+    {
+        existing.primary_steam_account_id = primary.steam_account_id.clone();
+    }
+    let mut added = Vec::new();
+    for root in det.saves.iter().filter(|r| r.path != existing.save_dir) {
+        let Some(account) = &root.steam_account_id else {
+            continue;
+        };
+        if let Some(tracked) = existing.extra_roots.iter_mut().find(|er| er.path == root.path) {
+            tracked.steam_account_id.get_or_insert_with(|| account.clone());
+            continue;
+        }
+        let new_root = prepare_account_root(existing, root, account);
+        added.push(AddedAccountFolder {
+            game: existing.id.clone(),
+            account: account.clone(),
+            path: new_root.path.clone(),
+            sync: if new_root.enabled { AccountSync::On } else { AccountSync::Off },
+        });
+        existing.extra_roots.push(new_root);
+    }
+    added
+}
+
+/// A new save root for one account's folder. Folders over [`LARGE_SECONDARY_ROOT_BYTES`] start
+/// switched off (the scan summary says so).
+fn prepare_account_root(existing: &GameEntry, root: &DetectedRoot, account: &SteamAccountId) -> SaveRoot {
+    let free_hint = root
+        .id_hint
+        .as_deref()
+        .filter(|hint| *hint != crate::models::PRIMARY_ROOT_ID && !existing.extra_roots.iter().any(|x| x.id == *hint));
+    SaveRoot {
+        id: free_hint.map(str::to_string).unwrap_or_else(|| unique_root_id(&existing.extra_roots, "saves")),
+        label: root.label_hint.clone().unwrap_or_else(|| account.root_label()),
+        kind: RootKind::Saves,
+        path: root.path.clone(),
+        include: root.include.clone(),
+        exclude: root.exclude.clone(),
+        enabled: root.stats.bytes <= LARGE_SECONDARY_ROOT_BYTES,
+        shared_across_profiles: false,
+        template: root.template.clone(),
+        steam_account_id: Some(account.clone()),
+    }
 }

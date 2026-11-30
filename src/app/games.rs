@@ -12,6 +12,7 @@ enum GameAction {
     },
     SaveDefaultKbmTemplate(Box<crate::models::KbmProfile>),
     OpenControlsTab,
+    OpenFoldersTab,
     OpenFolder(PathBuf),
     OpenEditor(PathBuf),
     ApplySuggestion,
@@ -735,6 +736,7 @@ impl SaveGameManagerApp {
                 );
             }
             GameAction::OpenControlsTab => self.detail_tab = DetailTab::Controls,
+            GameAction::OpenFoldersTab => self.detail_tab = DetailTab::Folders,
             GameAction::OpenFolder(path) => open_folder(&path),
             GameAction::OpenEditor(path) => self.open_file_in_editor(&path),
             GameAction::ApplySuggestion => {
@@ -1101,6 +1103,33 @@ impl SaveGameManagerApp {
             if let Some(d) = &game.detection {
                 ui.label(egui::RichText::new("Found by").color(pal.text_3));
                 ui.label(format!("{} · {}", d.source.display_name(), d.reason));
+                ui.end_row();
+            }
+            let steam_accounts = game.steam_account_roots();
+            if steam_accounts.len() >= 2 {
+                let synced = steam_accounts.iter().filter(|a| a.enabled).count();
+                let labels: Vec<String> = steam_accounts
+                    .iter()
+                    .map(|a| {
+                        let name = self.steam_account_display(&a.account);
+                        if a.enabled {
+                            name
+                        } else {
+                            format!("{name} (skipped)")
+                        }
+                    })
+                    .collect();
+                ui.label(egui::RichText::new("Steam accounts").color(pal.text_3));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{} ({synced}/{} synced)",
+                        labels.join(", "),
+                        steam_accounts.len()
+                    ));
+                    if ui.small_button("Choose accounts").clicked() {
+                        actions.push(GameAction::OpenFoldersTab);
+                    }
+                });
                 ui.end_row();
             }
             let extra = game.extra_roots.iter().filter(|r| r.enabled).count();
@@ -1599,6 +1628,53 @@ impl SaveGameManagerApp {
     ) {
         let id = game.id.clone();
 
+        let steam_accounts = game.steam_account_roots();
+        if steam_accounts.len() >= 2 {
+            glass_frame_2(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.strong("Steam accounts (partial sync)");
+                ui.small(
+                    egui::RichText::new(
+                        "Multiple Steam accounts have saves for this game. Uncheck accounts you want to skip during backup and restore.",
+                    )
+                    .color(pal.text_3),
+                );
+                let mut account_toggles: Vec<(SteamAccountId, AccountSync)> = Vec::new();
+                for acct in &steam_accounts {
+                    let mut checked = acct.enabled;
+                    let display = self.steam_account_display(&acct.account);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut checked, display).changed() {
+                            let sync = if checked { AccountSync::On } else { AccountSync::Off };
+                            account_toggles.push((acct.account.clone(), sync));
+                        }
+                        if ui.small_button("Open").clicked() {
+                            actions.push(GameAction::OpenFolder(acct.path.clone()));
+                        }
+                    });
+                    ui.small(
+                        egui::RichText::new(acct.path.display().to_string())
+                            .monospace()
+                            .color(pal.text_3),
+                    );
+                }
+                if steam_accounts.iter().all(|a| !a.enabled) {
+                    ui.small(
+                        egui::RichText::new("No Steam accounts selected: nothing will be backed up for this game.")
+                            .color(pal.warn_fg),
+                    );
+                }
+                if !account_toggles.is_empty() {
+                    self.with_game_mut(&id, |g| {
+                        for (account, sync) in account_toggles {
+                            g.set_steam_account_sync(&account, sync);
+                        }
+                    });
+                }
+            });
+            ui.add_space(8.0);
+        }
+
         // Primary folder.
         ui.strong("Save folder");
         let mut path_text = game.save_dir.display().to_string();
@@ -1703,7 +1779,12 @@ impl SaveGameManagerApp {
                         root.kind.display_name(),
                         if root.enabled { BadgeStyle::Accent } else { BadgeStyle::Subtle },
                     );
-                    ui.label(&root.label);
+                    let display_label = root
+                        .steam_account_id
+                        .as_ref()
+                        .map(|account| self.steam_account_display(account))
+                        .unwrap_or_else(|| root.label.clone());
+                    ui.label(display_label);
                     let c2 = ui.checkbox(&mut shared, "Same for every profile").changed();
                     if c1 || c2 {
                         root_edits.push((i, enabled, shared));

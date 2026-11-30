@@ -1,5 +1,6 @@
 //! The command line: `save_game_manager --<command> ...`. Without a command the desktop app opens.
 
+mod accounts;
 mod history;
 mod import;
 mod scan;
@@ -81,10 +82,16 @@ DETECTION:
         --scan                        Find installed games and their save locations, and track them
         --detect                      Same as --scan but only prints what it would do
         --protect <GAME_OR_PROVIDER>  Track matching scanned game(s) (e.g. 'retroarch' or 'elden')
-        --launch <GAME>               Launch a RetroArch game directly with its KBM profile
-        --print-udev-rule             Print the udev rule mouse look needs (install it once with sudo)
+        --label-steam-account <STEAM_ID> <LABEL>
+                                      Set (or clear if empty) a global label for a Steam account ID
+        --steam-accounts <GAME> <ID_OR_LABEL,...|all>
+                                      Sync only the chosen Steam account(s) for a multi-account game
         --update-db                   Download / refresh the save location database now
         --import-db <manifest.yaml>   Build the save location database from a local manifest file
+
+RETROARCH & CONTROLS:
+        --launch <GAME>               Launch a RetroArch game directly with its KBM profile
+        --print-udev-rule             Print the udev rule mouse look needs (install it once with sudo)
 
 BACKUP & SYNC:
         --sync-all                    Snapshot (and cloud-sync) every tracked game, then exit
@@ -143,8 +150,9 @@ pub fn run(args: Vec<String>) -> Result<Next> {
     // Held for the whole command by everything that writes the config or the repository.
     // (`--sync*` and `--wrap` take it themselves, the latter only around its two syncs.)
     let _lock = match command {
-        "--scan" | "--protect" | "--restore" | "--new-profile" | "--switch-profile" | "--reinstate"
-        | "--pull" | "--import-ludusavi" | "--compact-history" => Some(job_lock()?),
+        "--scan" | "--protect" | "--label-steam-account" | "--steam-accounts" | "--restore"
+        | "--new-profile" | "--switch-profile" | "--reinstate" | "--pull"
+        | "--import-ludusavi" | "--compact-history" => Some(job_lock()?),
         _ => None,
     };
     let exit = match command {
@@ -156,6 +164,8 @@ pub fn run(args: Vec<String>) -> Result<Next> {
         "--scan" => scan::run_scan(scan::RunMode::Apply)?,
         "--detect" => scan::run_scan(scan::RunMode::Preview)?,
         "--protect" => scan::run_protect(&args)?,
+        "--label-steam-account" => accounts::run_label_steam_account(&args)?,
+        "--steam-accounts" => accounts::run_steam_accounts(&args)?,
         "--launch" => scan::run_launch(&args)?,
         "--update-db" => scan::run_update_db()?,
         "--import-db" => scan::run_import_db(&args)?,
@@ -301,8 +311,9 @@ fn job_lock() -> Result<File> {
 mod tests {
     use super::*;
 
-    const COMMAND_SOURCES: [&str; 6] = [
+    const COMMAND_SOURCES: [&str; 7] = [
         include_str!("mod.rs"),
+        include_str!("accounts.rs"),
         include_str!("history.rs"),
         include_str!("import.rs"),
         include_str!("scan.rs"),

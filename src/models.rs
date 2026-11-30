@@ -4,6 +4,8 @@ pub use crate::kbm::keys::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use crate::steam_accounts::SteamAccountId;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// A tracked game's id, `<provider>:<slug>` (for example `steam:elden_ring`). Its own type so
@@ -577,6 +579,13 @@ pub struct GameEntry {
     /// RetroArch launcher, core, save-state, and per-game Mouse & Keyboard override settings.
     #[serde(default)]
     pub retroarch: Option<RetroArchGameMeta>,
+    /// Canonical Steam 32-bit account ID associated with `save_dir` (if per-account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_steam_account_id: Option<SteamAccountId>,
+    /// Whether the primary save folder (`save_dir`) participates in backup/sync (can be turned
+    /// off per account for multi-account Steam partial sync).
+    #[serde(default = "default_true")]
+    pub primary_root_enabled: bool,
 }
 
 impl Default for GameEntry {
@@ -610,6 +619,8 @@ impl Default for GameEntry {
             backup_on_exit: None,
             registry_keys: Vec::new(),
             retroarch: None,
+            primary_steam_account_id: None,
+            primary_root_enabled: true,
         }
     }
 }
@@ -664,6 +675,26 @@ pub struct SaveRoot {
     /// Portable form of `path`.
     #[serde(default)]
     pub template: Option<String>,
+    /// Canonical Steam 32-bit account ID owning this root, when a game separates saves by account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_account_id: Option<SteamAccountId>,
+}
+
+/// Whether one Steam account's saves of a game are backed up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountSync {
+    On,
+    Off,
+}
+
+/// Summary of one Steam-account-scoped root on a [`GameEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamAccountRoot {
+    pub account: SteamAccountId,
+    pub is_primary: bool,
+    pub extra_index: Option<usize>,
+    pub enabled: bool,
+    pub path: PathBuf,
 }
 
 /// How a save location was found.
@@ -806,7 +837,10 @@ impl GameEntry {
     pub fn primary_root(&self) -> SaveRoot {
         SaveRoot {
             id: PRIMARY_ROOT_ID.to_string(),
-            label: "Saves".to_string(),
+            label: match &self.primary_steam_account_id {
+                Some(account) => account.root_label(),
+                None => "Saves".to_string(),
+            },
             kind: RootKind::Saves,
             path: self.save_dir.clone(),
             include: match &self.sync_selection {
@@ -814,17 +848,63 @@ impl GameEntry {
                 SyncSelectionMode::SelectedFiles(list) => list.clone(),
             },
             exclude: Vec::new(),
-            enabled: true,
+            enabled: self.primary_root_enabled,
             shared_across_profiles: false,
             template: self.save_dir_template.clone(),
+            steam_account_id: self.primary_steam_account_id.clone(),
         }
     }
 
     /// All enabled roots, primary first.
     pub fn active_roots(&self) -> Vec<SaveRoot> {
-        let mut out = vec![self.primary_root()];
+        let mut out = Vec::new();
+        if self.primary_root_enabled {
+            out.push(self.primary_root());
+        }
         out.extend(self.extra_roots.iter().filter(|r| r.enabled).cloned());
         out
+    }
+
+    /// Every root (primary + extra) associated with a specific Steam account ID.
+    pub fn steam_account_roots(&self) -> Vec<SteamAccountRoot> {
+        let mut out = Vec::new();
+        if let Some(account) = &self.primary_steam_account_id {
+            out.push(SteamAccountRoot {
+                account: account.clone(),
+                is_primary: true,
+                extra_index: None,
+                enabled: self.primary_root_enabled,
+                path: self.save_dir.clone(),
+            });
+        }
+        for (idx, root) in self.extra_roots.iter().enumerate() {
+            if let Some(account) = &root.steam_account_id {
+                out.push(SteamAccountRoot {
+                    account: account.clone(),
+                    is_primary: false,
+                    extra_index: Some(idx),
+                    enabled: root.enabled,
+                    path: root.path.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Turns backing up `account`'s save folders of this game on or off. Returns whether the
+    /// game has any folder of that account.
+    pub fn set_steam_account_sync(&mut self, account: &SteamAccountId, sync: AccountSync) -> bool {
+        let enabled = sync == AccountSync::On;
+        let mut matched = false;
+        if self.primary_steam_account_id.as_ref() == Some(account) {
+            self.primary_root_enabled = enabled;
+            matched = true;
+        }
+        for root in self.extra_roots.iter_mut().filter(|r| r.steam_account_id.as_ref() == Some(account)) {
+            root.enabled = enabled;
+            matched = true;
+        }
+        matched
     }
 
     /// Display name of the profile with `id` ("" = main).
@@ -964,6 +1044,9 @@ pub struct AppConfig {
     /// RetroArch binary name or full path used by the RetroArch game launcher.
     #[serde(default = "default_retroarch_binary")]
     pub retroarch_binary: String,
+    /// Global user-defined labels for Steam accounts, keyed by canonical 32-bit Steam AccountID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub steam_account_labels: BTreeMap<SteamAccountId, String>,
 }
 
 fn default_safety_keep() -> u32 {
@@ -1051,6 +1134,35 @@ impl AppConfig {
     /// True when a cloud / remote copy can be used (custom remote or GitHub credentials).
     pub fn remote_configured(&self) -> bool {
         self.custom_remote().is_some() || self.auth.has_remote_credentials()
+    }
+
+    /// The label the user gave this Steam account, if any.
+    pub fn steam_account_label(&self, account: &SteamAccountId) -> Option<&str> {
+        self.steam_account_labels
+            .get(account)
+            .map(String::as_str)
+            .filter(|label| !label.trim().is_empty())
+    }
+
+    /// Sets the account's label; a blank label removes it.
+    pub fn set_steam_account_label(&mut self, account: &SteamAccountId, label: &str) {
+        let label = label.trim();
+        if label.is_empty() {
+            self.steam_account_labels.remove(account);
+        } else {
+            self.steam_account_labels.insert(account.clone(), label.to_string());
+        }
+    }
+
+    /// "Label (111)", else "Persona (111)", else "Steam 111".
+    pub fn format_steam_account(&self, account: &SteamAccountId, persona_hint: Option<&str>) -> String {
+        if let Some(label) = self.steam_account_label(account) {
+            format!("{label} ({account})")
+        } else if let Some(persona) = persona_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("{persona} ({account})")
+        } else {
+            format!("Steam {account}")
+        }
     }
 }
 

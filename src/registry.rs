@@ -77,6 +77,7 @@ pub fn ensure_registry_root(game: &mut GameEntry) {
             shared_across_profiles: false,
             // The staging folder is local to each PC; other PCs build their own.
             template: None,
+            steam_account_id: None,
         }),
     }
 }

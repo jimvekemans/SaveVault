@@ -3,9 +3,13 @@
 use super::{Exit, arg, ensure_db, find_game_id, load, load_db};
 use crate::config::save_config;
 use crate::detect::db::{Refresh, UpdateOutcome, default_db_dir, import_manifest_file, update_database};
-use crate::detect::{AUTO_ENABLE_CONFIDENCE, Detection, ScanSummary, merge_scan_results, scan_installed_games};
-use crate::models::{AppConfig, GameEntry};
+use crate::detect::{
+    AUTO_ENABLE_CONFIDENCE, Detection, LARGE_SECONDARY_ROOT_BYTES, ScanSummary, merge_scan_results,
+    scan_installed_games,
+};
+use crate::models::{AccountSync, AppConfig, GameEntry};
 use crate::retroarch::{BridgeLifetime, launch_retroarch_game};
+use crate::steam_accounts::{DiscoveredSteamAccount, display_name_of, gather_steam_accounts};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -20,7 +24,7 @@ pub(super) fn run_scan(mode: RunMode) -> Result<Exit> {
     let (config_path, mut config) = load()?;
     let db = ensure_db(&config);
     let scanned = scan_installed_games(&config.provider_libraries, db.as_ref(), config.config_roots());
-    print_scanned_games(&scanned);
+    print_scanned_games(&config, &scanned);
 
     let summary = merge_scan_results(&mut config, scanned);
     print_scan_summary(&config, &summary);
@@ -34,7 +38,8 @@ pub(super) fn run_scan(mode: RunMode) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-fn print_scanned_games(scanned: &[(GameEntry, Detection)]) {
+fn print_scanned_games(config: &AppConfig, scanned: &[(GameEntry, Detection)]) {
+    let discovered_accounts = gather_steam_accounts(&config.provider_libraries);
     println!("Installed games found: {}\n", scanned.len());
     for (game, detection) in scanned {
         let mark = if detection.info.confidence >= AUTO_ENABLE_CONFIDENCE { "ok " } else { " ? " };
@@ -45,19 +50,31 @@ fn print_scanned_games(scanned: &[(GameEntry, Detection)]) {
             detection.info.confidence,
             detection.info.source.display_name()
         );
-        print_detected_locations(detection);
+        print_detected_locations(config, &discovered_accounts, detection);
     }
 }
 
-fn print_detected_locations(detection: &Detection) {
+fn print_detected_locations(
+    config: &AppConfig,
+    discovered_accounts: &[DiscoveredSteamAccount],
+    detection: &Detection,
+) {
     for (i, root) in detection.saves.iter().enumerate() {
         let include = if root.include.is_empty() {
             String::new()
         } else {
             format!("  [{}]", root.include.join(", "))
         };
+        let acct_tag = root
+            .steam_account_id
+            .as_ref()
+            .map(|account| {
+                let persona = display_name_of(discovered_accounts, account);
+                format!("  <{}>", config.format_steam_account(account, persona))
+            })
+            .unwrap_or_default();
         println!(
-            "        {} {}{include}  ({} file(s), {:.1} MB)",
+            "        {} {}{include}{acct_tag}  ({} file(s), {:.1} MB)",
             if i == 0 { "saves:" } else { "  also:" },
             root.path.display(),
             root.stats.files,
@@ -93,6 +110,21 @@ fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
                 root.path.display()
             );
         }
+    }
+    for added in &summary.account_folders_added {
+        let game = config.games.iter().find(|g| g.id == added.game).map_or(added.game.as_str(), |g| g.name.as_str());
+        let note = match added.sync {
+            AccountSync::On => String::new(),
+            AccountSync::Off => format!(
+                " (left off: over {} MB; turn it on with --steam-accounts)",
+                LARGE_SECONDARY_ROOT_BYTES / 1_048_576
+            ),
+        };
+        println!(
+            "  new Steam account folder for {game}: {} at {}{note}",
+            config.format_steam_account(&added.account, None),
+            added.path.display()
+        );
     }
 }
 

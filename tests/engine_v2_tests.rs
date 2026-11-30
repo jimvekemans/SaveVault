@@ -1,7 +1,12 @@
 //! End-to-end tests for the v2 engine: two-way sync between machines, conflicts, safety
 //! backups, profiles, multi-root games, mod fingerprints, detection, and config migration.
 
-use save_game_manager::models::{GameId, RemoteMode, RepoLayout, Secret, StoreState};
+use save_game_manager::models::{AccountSync, GameId, RemoteMode, RepoLayout, Secret, StoreState};
+use save_game_manager::steam_accounts::SteamAccountId;
+
+fn account(raw: &str) -> SteamAccountId {
+    SteamAccountId::parse(raw).unwrap()
+}
 use save_game_manager::config::{default_config, load_config, save_config};
 use save_game_manager::detect::db::SaveDb;
 use save_game_manager::detect::{ConfigRoots, 
@@ -1640,4 +1645,120 @@ fn linked_copy_on_another_store_does_not_overwrite_a_paused_store() {
     sync_with(&mut cfg, "gog:linked_game", StorePause::Respect);
 
     assert_eq!(read(&steam_dir.join("slot.sav")), "steam copy", "a paused store's saves are left alone");
+}
+
+#[test]
+fn steam_multi_account_userdata_partial_sync_and_preserves_toggles_on_rescan() {
+    let tmp = TempDir::new().unwrap();
+    let steam = tmp.path().join("Steam");
+    let libs = fake_steam(&steam, &[("4200", "Family Co-op", "FamilyCoop")]);
+    let acc1 = steam.join("userdata/111/4200/remote");
+    let acc2 = steam.join("userdata/222/4200/remote");
+    write(&acc1.join("slot.sav"), "alice v1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&acc2.join("slot.sav"), "bob v1");
+
+    let mut cfg = machine(tmp.path(), "pc", None);
+    cfg.provider_libraries = libs.clone();
+    merge_scan_results(&mut cfg, scan_installed_games(&libs, None, ConfigRoots::Skip));
+    assert_eq!(cfg.games.len(), 1);
+    let g = &cfg.games[0];
+    let accounts = g.steam_account_roots();
+    assert_eq!(accounts.len(), 2, "{accounts:?}");
+    assert!(accounts.iter().any(|a| a.account == account("111")));
+    assert!(accounts.iter().any(|a| a.account == account("222")));
+
+    // Label globally (the 64-bit ID of 111 and the 32-bit ID of 222 name the same accounts).
+    cfg.set_steam_account_label(&account("76561197960265839"), "Alice");
+    cfg.set_steam_account_label(&account("222"), "Bob");
+    assert_eq!(cfg.format_steam_account(&account("111"), None), "Alice (111)");
+
+    let id = cfg.games[0].id.clone();
+    assert!(cfg.games[0].set_steam_account_sync(&account("222"), AccountSync::Off));
+
+    // Sync only Alice (111): Bob (222) is excluded from the mirror.
+    let first = sync(&mut cfg, id.as_str());
+    assert_eq!(first.uploaded, vec![id.as_str()]);
+    let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0].commit_hash.clone();
+
+    // Now test the reverse direction: disable the primary root (Bob 222) if primary happened to be 222,
+    // or ensure Alice (111) is restored while Bob (222)'s live progress stays untouched.
+    write(&acc1.join("slot.sav"), "alice v2");
+    write(&acc2.join("slot.sav"), "bob local untouched");
+    rollback_game_to_commit(&mut cfg, &id, &Revision::new(&snap), RemoteMode::LocalOnly).unwrap();
+    assert_eq!(read(&acc1.join("slot.sav")), "alice v1");
+    assert_eq!(read(&acc2.join("slot.sav")), "bob local untouched");
+
+    // Re-scanning preserves the disabled toggle for Bob (222) and picks up a new third account (333).
+    let acc3 = steam.join("userdata/333/4200/remote");
+    write(&acc3.join("slot.sav"), "charlie v1");
+    let rescan = merge_scan_results(&mut cfg, scan_installed_games(&libs, None, ConfigRoots::Skip));
+    let after = cfg.games[0].steam_account_roots();
+    assert_eq!(after.len(), 3, "{after:?}");
+    assert!(after.iter().find(|a| a.account == account("111")).unwrap().enabled);
+    assert!(!after.iter().find(|a| a.account == account("222")).unwrap().enabled);
+    assert!(after.iter().find(|a| a.account == account("333")).unwrap().enabled);
+    let reported: Vec<(&SteamAccountId, AccountSync)> =
+        rescan.account_folders_added.iter().map(|a| (&a.account, a.sync)).collect();
+    assert_eq!(reported, vec![(&account("333"), AccountSync::On)], "the scan says what it attached");
+}
+
+#[test]
+fn steam_multi_account_subfolders_split_label_and_partial_sync() {
+    let tmp = TempDir::new().unwrap();
+    let steam = tmp.path().join("Steam");
+    let libs = fake_steam(&steam, &[("1245620", "ELDEN RING", "ELDEN RING")]);
+    // Manifest names only the parent EldenRing folder (without `<storeUserId>`); detection
+    // splits it automatically when 2+ Steam account subfolders exist underneath.
+    let parent_yaml = "\"Elden Ring\":\n  files:\n    \"<winAppData>/EldenRing\":\n      tags: [save]\n      when: [{os: windows}]\n  steam: {id: 1245620}\n";
+    let db = SaveDb::from_manifest_yaml(parent_yaml.as_bytes()).unwrap();
+    let pfx_roaming = steam.join("steamapps/compatdata/1245620/pfx/drive_c/users/steamuser/AppData/Roaming/EldenRing");
+    let acc1_dir = pfx_roaming.join("76561197960265839"); // 111
+    let acc2_dir = pfx_roaming.join("76561197960265950"); // 222
+    write(&acc1_dir.join("ER0000.sl2"), "111 v1");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&acc2_dir.join("ER0000.sl2"), "222 v1");
+
+    let mut cfg = machine(tmp.path(), "pc", None);
+    cfg.provider_libraries = libs.clone();
+    merge_scan_results(&mut cfg, scan_installed_games(&libs, Some(&db), ConfigRoots::Skip));
+    assert_eq!(cfg.games.len(), 1);
+    let roots = cfg.games[0].steam_account_roots();
+    assert_eq!(roots.len(), 2, "{roots:?}");
+
+    // Disable whichever account landed as primary (222, newest) and sync only 111!
+    let primary_id = cfg.games[0].primary_steam_account_id.clone().unwrap();
+    let other_id = if primary_id == account("222") { "111" } else { "222" };
+    assert!(cfg.games[0].set_steam_account_sync(&primary_id, AccountSync::Off));
+    let id = GameId::new("steam:elden_ring");
+    sync(&mut cfg, id.as_str());
+    let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0].commit_hash.clone();
+
+    let (kept_dir, skipped_dir, expected_kept) = if other_id == "111" {
+        (&acc1_dir, &acc2_dir, "111 v1")
+    } else {
+        (&acc2_dir, &acc1_dir, "222 v1")
+    };
+    write(&kept_dir.join("ER0000.sl2"), "overwrite me");
+    write(&skipped_dir.join("ER0000.sl2"), "keep skipped local");
+    rollback_game_to_commit(&mut cfg, &id, &Revision::new(&snap), RemoteMode::LocalOnly).unwrap();
+    assert_eq!(read(&kept_dir.join("ER0000.sl2")), expected_kept);
+    assert_eq!(read(&skipped_dir.join("ER0000.sl2")), "keep skipped local");
+}
+
+#[test]
+fn game_with_every_folder_switched_off_says_so() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "pc", None);
+    let dir = tmp.path().join("saves");
+    write(&dir.join("slot.sav"), "v1");
+    let mut g = game("Quiet Game", dir);
+    g.primary_root_enabled = false;
+    cfg.games.push(g);
+
+    let outcome = sync(&mut cfg, "steam:quiet_game");
+
+    assert!(outcome.uploaded.is_empty());
+    assert_eq!(outcome.skipped, vec![(GameId::new("steam:quiet_game"), SkipReason::AllFoldersOff)]);
+    assert!(!outcome.skipped[0].1.needs_attention());
 }

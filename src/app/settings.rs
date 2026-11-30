@@ -99,9 +99,135 @@ impl SaveGameManagerApp {
                 self.announce_store_toggle(provider, enabled, tracked.get(&provider).copied().unwrap_or(0));
             }
             if toggled.is_some() || folders_changed {
+                self.discovered_steam_accounts = gather_steam_accounts(&self.config.provider_libraries);
                 self.persist_config();
             }
         });
+    }
+
+    /// Labels for Steam accounts, used by every multi-account game.
+    pub(super) fn render_steam_accounts(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        let accounts = self.gather_known_accounts();
+        glass_frame_1(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong("Steam accounts");
+            ui.label(
+                egui::RichText::new(
+                    "Label Steam account IDs globally (accepts 32-bit Account IDs or 17-digit SteamID64s). \
+                     Labels apply across every multi-account or family-shared Steam game.",
+                )
+                .color(pal.text_2),
+            );
+            ui.separator();
+            let mut changed = false;
+            if accounts.is_empty() {
+                ui.small(
+                    egui::RichText::new("No Steam accounts discovered yet. Add an ID below or run Find games now.")
+                        .color(pal.text_3),
+                );
+            } else {
+                changed |= self.render_account_label_rows(ui, pal, &accounts);
+            }
+            ui.add_space(6.0);
+            changed |= self.render_add_account_label(ui, pal);
+            if changed {
+                self.persist_config();
+            }
+        });
+    }
+
+    /// Accounts found on this PC, labelled by the user, or owning a game's save folder.
+    fn gather_known_accounts(&self) -> BTreeSet<SteamAccountId> {
+        let discovered = self.discovered_steam_accounts.iter().map(|a| a.account.clone());
+        let labelled = self.config.steam_account_labels.keys().cloned();
+        let in_games = self.config.games.iter().flat_map(|g| g.steam_account_roots()).map(|r| r.account);
+        discovered.chain(labelled).chain(in_games).collect()
+    }
+
+    /// One row per account: id (SteamID64 on hover), Steam name, label editor. Returns whether
+    /// a label changed.
+    fn render_account_label_rows(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, accounts: &BTreeSet<SteamAccountId>) -> bool {
+        let mut changed = false;
+        egui::Grid::new("steam_account_labels_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+            for account in accounts {
+                match self.render_account_label_row(ui, pal, account) {
+                    LabelEdit::Unchanged => {}
+                    LabelEdit::Saved(label) => {
+                        self.config.set_steam_account_label(account, &label);
+                        changed = true;
+                    }
+                    LabelEdit::Cleared => {
+                        self.config.set_steam_account_label(account, "");
+                        self.steam_account_drafts.remove(account);
+                        changed = true;
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        changed
+    }
+
+    fn render_account_label_row(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, account: &SteamAccountId) -> LabelEdit {
+        let persona = display_name_of(&self.discovered_steam_accounts, account).map(str::to_string);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(account.as_str()).monospace())
+                .on_hover_text(format!("SteamID64: {}", account.steam_id64()));
+            if let Some(persona) = &persona {
+                render_badge(ui, pal, persona, BadgeStyle::Subtle);
+            }
+        });
+        let saved_label = self.config.steam_account_label(account).unwrap_or_default().to_string();
+        let draft = self.steam_account_drafts.entry(account.clone()).or_insert(saved_label);
+        let response = ui.add(
+            egui::TextEdit::singleline(draft)
+                .hint_text("e.g. Alice, Kids, My Main")
+                .desired_width(220.0),
+        );
+        let edit = if (response.changed() && !draft.trim().is_empty()) || response.lost_focus() {
+            LabelEdit::Saved(draft.clone())
+        } else {
+            LabelEdit::Unchanged
+        };
+        let has_label = self.config.steam_account_label(account).is_some();
+        if has_label && ui.small_button("Clear").clicked() {
+            return LabelEdit::Cleared;
+        }
+        edit
+    }
+
+    /// "Add account ID: [id] [label] Save label". Returns whether a label was saved.
+    fn render_add_account_label(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) -> bool {
+        let mut saved = false;
+        let account = SteamAccountId::parse(&self.new_steam_account_id);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Add account ID:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_steam_account_id)
+                    .hint_text("Account ID or SteamID64")
+                    .desired_width(170.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_steam_account_label)
+                    .hint_text("Label")
+                    .desired_width(160.0),
+            );
+            let can_add = account.is_some() && !self.new_steam_account_label.trim().is_empty();
+            if ui.add_enabled(can_add, egui::Button::new("Save label")).clicked()
+                && let Some(account) = &account
+            {
+                let label = self.new_steam_account_label.trim().to_string();
+                self.config.set_steam_account_label(account, &label);
+                self.steam_account_drafts.insert(account.clone(), label);
+                self.new_steam_account_id.clear();
+                self.new_steam_account_label.clear();
+                saved = true;
+            }
+        });
+        if !self.new_steam_account_id.trim().is_empty() && account.is_none() {
+            ui.small(egui::RichText::new("Enter a positive Steam3 Account ID or 17-digit SteamID64.").color(pal.warn_fg));
+        }
+        saved
     }
 
     fn gather_tracked_counts(&self) -> HashMap<Provider, usize> {
@@ -135,6 +261,8 @@ impl SaveGameManagerApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.render_game_stores(ui, pal);
+                ui.add_space(8.0);
+                self.render_steam_accounts(ui, pal);
                 ui.add_space(8.0);
                 glass_frame_1(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1274,4 +1402,11 @@ fn render_library_folders(
         changed = true;
     }
     changed
+}
+
+/// What the user did with one account's label this frame.
+enum LabelEdit {
+    Unchanged,
+    Saved(String),
+    Cleared,
 }
