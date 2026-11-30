@@ -572,6 +572,8 @@ mod tests {
         }
     }
 
+    // Needs a case-sensitive filesystem (Linux, where Wine prefixes live).
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolves_windows_placeholders_inside_prefix_case_insensitively() {
         let tmp = TempDir::new().unwrap();

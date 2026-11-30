@@ -252,6 +252,8 @@ mod tests {
         assert_eq!(drive.resolve("c:/Program Files (x86)/Diablo IV/"), Some(expected));
     }
 
+    // Wine paths use `/`; on Windows `D:` would start a drive path instead.
+    #[cfg(unix)]
     #[test]
     fn resolve_uses_dosdevices_for_other_drive_letters() {
         let drive = WindowsDrive {
@@ -272,6 +274,9 @@ mod tests {
         assert_eq!(drive.resolve(r"D:\Games\Overwatch"), Some(PathBuf::from(r"D:\Games\Overwatch")));
     }
 
+    // Needs a case-sensitive filesystem (Linux, where Wine prefixes live); on macOS and
+    // Windows the first spelling tried already exists.
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolve_matches_wine_paths_case_insensitively() {
         let tmp = TempDir::new().unwrap();
