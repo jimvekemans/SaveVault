@@ -19,7 +19,7 @@ use crate::auth::{
     read_public_key_for_private_key, remote_url_for_auth, upload_ssh_public_key_to_github,
     verify_github_token,
 };
-use crate::autostart::{Autostart, set_system_autostart};
+use crate::autostart::{Autostart, MenuEntry, set_system_autostart};
 use crate::config::{default_config_path, load_config, save_config};
 use crate::detect::db::{Refresh, SaveDb, UpdateOutcome, default_db_dir, update_database};
 use crate::detect::heuristics::{Candidate, learn_from_session};
@@ -1544,20 +1544,29 @@ impl SaveGameManagerApp {
         let allow_download = self.config.auto_update_detection_db;
         let started = self.run_job("Loading save location database", move |_, ctx| {
             let dir = default_db_dir();
-            let mut note = String::new();
+            let mut refresh_failed = false;
             if allow_download {
                 match update_database(&dir, Refresh::WhenStale) {
                     Ok(UpdateOutcome::Updated { games }) => {
                         ctx.log(LogLevel::Success, "detect", format!("Save location database updated ({games} games)."));
                     }
                     Ok(_) => {}
-                    Err(err) => note = format!("Save location database could not be refreshed: {err}"),
+                    Err(err) => {
+                        // Offline is normal; the details go to the Activity log, not the status line.
+                        ctx.log(LogLevel::Warning, "detect", format!("Save location database not refreshed: {err:#}"));
+                        refresh_failed = true;
+                    }
                 }
             }
             let db = SaveDb::load_from_dir(&dir).ok().flatten().map(Arc::new);
+            let note = if refresh_failed && db.is_none() {
+                "The save location database downloads when SaveVault can reach the internet; until then it uses its own scan."
+            } else {
+                ""
+            };
             Ok(JobOutput {
-                is_error: db.is_none() && !note.is_empty(),
-                message: note,
+                is_error: false,
+                message: note.to_string(),
                 payload: JobPayload::Db(db),
             })
         });
@@ -2513,7 +2522,6 @@ pub enum StartWindow {
 }
 
 pub fn run(start_window: StartWindow) -> Result<()> {
-    crate::autostart::ensure_linux_desktop_integration();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)

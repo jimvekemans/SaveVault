@@ -318,12 +318,25 @@ OpenGL / X11 / Wayland libraries `eframe` needs.
 cargo run --release
 ```
 
-Linux AppImage:
+Packages (each script has `--help`):
 
 ```bash
-./scripts/build_appimage.sh            # writes dist/SaveVault-<arch>.AppImage
-./scripts/build_appimage.sh --skip-cargo-build
+./scripts/build_appimage.sh            # Linux: dist/SaveVault-<version>-<arch>.AppImage
+./scripts/build_macos.sh               # macOS: dist/SaveVault-<version>-macos-universal.dmg
+pwsh scripts/build_windows.ps1         # Windows: dist/SaveVault-<version>-windows-x86_64.zip
 ```
+
+The AppImage script checks the desktop file and AppStream metadata with `desktop-file-validate`
+and `appstreamcli` when they are installed. Build release AppImages on the oldest Ubuntu LTS in
+standard support (22.04 at the time of writing) so they run on older distributions too. The
+AppImage does not add itself to the app menu; Settings › "Show SaveVault in the app menu" does
+that on request.
+
+Releases: pushing a tag such as `v1.0.0` (or `v1.0.0-rc.1` for a pre-release) runs
+`.github/workflows/release.yml`, which builds all three packages on GitHub Actions, smoke-tests
+them (the AppImage also offline under X11, as AppImageHub tests it) and publishes them as a
+GitHub release. `.github/workflows/ci.yml` runs clippy and the tests on Linux, Windows and macOS
+for every push to `main`.
 
 ## Testing
 
@@ -332,9 +345,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-176 tests: 117 unit tests next to the code (patterns, templates, database, heuristics, mods,
+189 tests: 128 unit tests next to the code (patterns, templates, database, heuristics, mods,
 watcher, archive safety, git helpers, launchers, RetroArch/KBM + bridge, save editor, Steam
-accounts), 21 in the original integration suite (`tests/integration_tests.rs`), and 38
+accounts), 1 help check in the mouse-look bridge, 21 in the original integration suite (`tests/integration_tests.rs`), and 39
 end-to-end engine tests (`tests/engine_v2_tests.rs`) that run two simulated PCs against a bare git remote: transfer,
 conflicts and policies, offline divergence, cloud catalog, reinstall and unplugged-drive cases,
 profiles, multi-folder games, mod fingerprints, detection, and config migration.

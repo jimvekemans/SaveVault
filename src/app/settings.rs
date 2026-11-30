@@ -53,6 +53,23 @@ fn render_github_username_row(
 }
 
 impl SaveGameManagerApp {
+    /// "Show SaveVault in the app menu": adds or removes the menu entry and icons (Linux).
+    fn render_app_menu_switch(&mut self, ui: &mut egui::Ui) {
+        let mut shown = crate::autostart::app_menu_entry() == MenuEntry::Present;
+        let response = ui
+            .checkbox(&mut shown, "Show SaveVault in the app menu")
+            .on_hover_text("Adds a launcher with the SaveVault icon to your desktop's app menu. Off removes it again.");
+        if !response.changed() {
+            return;
+        }
+        let entry = if shown { MenuEntry::Present } else { MenuEntry::Absent };
+        match crate::autostart::set_app_menu_entry(entry) {
+            Ok(path) if shown => self.set_status(format!("Added SaveVault to the app menu ({}).", path.display()), false),
+            Ok(_) => self.set_status("Removed SaveVault from the app menu.", false),
+            Err(err) => self.set_status(format!("Could not change the app-menu entry: {err:#}"), true),
+        }
+    }
+
     /// One switch per game store. Off stops finding its games and pauses the tracked ones.
     pub(super) fn render_game_stores(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let platform = Platform::current();
@@ -340,6 +357,9 @@ impl SaveGameManagerApp {
                         } else {
                             Autostart::Disabled
                         });
+                    }
+                    if Platform::current() == Platform::Linux {
+                        self.render_app_menu_switch(ui);
                     }
 
                     ui.separator();

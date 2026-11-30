@@ -168,13 +168,20 @@ impl SaveGameManagerApp {
     /// "Look in:" with a switch for every store that has a folder on this PC.
     fn render_onboarding_store_choice(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let mut changed = false;
+        let tracked: BTreeSet<Provider> = self.config.games.iter().map(|g| g.provider).collect();
+        let is_present = |library: &ProviderLibraryConfig| {
+            tracked.contains(&library.provider) || library.library_paths.iter().any(|path| path.exists())
+        };
+        if !self.config.provider_libraries.iter().any(is_present) {
+            ui.label(
+                egui::RichText::new("No game store folders found on this PC yet. You can add games yourself.")
+                    .color(pal.text_2),
+            );
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Look in:").color(pal.text_2));
-            let tracked: BTreeSet<Provider> = self.config.games.iter().map(|g| g.provider).collect();
-            let present = self.config.provider_libraries.iter_mut().filter(|library| {
-                tracked.contains(&library.provider) || library.library_paths.iter().any(|path| path.exists())
-            });
-            for library in present {
+            for library in self.config.provider_libraries.iter_mut().filter(|l| is_present(l)) {
                 changed |= ui.checkbox(&mut library.enabled, library.provider.display_name()).changed();
             }
         });

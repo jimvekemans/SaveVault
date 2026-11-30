@@ -1,5 +1,6 @@
 use crate::logo::{SVG_LOGO, build_app_icon_png};
 use crate::models::Platform;
+use crate::files::{FileAccess, write_file_atomically};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -126,51 +127,64 @@ fn write_asset(path: &Path, bytes: &[u8]) {
     let _ = fs::write(path, bytes);
 }
 
-/// Installs SaveVault's `.desktop` entry and icons under `$XDG_DATA_HOME` so Linux
-/// Wayland/X11 docks and taskbars match the running window (`app_id = "savevault"`) to its icon.
-pub fn ensure_linux_desktop_integration() {
+/// Whether SaveVault has an entry in the desktop's app menu (Linux; always `Absent` elsewhere).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuEntry {
+    Present,
+    Absent,
+}
+
+/// The menu entry is named after the window's app id (`savevault`), so Wayland docks and
+/// taskbars show its icon for the running window.
+const MENU_ENTRY_FILE: &str = "applications/savevault.desktop";
+const MENU_ICON_FILES: [&str; 3] = [
+    "icons/hicolor/scalable/apps/savevault.svg",
+    "icons/hicolor/64x64/apps/savevault.png",
+    "icons/hicolor/256x256/apps/savevault.png",
+];
+
+pub fn app_menu_entry() -> MenuEntry {
+    let installed = Platform::current() == Platform::Linux
+        && dirs::data_local_dir().is_some_and(|data| data.join(MENU_ENTRY_FILE).is_file());
+    if installed { MenuEntry::Present } else { MenuEntry::Absent }
+}
+
+/// Adds or removes SaveVault's app-menu entry and icons under `$XDG_DATA_HOME` (Linux only).
+/// Only done when the user switches it on in Settings; nothing is written on start.
+pub fn set_app_menu_entry(entry: MenuEntry) -> Result<PathBuf> {
     if Platform::current() != Platform::Linux {
-        return;
+        anyhow::bail!("An app-menu entry is only added on Linux.");
     }
-    let Some(data_dir) = dirs::data_local_dir() else {
-        return;
-    };
-    let Ok(exe_path) = resolve_launch_exe() else {
-        return;
-    };
-
-    let svg_hicolor = data_dir
-        .join("icons")
-        .join("hicolor")
-        .join("scalable")
-        .join("apps")
-        .join("savevault.svg");
-    let svg_root = data_dir.join("icons").join("savevault.svg");
-    write_asset(&svg_hicolor, SVG_LOGO.as_bytes());
-    write_asset(&svg_root, SVG_LOGO.as_bytes());
-
-    let png_bytes = build_app_icon_png();
-    let png_64 = data_dir
-        .join("icons")
-        .join("hicolor")
-        .join("64x64")
-        .join("apps")
-        .join("savevault.png");
-    write_asset(&png_64, &png_bytes);
-
-    let png_256 = data_dir
-        .join("icons")
-        .join("hicolor")
-        .join("256x256")
-        .join("apps")
-        .join("savevault.png");
-    if !png_256.is_file() {
-        let pixmap = data_dir.join("pixmaps").join("savevault.png");
-        write_asset(&pixmap, &png_bytes);
+    let data = dirs::data_local_dir().context("Could not find the user data folder ($XDG_DATA_HOME)")?;
+    match entry {
+        MenuEntry::Present => install_menu_entry_at(&data, &resolve_launch_exe()?),
+        MenuEntry::Absent => remove_menu_entry_at(&data),
     }
+}
 
-    let desktop_path = data_dir.join("applications").join("savevault.desktop");
-    let desktop_contents = format!(
+fn install_menu_entry_at(data: &Path, exe: &Path) -> Result<PathBuf> {
+    let png = build_app_icon_png();
+    let icons: [&[u8]; 3] = [SVG_LOGO.as_bytes(), &png, &png];
+    for (file, bytes) in MENU_ICON_FILES.iter().zip(icons) {
+        write_file_atomically(&data.join(file), bytes, FileAccess::KeepExisting)?;
+    }
+    let desktop_path = data.join(MENU_ENTRY_FILE);
+    write_file_atomically(&desktop_path, menu_entry_contents(exe).as_bytes(), FileAccess::KeepExisting)?;
+    Ok(desktop_path)
+}
+
+fn remove_menu_entry_at(data: &Path) -> Result<PathBuf> {
+    let desktop_path = data.join(MENU_ENTRY_FILE);
+    for file in MENU_ICON_FILES.iter().map(|f| data.join(f)).chain([desktop_path.clone()]) {
+        if file.is_file() {
+            fs::remove_file(&file).with_context(|| format!("Failed to remove {}", file.display()))?;
+        }
+    }
+    Ok(desktop_path)
+}
+
+fn menu_entry_contents(exe: &Path) -> String {
+    format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
@@ -178,14 +192,13 @@ pub fn ensure_linux_desktop_integration() {
          GenericName=Game Save Manager\n\
          Comment=Automatic game save backup, profiles, rollback and sync\n\
          Exec=\"{}\"\n\
-         Icon={}\n\
+         Icon=savevault\n\
          Terminal=false\n\
-         Categories=Utility;Game;\n\
+         Categories=Utility;Archiving;\n\
+         Keywords=game;save;backup;git;steam;gog;epic;\n\
          StartupWMClass=savevault\n",
-        exe_path.display(),
-        svg_hicolor.display()
-    );
-    write_asset(&desktop_path, desktop_contents.as_bytes());
+        exe.display()
+    )
 }
 
 /// Configures SaveVault to run (or stop running) automatically at login on the current platform.
@@ -216,4 +229,32 @@ pub fn set_system_autostart(autostart: Autostart) -> Result<PathBuf> {
         icon_path.as_deref(),
     )?;
     Ok(target_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn menu_entry_is_added_and_removed_completely() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("share");
+        let exe = Path::new("/home/me/Apps/SaveVault-1.0.0-x86_64.AppImage");
+
+        let desktop = install_menu_entry_at(&data, exe).unwrap();
+
+        let contents = fs::read_to_string(&desktop).unwrap();
+        assert!(contents.contains("Exec=\"/home/me/Apps/SaveVault-1.0.0-x86_64.AppImage\""), "{contents}");
+        assert!(contents.contains("Icon=savevault\n"));
+        for icon in MENU_ICON_FILES {
+            assert!(data.join(icon).is_file(), "{icon}");
+        }
+
+        remove_menu_entry_at(&data).unwrap();
+
+        assert!(!desktop.exists());
+        assert!(MENU_ICON_FILES.iter().all(|icon| !data.join(icon).exists()));
+        remove_menu_entry_at(&data).expect("removing twice is fine");
+    }
 }

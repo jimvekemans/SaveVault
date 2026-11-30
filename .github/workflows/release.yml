@@ -1,0 +1,127 @@
+# Builds the Linux AppImage, the Windows zip and the macOS disk image for a version tag
+# (v1.0.0, v1.0.0-rc.1, ...) and publishes them as a GitHub release. A tag with a suffix
+# such as -rc.1 becomes a pre-release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # The oldest Ubuntu LTS in standard support: AppImageHub requires the AppImage to run there,
+    # so it must not need a newer glibc than this one has.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packaging and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librsvg2-bin desktop-file-utils appstream xvfb libgl1-mesa-dri
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Build AppImage (validates desktop file and AppStream metadata)
+        run: scripts/build_appimage.sh
+      - name: Smoke test
+        run: |
+          appimage="$(ls dist/SaveVault-*-x86_64.AppImage)"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          "$appimage" --version
+          # As AppImageHub's test does: start under X11 with no network; it must still be
+          # running after 20 seconds (timeout's exit code 124), not exit with an error.
+          export HOME="$(mktemp -d)"
+          set +e
+          timeout 20 unshare --user --net xvfb-run -a "$appimage"
+          status=$?
+          set -e
+          echo "exit status: $status"
+          test "$status" -eq 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Build zip
+        shell: pwsh
+        run: ./scripts/build_windows.ps1
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $run = Start-Process -FilePath target\release\save_game_manager.exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($run.ExitCode -ne 0) { throw "save_game_manager.exe --version exited with $($run.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Build disk image
+        run: scripts/build_macos.sh
+      - name: Smoke test
+        run: target/macos/dmg/SaveVault.app/Contents/MacOS/save_game_manager --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          prerelease=""
+          if [[ "$version" == *-* ]]; then
+            prerelease="--prerelease"
+          fi
+          cat > notes.md <<EOF
+          SaveVault ${version}
+
+          **Linux**: \`SaveVault-${version}-x86_64.AppImage\`. Make it executable and run it. Built on
+          Ubuntu 22.04, so it runs there and on newer distributions. Settings › "Show SaveVault in
+          the app menu" adds a launcher.
+
+          **Windows**: \`SaveVault-${version}-windows-x86_64.zip\`. Not yet tested on a real
+          Windows PC, and not code-signed, so SmartScreen may warn before the first start.
+
+          **macOS**: \`SaveVault-${version}-macos-universal.dmg\` (Apple silicon and Intel). Not yet
+          tested on a real Mac, and signed ad hoc only: the first time, right-click the app and
+          choose Open.
+
+          SaveVault needs \`git\` installed (and OpenSSH for SSH-key sign-in to GitHub).
+          EOF
+          gh release create "$TAG" dist/* --verify-tag --title "SaveVault ${version}" --notes-file notes.md $prerelease
