@@ -1,6 +1,6 @@
 [package]
 name = "save_game_manager"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2024"
 default-run = "save_game_manager"
 description = "SaveVault: automatic game save detection, snapshots, profiles, rollback and two-way sync backed by a private git repository."
