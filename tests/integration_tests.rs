@@ -66,6 +66,11 @@ fn make_game(
     }
 }
 
+/// A path as Steam's VDF and Epic's JSON files store it: backslashes (Windows) escaped.
+fn escaped(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
 fn write_with_mtime(path: &Path, bytes: &[u8], secs_since_epoch: u64) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -338,7 +343,7 @@ fn test_platform_provider_defaults_and_library_discovery() {
         steam_main.join("steamapps/libraryfolders.vdf"),
         format!(
             "\"libraryfolders\"\n{{\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
-            steam_extra.display()
+            escaped(&steam_extra)
         ),
     )
     .unwrap();
@@ -367,7 +372,7 @@ fn test_platform_provider_defaults_and_library_discovery() {
         epic_manifests.join("metro.item"),
         format!(
             r#"{{"DisplayName": "Metro Exodus - Enhanced Edition", "InstallLocation": "{}", "AppName": "Snapdragon"}}"#,
-            epic_install.display()
+            escaped(&epic_install)
         ),
     )
     .unwrap();
@@ -410,7 +415,9 @@ fn test_platform_provider_defaults_and_library_discovery() {
         .iter()
         .find(|g| g.provider == Provider::EpicGames)
         .unwrap();
-    assert!(epic_entry.save_dir.ends_with("Saves"));
+    // Case-insensitive: macOS finds the folder under whichever spelling it tries first.
+    let epic_folder = epic_entry.save_dir.file_name().unwrap().to_string_lossy().to_lowercase();
+    assert_eq!(epic_folder, "saves");
 
     let groups = find_multi_provider_groups(&discovered);
     assert_eq!(
@@ -610,7 +617,7 @@ fn test_cross_provider_rollback_and_legendary_discovery() {
         legendary_dir.join("installed.json"),
         format!(
             r#"{{"ControlApp": {{"title": "Control", "install_path": "{}"}}}}"#,
-            heroic_install.display()
+            escaped(&heroic_install)
         ),
     )
     .unwrap();
@@ -1009,8 +1016,8 @@ fn test_steam_cross_library_userdata_and_proton_save_discovery() {
         main_steam.join("config/libraryfolders.vdf"),
         format!(
             "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
-            main_steam.display(),
-            extra_lib.display(),
+            escaped(&main_steam),
+            escaped(&extra_lib),
         ),
     )
     .unwrap();
