@@ -99,6 +99,57 @@ pub fn palette(mode: ThemeMode) -> JizihubPalette {
     }
 }
 
+/// The colorway to draw: the user's choice, or the system's when they follow it (`None`).
+/// A system that reports no preference gets the light theme.
+pub fn resolve_theme(choice: Option<ThemeMode>, system: Option<egui::Theme>) -> ThemeMode {
+    choice.unwrap_or(match system {
+        Some(egui::Theme::Dark) => ThemeMode::Dark,
+        Some(egui::Theme::Light) | None => ThemeMode::Light,
+    })
+}
+
+/// The desktop's light or dark preference on Linux. winit reports none there, so this asks the
+/// XDG desktop portal (`org.freedesktop.appearance color-scheme`, published by GNOME, KDE and
+/// others) through `dbus-send`. `None` without a portal or without a preference.
+#[cfg(target_os = "linux")]
+pub fn read_desktop_theme() -> Option<egui::Theme> {
+    let reply = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply=literal",
+            "--reply-timeout=500",
+            "--dest=org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings.Read",
+            "string:org.freedesktop.appearance",
+            "string:color-scheme",
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !reply.status.success() {
+        return None;
+    }
+    standardize_color_scheme(&String::from_utf8_lossy(&reply.stdout))
+}
+
+/// Windows and macOS report their theme through egui already.
+#[cfg(not(target_os = "linux"))]
+pub fn read_desktop_theme() -> Option<egui::Theme> {
+    None
+}
+
+/// The portal's reply, `variant variant uint32 <n>`: 1 prefers dark, 2 prefers light, 0 has no
+/// preference.
+#[cfg(any(target_os = "linux", test))]
+fn standardize_color_scheme(reply: &str) -> Option<egui::Theme> {
+    match reply.split_whitespace().last()?.parse::<u32>().ok()? {
+        1 => Some(egui::Theme::Dark),
+        2 => Some(egui::Theme::Light),
+        _ => None,
+    }
+}
+
 /// Applies `jizihub` typography spacing, semi-rectangular radii, and colorway visuals to `egui`.
 pub fn apply_jizihub_theme(ctx: &egui::Context, mode: ThemeMode) {
     let pal = palette(mode);
@@ -313,4 +364,27 @@ pub fn render_badge(ui: &mut egui::Ui, pal: &JizihubPalette, text: &str, style: 
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).small().strong().color(fg));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_theme_follows_the_system_unless_the_user_picked_one() {
+        assert_eq!(resolve_theme(None, None), ThemeMode::Light, "no system preference: light");
+        assert_eq!(resolve_theme(None, Some(egui::Theme::Light)), ThemeMode::Light);
+        assert_eq!(resolve_theme(None, Some(egui::Theme::Dark)), ThemeMode::Dark);
+        assert_eq!(resolve_theme(Some(ThemeMode::Dark), Some(egui::Theme::Light)), ThemeMode::Dark);
+        assert_eq!(resolve_theme(Some(ThemeMode::Light), Some(egui::Theme::Dark)), ThemeMode::Light);
+    }
+
+    #[test]
+    fn the_portal_color_scheme_reply_is_read() {
+        assert_eq!(standardize_color_scheme("   variant       variant          uint32 1\n"), Some(egui::Theme::Dark));
+        assert_eq!(standardize_color_scheme("   variant       variant          uint32 2\n"), Some(egui::Theme::Light));
+        assert_eq!(standardize_color_scheme("   variant       variant          uint32 0\n"), None);
+        assert_eq!(standardize_color_scheme(""), None);
+        assert_eq!(standardize_color_scheme("Error org.freedesktop.DBus.Error.ServiceUnknown"), None);
+    }
 }

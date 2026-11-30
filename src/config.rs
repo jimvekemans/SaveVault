@@ -1,7 +1,7 @@
 use crate::models::{
     AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform, Provider,
     Secret,
-    SyncRate, ThemeMode, default_retroarch_binary,
+    SyncRate, default_retroarch_binary,
 };
 use crate::providers::{default_provider_libraries, scan_provider_libraries};
 use anyhow::{Context, Result};
@@ -38,7 +38,7 @@ pub fn default_config() -> AppConfig {
         chunk_size_mb: 45,
         provider_libraries: default_provider_libraries(platform, &home),
         games: Vec::new(),
-        theme_mode: ThemeMode::Dark,
+        theme_mode: None,
         sync_enabled: false,
         run_on_system_startup: false,
         save_state_labels: Vec::new(),
@@ -504,5 +504,18 @@ mod tests {
         assert!(!bak.contains("ghp_inline_secret"));
         assert!(!bak.contains("ghp_url_token"));
         assert!(bak.contains("someone"));
+    }
+
+    #[test]
+    fn a_new_config_follows_the_system_theme_and_old_choices_are_kept() {
+        let fresh = default_config();
+        assert_eq!(fresh.theme_mode, None);
+        let written = serde_json::to_value(&fresh).unwrap();
+        assert!(written.get("theme_mode").is_none(), "older versions then use their own default");
+
+        let mut old = serde_json::to_value(&fresh).unwrap();
+        old["theme_mode"] = serde_json::json!("Dark");
+        let read: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(read.theme_mode, Some(crate::models::ThemeMode::Dark));
     }
 }

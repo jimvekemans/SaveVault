@@ -269,7 +269,6 @@ impl SaveGameManagerApp {
     pub(super) fn render_settings_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let mut changed = false;
         let mut refresh_ssh = false;
-        let mut apply_theme = false;
         let mut toggle_autostart: Option<Autostart> = None;
         let mut pending_status: Option<(String, bool)> = None;
 
@@ -289,8 +288,9 @@ impl SaveGameManagerApp {
                     ui.horizontal(|ui| {
                         ui.label("Theme:");
                         for (mode, label) in [
-                            (ThemeMode::Light, "Light"),
-                            (ThemeMode::Dark, "Dark"),
+                            (None, "System"),
+                            (Some(ThemeMode::Light), "Light"),
+                            (Some(ThemeMode::Dark), "Dark"),
                         ] {
                             let active = self.config.theme_mode == mode;
                             let btn = egui::Button::new(
@@ -311,12 +311,11 @@ impl SaveGameManagerApp {
                             .corner_radius(egui::CornerRadius::same(4));
                             if ui
                                 .add(btn)
-                                .on_hover_text("Switch between Light and Dark theme")
+                                .on_hover_text("System follows your desktop's light or dark setting")
                                 .clicked()
                             {
                                 self.config.theme_mode = mode;
                                 changed = true;
-                                apply_theme = true;
                             }
                         }
                     });
@@ -1055,9 +1054,6 @@ impl SaveGameManagerApp {
                 }
             });
 
-        if apply_theme {
-            theme::apply_jizihub_theme(ui.ctx(), self.config.theme_mode);
-        }
         if changed {
             self.persist_config();
         }

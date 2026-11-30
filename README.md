@@ -126,7 +126,7 @@ token) or any git remote / folder (NAS, USB drive) as a custom remote.
 Cross-store save sharing (same game on Steam and GOG/Epic), import of shared repositories and
 downloaded saves (`.zip`, `.tar`, `.tar.gz`), export of a game's saves as a zip, an atomic save file
 viewer/editor (JSON, config formats, hex + strings for binaries, with optional `.sgm.bak` backup),
-activity log, light / dark theme, start-at-login.
+activity log, light / dark theme (follows the desktop unless you pick one), start-at-login.
 
 ### RetroArch: mouse look and keyboard controls
 

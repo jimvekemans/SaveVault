@@ -30,7 +30,7 @@ use crate::detect::{
     scan_installed_games,
 };
 use crate::git_ops::{Revision, init_or_open_local_repo, list_commits_for_path, unpushed_commit_count};
-use crate::logo::{APP_NAME, APP_SUBTITLE, WINDOW_TITLE, build_app_icon, paint_logo_mark};
+use crate::logo::{APP_NAME, WINDOW_TITLE, build_app_icon, paint_logo_mark};
 use crate::models::{
     AppConfig, AuthMethod, CommitInfo, ConflictPolicy, DetectionInfo, DetectionSource, GameEntry,
     LargeFileWarning, LogEntry, LogLevel, ModSource, ModSourceKind, Platform, Provider, RootKind,
@@ -417,6 +417,12 @@ pub struct SaveGameManagerApp {
     startup_sync_has_run: bool,
     start_window: StartWindow,
     first_frame: bool,
+    /// The tab last scrolled into view in the top bar's tab strip.
+    tab_in_view: Option<AppTab>,
+    /// The desktop's light/dark preference where egui does not report one (Linux), and when it
+    /// was last read; only read while the theme follows the system.
+    desktop_theme: Option<egui::Theme>,
+    desktop_theme_read: Instant,
     applied_theme: Option<ThemeMode>,
     unpushed: usize,
     /// Held by the one SaveVault window that runs automatic work; see [`Self::owns_background`].
@@ -551,7 +557,9 @@ impl SaveGameManagerApp {
         let is_err = load_problem.is_some();
         let load_msg = load_problem.unwrap_or_else(|| "Ready.".to_string());
 
-        theme::apply_jizihub_theme(&cc.egui_ctx, config.theme_mode);
+        let desktop_theme = if config.theme_mode.is_none() { theme::read_desktop_theme() } else { None };
+        let start_theme = theme::resolve_theme(config.theme_mode, cc.egui_ctx.system_theme().or(desktop_theme));
+        theme::apply_jizihub_theme(&cc.egui_ctx, start_theme);
 
         let initial_probes = crate::watcher::probes_for(&config.games);
         let initial_running = crate::watcher::running_games(
@@ -584,7 +592,7 @@ impl SaveGameManagerApp {
         let discovered_steam_accounts =
             gather_steam_accounts(&config.provider_libraries);
         let steam_account_drafts = config.steam_account_labels.clone();
-        let applied_theme = Some(config.theme_mode);
+        let applied_theme = Some(start_theme);
         let mut app = Self {
             config,
             config_path,
@@ -650,6 +658,9 @@ impl SaveGameManagerApp {
             startup_sync_has_run: false,
             start_window,
             first_frame: true,
+            tab_in_view: None,
+            desktop_theme,
+            desktop_theme_read: Instant::now(),
             applied_theme,
             unpushed: 0,
             background_lock: crate::instance::try_lock(crate::instance::BACKGROUND_OWNER),
@@ -2051,77 +2062,125 @@ impl SaveGameManagerApp {
 
     // ---- Chrome ------------------------------------------------------------------------
 
+    /// Re-reads the desktop's light/dark preference every 10 s while the theme follows the
+    /// system, so switching the desktop's theme carries over without a restart.
+    fn refresh_desktop_theme(&mut self) {
+        if self.config.theme_mode.is_some() || self.desktop_theme_read.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.desktop_theme = theme::read_desktop_theme();
+        self.desktop_theme_read = Instant::now();
+    }
+
+    /// Width of the top bar's right-hand actions: "Back up everything", plus the job title and
+    /// spinner while a job runs.
+    fn top_bar_actions_width(&self, ui: &egui::Ui) -> f32 {
+        let text_width = |text: egui::RichText, style: egui::TextStyle| {
+            egui::WidgetText::from(text)
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+                .size()
+                .x
+        };
+        let spacing = ui.spacing();
+        let button = text_width(egui::RichText::new("Back up everything").strong(), egui::TextStyle::Button)
+            + 2.0 * spacing.button_padding.x;
+        let busy = if self.busy {
+            text_width(egui::RichText::new(&self.busy_title).small(), egui::TextStyle::Small)
+                + spacing.interact_size.y
+                + 2.0 * spacing.item_spacing.x
+        } else {
+            0.0
+        };
+        button + busy + spacing.item_spacing.x
+    }
+
+    /// The tab buttons in a strip that scrolls sideways (mouse wheel too) when it is wider than
+    /// `width`. A tab chosen elsewhere (e.g. "Fix in Settings") is scrolled into view.
+    fn render_tab_strip(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, width: f32) {
+        ui.scope(|ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            // A visible bar (not egui's hover-only one) shows that more tabs are off to the side.
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle { bar_width: 4.0, ..egui::style::ScrollStyle::solid() };
+            egui::ScrollArea::horizontal()
+                .id_salt("top_bar_tabs")
+                .max_width(width)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| self.render_tab_buttons(ui, pal));
+                });
+        });
+    }
+
+    fn render_tab_buttons(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        let attention = self
+            .config
+            .games
+            .iter()
+            .filter(|g| matches!(self.health_of(g), GameHealth::Conflict | GameHealth::NeedsReview))
+            .count();
+        let games_label = if attention > 0 { format!("Games ({attention} need you)") } else { "Games".to_string() };
+        for (tab, label) in [
+            (AppTab::Games, games_label.as_str()),
+            (AppTab::Import, "Import & Restore"),
+            (AppTab::SaveEditor, "Save Editor"),
+            (AppTab::Logs, "Activity"),
+            (AppTab::Settings, "Settings"),
+        ] {
+            let active = self.active_tab == tab;
+            let text = egui::RichText::new(label).strong().color(if active { pal.accent_text } else { pal.text_2 });
+            let btn = egui::Button::new(text)
+                .fill(if active { pal.accent_soft } else { egui::Color32::TRANSPARENT })
+                .stroke(egui::Stroke::new(1.0, if active { pal.accent_border } else { egui::Color32::TRANSPARENT }))
+                .corner_radius(egui::CornerRadius::same(4));
+            let response = ui.add(btn);
+            if active && self.tab_in_view != Some(tab) {
+                response.scroll_to_me(None);
+                self.tab_in_view = Some(tab);
+            }
+            if response.clicked() {
+                self.active_tab = tab;
+                if tab != AppTab::Settings {
+                    self.settings_highlight = None;
+                    self.scroll_to_settings_highlight = false;
+                }
+            }
+        }
+    }
+
+    /// "Back up everything", and the running job's title and spinner (laid out right to left).
+    fn render_top_bar_actions(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        let protectable: Vec<GameId> = self
+            .config
+            .games
+            .iter()
+            .filter(|g| g.enabled && !g.is_placeholder())
+            .filter(|g| self.config.store_state(g.provider) == StoreState::On)
+            .map(|g| g.id.clone())
+            .collect();
+        if accent_button(ui, pal, !self.busy && !protectable.is_empty(), "Back up everything")
+            .on_hover_text("Snapshot every tracked game now (only what changed is stored)")
+            .clicked()
+        {
+            self.start_sync(protectable, None, "Back up everything".to_string(), SyncKind::Bulk);
+        }
+        if self.busy {
+            ui.label(egui::RichText::new(&self.busy_title).small().color(pal.accent_text));
+            ui.spinner();
+        }
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         glass_frame_3(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 paint_logo_mark(ui, pal);
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(egui::RichText::new(APP_NAME).strong().size(16.0).color(pal.text_1));
-                    ui.label(egui::RichText::new(APP_SUBTITLE).small().monospace().color(pal.text_3));
-                });
-
+                ui.label(egui::RichText::new(APP_NAME).strong().size(16.0).color(pal.text_1));
                 ui.separator();
-
-                let attention = self
-                    .config
-                    .games
-                    .iter()
-                    .filter(|g| matches!(self.health_of(g), GameHealth::Conflict | GameHealth::NeedsReview))
-                    .count();
-                let games_label = if attention > 0 {
-                    format!("Games ({attention} need you)")
-                } else {
-                    "Games".to_string()
-                };
-                for (tab, label) in [
-                    (AppTab::Games, games_label.as_str()),
-                    (AppTab::Import, "Import & Restore"),
-                    (AppTab::SaveEditor, "Save Editor"),
-                    (AppTab::Logs, "Activity"),
-                    (AppTab::Settings, "Settings"),
-                ] {
-                    let active = self.active_tab == tab;
-                    let text = egui::RichText::new(label)
-                        .strong()
-                        .color(if active { pal.accent_text } else { pal.text_2 });
-                    let btn = egui::Button::new(text)
-                        .fill(if active { pal.accent_soft } else { egui::Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            if active { pal.accent_border } else { egui::Color32::TRANSPARENT },
-                        ))
-                        .corner_radius(egui::CornerRadius::same(4));
-                    if ui.add(btn).clicked() {
-                        self.active_tab = tab;
-                        if tab != AppTab::Settings {
-                            self.settings_highlight = None;
-                            self.scroll_to_settings_highlight = false;
-                        }
-                    }
-                }
-
+                // The tabs scroll sideways when the window is narrow; the actions stay pinned
+                // to the top right.
+                let tabs_width = (ui.available_width() - self.top_bar_actions_width(ui)).max(0.0);
+                self.render_tab_strip(ui, pal, tabs_width);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let protectable: Vec<GameId> = self
-                        .config
-                        .games
-                        .iter()
-                        .filter(|g| g.enabled && !g.is_placeholder())
-                        .filter(|g| self.config.store_state(g.provider) == StoreState::On)
-                        .map(|g| g.id.clone())
-                        .collect();
-                    if accent_button(ui, pal, !self.busy && !protectable.is_empty(), "Back up everything")
-                        .on_hover_text("Snapshot every tracked game now (only what changed is stored)")
-                        .clicked()
-                    {
-                        self.start_sync(protectable, None, "Back up everything".to_string(), SyncKind::Bulk);
-                    }
-                    if self.busy {
-                        ui.label(egui::RichText::new(&self.busy_title).small().color(pal.accent_text));
-                        ui.spinner();
-                    }
+                    self.render_top_bar_actions(ui, pal);
                 });
             });
 
@@ -2443,7 +2502,7 @@ impl SaveGameManagerApp {
 
 impl eframe::App for SaveGameManagerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let pal = theme::palette(self.config.theme_mode);
+        let pal = theme::palette(self.applied_theme.unwrap_or(ThemeMode::Light));
         egui::Rgba::from(pal.bg_canvas).to_array()
     }
 
@@ -2458,15 +2517,18 @@ impl eframe::App for SaveGameManagerApp {
         self.poll_watcher();
         self.pump_pending(ctx);
         self.check_periodic_sync();
+        self.refresh_desktop_theme();
         // Keep ticking so delayed work and the watcher are serviced while idle.
         ctx.request_repaint_after(Duration::from_secs(2));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.applied_theme != Some(self.config.theme_mode) {
-            theme::apply_jizihub_theme(&ctx, self.config.theme_mode);
-            self.applied_theme = Some(self.config.theme_mode);
+        // Re-resolved every frame, so following the system reacts when its theme changes.
+        let shown_theme = theme::resolve_theme(self.config.theme_mode, ctx.system_theme().or(self.desktop_theme));
+        if self.applied_theme != Some(shown_theme) {
+            theme::apply_jizihub_theme(&ctx, shown_theme);
+            self.applied_theme = Some(shown_theme);
         }
         if self.first_frame {
             self.first_frame = false;
@@ -2475,7 +2537,7 @@ impl eframe::App for SaveGameManagerApp {
             }
         }
 
-        let pal = theme::palette(self.config.theme_mode);
+        let pal = theme::palette(shown_theme);
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             paint_ambient_backdrop(ui, &pal);

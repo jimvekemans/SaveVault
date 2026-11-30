@@ -5,8 +5,6 @@ use std::io::Write;
 
 /// Primary desktop application name.
 pub const APP_NAME: &str = "SaveVault";
-/// Top bar subtitle rendered beneath the application name.
-pub const APP_SUBTITLE: &str = "GAME SAVE SYNC & ROLLBACK";
 /// Window title shown by the OS window manager.
 pub const WINDOW_TITLE: &str = "SaveVault — Game Save Sync & Rollback";
 

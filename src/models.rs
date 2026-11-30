@@ -399,9 +399,8 @@ pub enum SyncSelectionMode {
 }
 
 /// Theme color mode inspired by the jizihub Smoked Obsidian (dark) and Warm Sandstone (light) palettes.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ThemeMode {
-    #[default]
     Dark,
     Light,
 }
@@ -993,8 +992,10 @@ pub struct AppConfig {
     pub chunk_size_mb: u64,
     pub provider_libraries: Vec<ProviderLibraryConfig>,
     pub games: Vec<GameEntry>,
-    #[serde(default)]
-    pub theme_mode: ThemeMode,
+    /// The theme the user picked; `None` follows the system (light when it has no preference).
+    /// Left out of the file when `None`, so older versions read it as their own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<ThemeMode>,
     #[serde(default)]
     pub sync_enabled: bool,
     #[serde(default)]
