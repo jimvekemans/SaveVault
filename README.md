@@ -345,7 +345,10 @@ The AppImage script checks the desktop file and AppStream metadata with `desktop
 and `appstreamcli` when they are installed. Build release AppImages on the oldest Ubuntu LTS in
 standard support (22.04 at the time of writing) so they run on older distributions too. It
 bundles the few window libraries (xkbcommon, Xcursor, Xi and their helpers) that minimal
-systems may lack, so those must be installed where you build; `--help` lists them. The
+systems may lack, so those must be installed where you build; `--help` lists them. With
+`zsyncmake` (package `zsync`) installed it also embeds update information and writes a
+`.zsync` file next to the AppImage, so AppImageUpdate can fetch newer GitHub releases; release
+candidates follow every release, final versions only final ones. The
 AppImage does not add itself to the app menu; Settings › "Show SaveVault in the app menu" does
 that on request.
 

@@ -21,6 +21,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y librsvg2-bin desktop-file-utils appstream xvfb libgl1-mesa-dri
+          # zsyncmake: the update information and the .zsync file published with the AppImage.
+          sudo apt-get install -y zsync
           # Window libraries the AppImage bundles (see BUNDLED_LIBS in scripts/build_appimage.sh).
           sudo apt-get install -y libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libxcursor1 \
             libxi6 libxrender1 libxfixes3 libxext6 libwayland-egl1
@@ -33,6 +35,10 @@ jobs:
       - name: Smoke test
         run: |
           appimage="$(ls dist/SaveVault-*-x86_64.AppImage)"
+          # Update information must be embedded, with its .zsync file next to the AppImage.
+          # Checked before extract-and-run is set: the runtime prints it without starting the app.
+          "$appimage" --appimage-updateinformation | grep '^gh-releases-zsync|'
+          test -s "$appimage.zsync"
           export APPIMAGE_EXTRACT_AND_RUN=1
           # This runner image lacks libxkbcommon-x11 (like many minimal systems); remove it again
           # so the test proves the AppImage uses its own copy.
@@ -57,7 +63,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: dist/*.AppImage
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.zsync
           if-no-files-found: error
 
   windows:

@@ -7,6 +7,9 @@ ARCH="$(uname -m)"
 
 APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${PROJECT_DIR}/Cargo.toml" | head -n1)"
 SKIP_CARGO_BUILD=0
+# GitHub repository the update information points at (releases carry the .zsync file)
+GITHUB_OWNER="jimvekemans"
+GITHUB_REPO="SaveVault"
 # AppImageHub naming: <App>-<version>-<arch>.AppImage
 OUTPUT_PATH="${PROJECT_DIR}/dist/SaveVault-${APP_VERSION}-${ARCH}.AppImage"
 
@@ -28,6 +31,10 @@ appstreamcli when they are installed (as AppImageHub does); a failed check stops
 The window libraries listed in BUNDLED_LIBS are copied from this system into the AppImage, so
 they must be installed (on Ubuntu: libxkbcommon-x11-0, libxcursor1, libxi6, libwayland-egl1).
 Build on the oldest system the AppImage should run on: it needs that glibc or newer.
+
+When zsyncmake is installed (package zsync), the AppImage gets update information pointing at
+the GitHub releases of ${GITHUB_OWNER}/${GITHUB_REPO}, and a matching .zsync file is written
+next to it. Publish both in the same release. Without zsyncmake neither is made.
 EOF
 }
 
@@ -249,16 +256,43 @@ validate_appdir() {
 
 validate_appdir
 
+# Update information lets AppImageUpdate and app stores fetch only the changed parts of a newer
+# release from GitHub. It needs the .zsync file appimagetool makes with zsyncmake, published
+# next to the AppImage. Release candidates follow every release; final versions only final ones.
+gather_update_args() {
+    if ! command -v zsyncmake >/dev/null 2>&1; then
+        echo "Note: zsyncmake (package zsync) not installed; building without update information." >&2
+        return 0
+    fi
+    local channel="latest"
+    if [[ "${APP_VERSION}" == *-* ]]; then
+        channel="latest-all"
+    fi
+    printf '%s\n' "-u" "gh-releases-zsync|${GITHUB_OWNER}|${GITHUB_REPO}|${channel}|SaveVault-*-${ARCH}.AppImage.zsync"
+}
+
 APPIMAGETOOL="$(resolve_appimagetool)"
 mkdir -p "$(dirname -- "${OUTPUT_PATH}")"
+OUTPUT_PATH="$(cd -- "$(dirname -- "${OUTPUT_PATH}")" && pwd)/$(basename -- "${OUTPUT_PATH}")"
+mapfile -t UPDATE_ARGS < <(gather_update_args)
+
+EXTRACT_ARGS=()
+if ! "${APPIMAGETOOL}" --version >/dev/null 2>&1; then
+    EXTRACT_ARGS=(--appimage-extract-and-run)
+fi
 
 echo "==> Packaging AppImage at ${OUTPUT_PATH}..."
-if "${APPIMAGETOOL}" --version >/dev/null 2>&1; then
-    ARCH="${ARCH}" "${APPIMAGETOOL}" --no-appstream "${APPDIR}" "${OUTPUT_PATH}"
-else
-    ARCH="${ARCH}" "${APPIMAGETOOL}" --appimage-extract-and-run --no-appstream "${APPDIR}" "${OUTPUT_PATH}"
-fi
+# Run from the output folder: zsyncmake writes the .zsync file into the current folder.
+(
+    cd -- "$(dirname -- "${OUTPUT_PATH}")"
+    ARCH="${ARCH}" "${APPIMAGETOOL}" "${EXTRACT_ARGS[@]}" --no-appstream "${UPDATE_ARGS[@]}" \
+        "${APPDIR}" "${OUTPUT_PATH}"
+)
 chmod 755 "${OUTPUT_PATH}"
+if [[ ${#UPDATE_ARGS[@]} -gt 0 && ! -f "${OUTPUT_PATH}.zsync" ]]; then
+    echo "Error: appimagetool did not write ${OUTPUT_PATH}.zsync." >&2
+    exit 1
+fi
 
 DEFAULT_LINK="${PROJECT_DIR}/SaveVault-${ARCH}.AppImage"
 if [[ "${OUTPUT_PATH}" == "${PROJECT_DIR}/dist/SaveVault-${APP_VERSION}-${ARCH}.AppImage" ]]; then
@@ -267,3 +301,6 @@ fi
 
 echo "==> Built AppImage successfully:"
 ls -lh "${OUTPUT_PATH}"
+if [[ -f "${OUTPUT_PATH}.zsync" ]]; then
+    ls -lh "${OUTPUT_PATH}.zsync"
+fi
