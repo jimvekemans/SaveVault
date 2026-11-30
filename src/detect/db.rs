@@ -5,6 +5,7 @@
 //! YAML is ~18 MB, so it is converted once into a compact gzip-compressed index that loads
 //! in a fraction of a second, and refreshed with an HTTP conditional request.
 
+use crate::net::http_agent;
 use crate::providers::slugify_game_name;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -23,6 +24,13 @@ pub const MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml";
 const USER_AGENT: &str = concat!("savevault/", env!("CARGO_PKG_VERSION"));
 const MAX_MANIFEST_BYTES: u64 = 96 * 1024 * 1024;
+
+fn is_cache_fresh(checked: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now.signed_duration_since(checked)
+        .to_std()
+        .ok()
+        .is_some_and(|age| age < REFRESH_AFTER)
+}
 const INDEX_FILE: &str = "save_locations.json.gz";
 const META_FILE: &str = "save_locations.meta.json";
 /// How long a cached copy is considered fresh before a conditional refresh is attempted.
@@ -512,12 +520,13 @@ pub fn update_database_from(dir: &Path, url: &str, refresh: Refresh) -> Result<U
     if refresh == Refresh::WhenStale
         && have_index
         && let Some(checked) = meta.checked_at.or(meta.fetched_at)
-        && Utc::now().signed_duration_since(checked).to_std().unwrap_or_default() < REFRESH_AFTER
+        && is_cache_fresh(checked, Utc::now())
     {
         return Ok(UpdateOutcome::Fresh);
     }
 
-    let mut req = ureq::get(url).header("User-Agent", USER_AGENT);
+    let agent = http_agent();
+    let mut req = agent.get(url).header("User-Agent", USER_AGENT);
     if have_index && let Some(etag) = &meta.etag {
         req = req.header("If-None-Match", etag);
     }
@@ -641,5 +650,13 @@ mod tests {
         assert_eq!(loaded.meta.etag.as_deref(), Some("\"abc\""));
         assert!(loaded.by_steam_id(1245620).is_some());
         assert!(SaveDb::load_from_dir(&tmp.path().join("nope")).unwrap().is_none());
+    }
+
+    #[test]
+    fn future_checked_timestamp_is_not_treated_as_fresh() {
+        let now = Utc::now();
+        assert!(is_cache_fresh(now - chrono::Duration::days(1), now));
+        assert!(!is_cache_fresh(now - chrono::Duration::days(8), now));
+        assert!(!is_cache_fresh(now + chrono::Duration::hours(1), now));
     }
 }

@@ -93,13 +93,18 @@ struct SecretStore {
 
 /// True when `url` carries a password or token in its user-info part.
 pub fn url_has_credentials(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    authority
-        .rsplit_once('@')
-        .is_some_and(|(user_info, _)| user_info.contains(':'))
+    let Some((user_info, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        !user_info.is_empty()
+    } else {
+        user_info.contains(':')
+    }
 }
 
 /// `url` with its password or token replaced by `***`, for showing on screen or in logs.
@@ -115,8 +120,37 @@ pub fn redact_url_credentials(url: &str) -> String {
     let Some((user_info, host)) = authority.rsplit_once('@') else {
         return url.to_string();
     };
-    let user = user_info.split_once(':').map_or(user_info, |(user, _)| user);
-    format!("{scheme}://{user}:***@{host}{path}")
+    match user_info.split_once(':') {
+        Some((user, _)) => format!("{scheme}://{user}:***@{host}{path}"),
+        None => format!("{scheme}://***@{host}{path}"),
+    }
+}
+
+fn redact_config_json_secrets(raw: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = value.as_object_mut()?;
+    if let Some(url) = obj.get("custom_remote_url").and_then(|v| v.as_str())
+        && url_has_credentials(url)
+    {
+        obj.insert(
+            "custom_remote_url".to_string(),
+            serde_json::Value::String(redact_url_credentials(url)),
+        );
+    }
+    if let Some(auth_obj) = obj.get_mut("auth").and_then(|v| v.as_object_mut()) {
+        for variant in ["PersonalAccessToken", "ExistingSshKey", "NewSshKey"] {
+            if let Some(inner) = auth_obj.get_mut(variant).and_then(|v| v.as_object_mut()) {
+                for field in ["token", "pat_for_api", "passphrase"] {
+                    if let Some(val) = inner.get_mut(field)
+                        && !val.is_null()
+                    {
+                        *val = serde_json::Value::String(String::new());
+                    }
+                }
+            }
+        }
+    }
+    serde_json::to_string_pretty(&value).ok()
 }
 
 /// Moves a file that could not be read or parsed out of the way instead of letting the next
@@ -189,37 +223,7 @@ fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
 
 /// Writes `contents` to `path` atomically (temp file + rename) with user-only permissions.
 pub fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-    }
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("savevault"),
-        std::process::id()
-    ));
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-        use std::io::Write;
-        file.write_all(contents)?;
-        file.sync_all().ok();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))?;
-    Ok(())
+    crate::files::write_file_atomically(path, contents, crate::files::FileAccess::OwnerOnly)
 }
 
 /// Brings a configuration written by an older version up to the current schema.
@@ -396,7 +400,13 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json")
             ));
             if !backup.exists() {
-                let _ = write_private_atomic(&backup, raw.as_bytes());
+                if had_inline_secret {
+                    if let Some(redacted) = redact_config_json_secrets(&raw) {
+                        let _ = write_private_atomic(&backup, redacted.as_bytes());
+                    }
+                } else {
+                    let _ = write_private_atomic(&backup, raw.as_bytes());
+                }
             }
         }
         let _ = save_config(path, &cfg);
@@ -445,4 +455,53 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
             .with_context(|| format!("Failed to write {}", secrets_path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_only_http_tokens_are_detected_and_redacted() {
+        assert!(url_has_credentials("https://ghp_token@github.com/u/r.git"));
+        assert!(url_has_credentials("http://token@example.com/r.git"));
+        assert!(!url_has_credentials("ssh://git@github.com/u/r.git"));
+        assert!(!url_has_credentials("https://@github.com/u/r.git"));
+        assert_eq!(
+            redact_url_credentials("https://ghp_token@github.com/u/r.git"),
+            "https://***@github.com/u/r.git"
+        );
+    }
+
+    #[test]
+    fn migration_backup_redacts_inline_secrets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let legacy = serde_json::json!({
+            "repo_name": "save_game_manager",
+            "local_repo_path": tmp.path().join("repo"),
+            "auth": {"PersonalAccessToken": {"token": "ghp_inline_secret", "github_username": "someone"}},
+            "separate_folder_per_provider": true,
+            "global_sync_rate": "OnStartup",
+            "split_large_saves": true,
+            "lfs_warning_threshold_mb": 95,
+            "chunk_size_mb": 45,
+            "provider_libraries": [],
+            "games": [],
+            "custom_remote_url": "https://ghp_url_token@git.example.org/saves.git"
+        });
+        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded.auth.pat_token(), Some("ghp_inline_secret"));
+        assert_eq!(
+            loaded.custom_remote_url.as_deref(),
+            Some("https://ghp_url_token@git.example.org/saves.git")
+        );
+
+        let bak = fs::read_to_string(tmp.path().join("config.json.v0.bak")).unwrap();
+        assert!(!bak.contains("ghp_inline_secret"));
+        assert!(!bak.contains("ghp_url_token"));
+        assert!(bak.contains("someone"));
+    }
 }

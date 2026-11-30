@@ -211,10 +211,12 @@ fn playlist_item_game(
     item: &Value,
     playlist_title: Option<&str>,
 ) -> Option<DiscoveredRetroGame> {
-    let rom_path = PathBuf::from(item.get("path").and_then(|v| v.as_str())?);
-    if !rom_path.exists() {
+    let raw_path = item.get("path").and_then(|v| v.as_str())?;
+    let archive_path = Path::new(raw_path.split('#').next().unwrap_or(raw_path));
+    if !archive_path.exists() {
         return None;
     }
+    let rom_path = PathBuf::from(raw_path);
     let text = |value: &Value, key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
     let core_path = text(item, "core_path").or_else(|| text(playlist, "default_core_path"));
     let core_name = text(item, "core_name").or_else(|| text(playlist, "default_core_name"));
@@ -470,5 +472,30 @@ mod tests {
         let meta = nds.retroarch.as_ref().unwrap();
         assert_eq!(meta.playlist_name, None);
         assert_eq!(meta.system_name.as_deref(), Some("Nintendo - Nintendo DS"));
+    }
+
+    #[test]
+    fn zipped_playlist_roms_with_hash_member_are_kept() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("ra");
+        let zip_rom = tmp.path().join("roms/snes/Chrono Trigger.zip");
+        touch(&zip_rom);
+        let playlist = serde_json::json!({
+            "default_core_path": "/usr/lib/libretro/snes9x_libretro.so",
+            "default_core_name": "Snes9x",
+            "items": [
+                { "path": format!("{}#Chrono Trigger (USA).sfc", zip_rom.display()), "label": "Chrono Trigger" }
+            ]
+        });
+        fs::create_dir_all(ra.join("playlists")).unwrap();
+        fs::write(
+            ra.join("playlists/Nintendo - Super Nintendo Entertainment System.lpl"),
+            playlist.to_string(),
+        )
+        .unwrap();
+
+        let games = scan_retroarch_paths(&[ra]);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].name, "Chrono Trigger");
     }
 }

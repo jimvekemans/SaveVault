@@ -19,6 +19,8 @@ pub const BUILTIN_EXCLUDES: &[&str] = &[
     "**/Thumbs.db",
     ".DS_Store",
     "**/.DS_Store",
+    "*.sgm.bak",
+    "**/*.sgm.bak",
 ];
 
 /// Returns true when `s` contains glob metacharacters.

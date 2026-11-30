@@ -1,3 +1,4 @@
+use crate::files::{FileAccess, resolve_symlink_target, write_file_atomically};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -257,7 +258,64 @@ pub fn save_edited_file(
         None
     };
 
-    fs::write(path, content)
-        .with_context(|| format!("Failed to write save file {}", path.display()))?;
+    let target = resolve_symlink_target(path);
+    write_file_atomically(&target, content.as_bytes(), FileAccess::KeepExisting)
+        .with_context(|| format!("Failed to write save file {}", target.display()))?;
     Ok(backup_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn formats_json_and_validates_edited_content() {
+        let pretty = format_json_content(r#"{"hp":100,"name":"hero"}"#).unwrap();
+        assert!(pretty.contains('\n'));
+        assert!(format_json_content("{broken").is_err());
+        assert!(validate_save_content(SaveFileFormat::Binary, "x").is_err());
+        assert!(validate_save_content(SaveFileFormat::Json, "{broken").is_err());
+        assert!(validate_save_content(SaveFileFormat::Json, &pretty).is_ok());
+    }
+
+    #[test]
+    fn detects_binary_on_nul_and_large_files() {
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("data.sav");
+        fs::write(&bin, b"SAVE\0\x01\x02ABCD").unwrap();
+        let loaded = inspect_save_file(&bin).unwrap();
+        assert_eq!(loaded.format, SaveFileFormat::Binary);
+        assert!(!loaded.editable);
+        assert!(loaded.extracted_strings.iter().any(|s| s == "SAVE"));
+    }
+
+    #[test]
+    fn save_edited_file_writes_atomically_and_creates_bak_when_requested() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("settings.json");
+        fs::write(&file, r#"{"vol":5}"#).unwrap();
+
+        let bak = save_edited_file(&file, SaveFileFormat::Json, r#"{"vol":9}"#, EditBackup::Create)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&bak).unwrap(), r#"{"vol":5}"#);
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"vol":9}"#);
+
+        // Invalid JSON fails before overwriting live file.
+        assert!(save_edited_file(&file, SaveFileFormat::Json, "{bad", EditBackup::Skip).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"vol":9}"#);
+
+        // Symlinked save writes through to target without detaching the link.
+        #[cfg(unix)]
+        {
+            let real = tmp.path().join("real.txt");
+            let link = tmp.path().join("link.txt");
+            fs::write(&real, "old").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            save_edited_file(&link, SaveFileFormat::PlainText, "new", EditBackup::Skip).unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+        }
+    }
 }

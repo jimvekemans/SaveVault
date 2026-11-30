@@ -28,7 +28,13 @@ impl WindowsDrive {
             'c' => self.drive_c.clone(),
             other => prefix.join("dosdevices").join(format!("{other}:")),
         };
-        Some(drive_root.join(rest.trim_matches('/')))
+        let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let (resolved, _) = crate::detect::template::descend(
+            &drive_root,
+            &segments,
+            crate::detect::template::CaseMatch::Insensitive,
+        );
+        Some(resolved)
     }
 }
 
@@ -264,5 +270,18 @@ mod tests {
             wine_prefix: None,
         };
         assert_eq!(drive.resolve(r"D:\Games\Overwatch"), Some(PathBuf::from(r"D:\Games\Overwatch")));
+    }
+
+    #[test]
+    fn resolve_matches_wine_paths_case_insensitively() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = make_prefix(&tmp.path().join("wine"));
+        let docs = prefix.join("drive_c/users/steamuser/Documents");
+        fs::create_dir_all(&docs).unwrap();
+        let drive = WindowsDrive {
+            drive_c: prefix.join("drive_c"),
+            wine_prefix: Some(prefix),
+        };
+        assert_eq!(drive.resolve(r"C:\Users\SteamUser\Documents"), Some(docs));
     }
 }

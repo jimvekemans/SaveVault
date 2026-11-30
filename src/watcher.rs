@@ -287,7 +287,7 @@ pub fn spawn_watcher(
             const FILES_INTERVAL: Duration = Duration::from_secs(20);
             let mut lister = ProcessLister::new();
             let mut tracker = SessionTracker::new(2);
-            let mut last_files = Instant::now() - FILES_INTERVAL;
+            let mut last_files: Option<Instant> = None;
 
             loop {
                 if stop.lock().map(|s| *s).unwrap_or(true) {
@@ -308,8 +308,8 @@ pub fn spawn_watcher(
                     woke = true;
                 }
 
-                if last_files.elapsed() >= FILES_INTERVAL {
-                    last_files = Instant::now();
+                if last_files.is_none_or(|t| t.elapsed() >= FILES_INTERVAL) {
+                    last_files = Some(Instant::now());
                     let states: HashMap<GameId, LiveState> = config
                         .games
                         .iter()

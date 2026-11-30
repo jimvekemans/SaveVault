@@ -12,8 +12,8 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Builds the release binary (target/release/save_game_manager) and packages it
-into an executable Linux AppImage.
+Builds the release binaries (target/release/save_game_manager and
+target/release/retroarch-mkb-bridge) and packages them into an executable Linux AppImage.
 
 Options:
   --skip-cargo-build    Reuse existing target/release/save_game_manager binary
@@ -105,13 +105,14 @@ APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${PROJECT_DIR}/Cargo.toml" |
 cat > "${APPDIR}/savevault.desktop" <<EOF
 [Desktop Entry]
 Type=Application
+Version=1.0
 Name=SaveVault
 GenericName=Game Save Manager
 Comment=Automatic game save backup, profiles, rollback and sync
 Exec=save_game_manager
 Icon=savevault
 Terminal=false
-Categories=Utility;
+Categories=Utility;Game;
 Keywords=game;save;backup;git;github;steam;gog;epic;
 StartupWMClass=savevault
 X-AppImage-Version=${APP_VERSION}
@@ -125,12 +126,14 @@ cat > "${APPDIR}/usr/share/metainfo/io.savevault.app.appdata.xml" <<'EOF'
   <name>SaveVault</name>
   <summary>Automatic game save backup, profiles, rollback and sync</summary>
   <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
   <description>
     <p>SaveVault finds your installed games and their save folders, snapshots every change, restores any earlier point, keeps separate profiles per game, records mod setups, and syncs between PCs through a private git repository.</p>
   </description>
   <launchable type="desktop-id">savevault.desktop</launchable>
   <provides>
     <binary>save_game_manager</binary>
+    <binary>retroarch-mkb-bridge</binary>
   </provides>
 </component>
 EOF
@@ -162,6 +165,7 @@ Exec="${TARGET_EXE}"
 Icon=${ICON_SVG}
 Terminal=false
 Categories=Utility;Game;
+Keywords=game;save;backup;git;github;steam;gog;epic;
 StartupWMClass=savevault
 DESKTOP_EOF
 fi

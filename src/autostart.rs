@@ -68,7 +68,7 @@ pub fn configure_autostart_at(
                  Type=Application\n\
                  Version=1.0\n\
                  Name=SaveVault\n\
-                 Comment=Lightweight Git-backed Game Save Sync & Rollback\n\
+                 Comment=Automatic game save backup, profiles, rollback and sync\n\
                  Exec=\"{exe_str}\" --minimized\n\
                  Icon={icon_line}\n\
                  Terminal=false\n\

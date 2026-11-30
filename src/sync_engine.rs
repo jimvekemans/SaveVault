@@ -12,6 +12,7 @@ use crate::auth::{RepoEnsureResult, ensure_remote_repo_exists, remote_url_for_au
 use crate::chunker::{
     ChunkManifest, LargeFilePolicy, Oversized, copy_or_split_file, is_chunk_part_file_name, is_manifest_file_name,
     normalize_rel_path, path_matches_selection, reassemble_from_manifest, sha256_file, to_hex,
+    validate_manifest_file_name,
 };
 use crate::detect::mods::scan_mod_fingerprint;
 use crate::git_ops::{Revision, 
@@ -503,6 +504,7 @@ fn live_matches_mirror(config: &AppConfig, game: &GameEntry, tree: &TreeListing)
                 let Some(manifest) = fs::read_to_string(&manifest_path)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<ChunkManifest>(&raw).ok())
+                    .filter(|m| validate_manifest_file_name(&m.original_file_name).is_ok())
                 else {
                     return false;
                 };
@@ -541,6 +543,9 @@ fn live_matches_mirror(config: &AppConfig, game: &GameEntry, tree: &TreeListing)
 pub fn location_available(game: &GameEntry) -> bool {
     if game.is_placeholder() {
         return false;
+    }
+    if game.active_roots().iter().any(|r| r.path.exists()) {
+        return true;
     }
     if game.save_dir.exists() {
         return true;
@@ -1617,6 +1622,7 @@ fn expected_restored_rel_paths(repo_dir: &Path, filter: &PathFilter) -> Result<B
         let rel = path.strip_prefix(repo_dir)?;
         let original = if is_manifest_file_name(fname) {
             let manifest: ChunkManifest = serde_json::from_str(&fs::read_to_string(path)?)?;
+            validate_manifest_file_name(&manifest.original_file_name)?;
             rel.with_file_name(&manifest.original_file_name)
         } else {
             rel.to_path_buf()
@@ -1657,18 +1663,6 @@ fn restore_root_files_from(config: &AppConfig, game: &GameEntry, root: &SaveRoot
     let filter = root_filter(config, game, root);
     let expected = expected_restored_rel_paths(src_dir, &filter)?;
 
-    // Remove live files the snapshot does not contain.
-    let mut removed: Vec<PathBuf> = Vec::new();
-    for rel in collect_root_files(root, &game.exclude_globs, &config.global_exclude_globs)? {
-        if !expected.contains(&normalize_rel_path(&rel)) {
-            let full = root.path.join(&rel);
-            if full.is_file() {
-                fs::remove_file(&full)?;
-                removed.push(full);
-            }
-        }
-    }
-
     fs::create_dir_all(&root.path)
         .with_context(|| format!("Failed to create save folder {}", root.path.display()))?;
     let mut restored = 0usize;
@@ -1689,6 +1683,7 @@ fn restore_root_files_from(config: &AppConfig, game: &GameEntry, root: &SaveRoot
         if is_manifest_file_name(fname) {
             let manifest: ChunkManifest = serde_json::from_str(&fs::read_to_string(path)?)
                 .with_context(|| format!("Corrupt split-file manifest {}", path.display()))?;
+            validate_manifest_file_name(&manifest.original_file_name)?;
             let original = rel.with_file_name(&manifest.original_file_name);
             if !filter.accepts(&normalize_rel_path(&original)) {
                 continue;
@@ -1710,6 +1705,18 @@ fn restore_root_files_from(config: &AppConfig, game: &GameEntry, root: &SaveRoot
                 .with_context(|| format!("Failed to restore {}", dst.display()))?;
         }
         restored += 1;
+    }
+
+    // Remove live files the snapshot does not contain only after every restored file succeeds.
+    let mut removed: Vec<PathBuf> = Vec::new();
+    for rel in collect_root_files(root, &game.exclude_globs, &config.global_exclude_globs)? {
+        if !expected.contains(&normalize_rel_path(&rel)) {
+            let full = root.path.join(&rel);
+            if full.is_file() {
+                fs::remove_file(&full)?;
+                removed.push(full);
+            }
+        }
     }
     remove_emptied_parents(&root.path, &removed);
     Ok(restored)
@@ -1820,6 +1827,16 @@ pub struct SyncOptions<'a> {
     pub store_pause: StorePause,
     /// Replaces the generated commit subject (used for "Rollback …" / "Switch profile …").
     pub subject_override: Option<String>,
+    pub cross_provider: CrossProvider,
+}
+
+/// Whether a pass also brings the game's copies on other stores in line with each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrossProvider {
+    #[default]
+    Reconcile,
+    /// After a rollback: every copy already holds the restored files.
+    Skip,
 }
 
 /// Synchronizes a single game (and any cross-provider siblings if enabled) to the local git repo
@@ -1982,7 +1999,7 @@ pub fn sync_games(config: &mut AppConfig, game_ids: &[GameId], opts: SyncOptions
     }
     let mut pass = SyncPass::open(config, game_ids, &opts)?;
     let remote = pass.integrate_remote_history(config);
-    let targets = pass.expand_with_cross_provider_siblings(config, game_ids)?;
+    let targets = pass.gather_targets(config, game_ids)?;
     pass.record_history_conflicts(config, &remote.integration);
     for idx in 0..config.games.len() {
         if targets.contains(&config.games[idx].id) {
@@ -2088,8 +2105,18 @@ impl<'a> SyncPass<'a> {
         status
     }
 
-    /// Step 2: add the same game on other stores (when it syncs across providers) and
-    /// reconcile those copies. Returns the ids this pass covers.
+    /// Step 2: the games this pass covers, and the repository tree they are compared with.
+    fn gather_targets(&mut self, config: &mut AppConfig, game_ids: &[GameId]) -> Result<BTreeSet<GameId>> {
+        let targets = match self.opts.cross_provider {
+            CrossProvider::Reconcile => self.expand_with_cross_provider_siblings(config, game_ids)?,
+            CrossProvider::Skip => game_ids.iter().cloned().collect(),
+        };
+        self.tree = current_tree(&self.repo);
+        Ok(targets)
+    }
+
+    /// Adds the same game on other stores (when it syncs across providers) and reconciles
+    /// those copies.
     fn expand_with_cross_provider_siblings(
         &mut self,
         config: &mut AppConfig,
@@ -2119,7 +2146,6 @@ impl<'a> SyncPass<'a> {
                 self.outcome.cross_provider_synced.push(format!("{slug} (from {winner})"));
             }
         }
-        self.tree = current_tree(&self.repo);
         Ok(target_ids)
     }
 
@@ -2673,9 +2699,25 @@ pub fn preview_restore(config: &AppConfig, game_id: &GameId, commit: &Revision) 
             if !live.contains(f) {
                 preview.will_add.push(format!("{prefix}{f}"));
             } else {
-                let same = fs::metadata(dir.join(f)).map(|m| m.len()).ok()
-                    == fs::metadata(root.path.join(f)).map(|m| m.len()).ok()
-                    && sha256_file(&dir.join(f)).ok() == sha256_file(&root.path.join(f)).ok();
+                let snap_file = dir.join(f);
+                let live_file = root.path.join(f);
+                let same = if snap_file.is_file() {
+                    fs::metadata(&snap_file).map(|m| m.len()).ok()
+                        == fs::metadata(&live_file).map(|m| m.len()).ok()
+                        && sha256_file(&snap_file).ok() == sha256_file(&live_file).ok()
+                } else {
+                    let manifest_path = dir.join(format!("{f}.sgm_manifest.json"));
+                    fs::read_to_string(&manifest_path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<ChunkManifest>(&raw).ok())
+                        .filter(|m| validate_manifest_file_name(&m.original_file_name).is_ok())
+                        .is_some_and(|manifest| {
+                            fs::metadata(&live_file).map(|m| m.len()).ok()
+                                == Some(manifest.total_size)
+                                && sha256_file(&live_file).ok().as_deref()
+                                    == Some(manifest.full_sha256.as_str())
+                        })
+                };
                 if !same {
                     preview.will_replace.push(format!("{prefix}{f}"));
                 }
@@ -2751,15 +2793,7 @@ pub fn rollback_game_to_commit(
     // Record the restored state as the newest snapshot so the mirror and live files agree.
     // Cross-provider reconciliation is skipped on purpose: every sibling already holds the
     // restored files.
-    let was_linked: Vec<(GameId, bool)> = config
-        .games
-        .iter()
-        .map(|g| (g.id.clone(), g.sync_across_providers))
-        .collect();
-    for g in &mut config.games {
-        g.sync_across_providers = false;
-    }
-    let result = sync_games(
+    sync_games(
         config,
         &sync_ids,
         SyncOptions {
@@ -2771,15 +2805,10 @@ pub fn rollback_game_to_commit(
                 target_game.game_slug,
                 short
             )),
+            cross_provider: CrossProvider::Skip,
             ..Default::default()
         },
-    );
-    for (id, linked) in was_linked {
-        if let Some(g) = config.games.iter_mut().find(|g| g.id == id) {
-            g.sync_across_providers = linked;
-        }
-    }
-    result?;
+    )?;
 
     for id in &sync_ids {
         if let Some(g) = config.games.iter_mut().find(|g| g.id == id) {

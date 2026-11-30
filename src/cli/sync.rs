@@ -21,10 +21,10 @@ pub(super) enum Selection<'a> {
     Matching(&'a str),
 }
 
-fn gather_game_ids(config: &AppConfig, selection: Selection<'_>) -> Result<Vec<GameId>> {
+fn gather_game_ids(config: &AppConfig, selection: Selection<'_>, output: Output) -> Result<Vec<GameId>> {
     match selection {
         Selection::DueOnStartup if !config.sync_enabled => {
-            println!("Automatic sync is off. Turn it on in Settings first.");
+            output.progress("Automatic sync is off. Turn it on in Settings first.");
             Ok(Vec::new())
         }
         Selection::DueOnStartup => Ok(games_due_on_startup(config)),
@@ -65,7 +65,7 @@ fn needs_attention(outcome: &SyncOutcome) -> bool {
 pub(super) fn run_sync(selection: Selection<'_>, output: Output) -> Result<Exit> {
     let _lock = job_lock()?;
     let (config_path, mut config) = load()?;
-    let ids = gather_game_ids(&config, selection)?;
+    let ids = gather_game_ids(&config, selection, output)?;
     if ids.is_empty() {
         match output {
             Output::Json => print_json(&serde_json::json!({
@@ -200,10 +200,12 @@ pub(super) fn run_wrap(args: &[String], output: Output) -> Result<Exit> {
     }
 
     let after = sync_for_wrap(needle, "after play", RunningGames::Include);
-    let attention = [&before, &after]
-        .into_iter()
-        .flatten()
-        .any(|(_, _, outcome)| needs_attention(outcome));
+    let attention = before.is_none()
+        || after.is_none()
+        || [&before, &after]
+            .into_iter()
+            .flatten()
+            .any(|(_, _, outcome)| needs_attention(outcome));
     if output == Output::Json {
         print_json(&serde_json::json!({
             "game_exit_code": status.code(),

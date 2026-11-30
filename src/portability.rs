@@ -1,7 +1,7 @@
 use crate::models::GameId;
 use crate::chunker::{normalize_rel_path, reassemble_or_copy_dir};
 use crate::git_ops::{
-    checkout_path_at_commit, init_or_open_local_repo, list_commits_for_path, pull_from_remote,
+    checkout_path_at_commit, git_command, init_or_open_local_repo, list_commits_for_path, pull_from_remote,
 };
 use crate::models::{RemoteMode, 
     AppConfig, AuthMethod, GameEntry, Provider, RepoGameCatalogEntry, RepoMetadataManifest, SaveStateLabel,
@@ -17,7 +17,6 @@ use chrono::Utc;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
@@ -257,7 +256,7 @@ fn clone_or_sync_source_into_local(
                 if let Some(parent) = local_repo_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let out = Command::new("git")
+                let out = git_command()
                     .arg("clone")
                     .arg(src_path)
                     .arg(local_repo_path)
@@ -413,7 +412,7 @@ pub fn import_game_from_external_repo(
     let source_game_dir = if let Some(commit_hash) = req.commit_hash.as_deref() {
         let tmp = TempDir::new()?;
         if external_repo_path.join(".git").exists() {
-            let clone_out = Command::new("git")
+            let clone_out = git_command()
                 .arg("clone")
                 .arg("--quiet")
                 .arg(external_repo_path)

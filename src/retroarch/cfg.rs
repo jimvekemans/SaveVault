@@ -332,85 +332,117 @@ fn infer_generic_core_name(core_name_hint: Option<&str>, core_path: &Path) -> St
         .unwrap_or_else(|| "RetroArch".to_string())
 }
 
-/// Maps a libretro core hint and/or ROM path (when an explicit core or unambiguous system exists)
-/// to `(core_library_path, core_dir_name, system_name)`.
+/// How a system is recognised from a playlist entry, and which RetroArch cores run it.
+struct SystemRule {
+    system: &'static str,
+    /// Words in the playlist's core path or core name that mean this system.
+    hint_words: &'static [&'static str],
+    extensions: &'static [&'static str],
+    /// ROM folder names (lower case) that mean this system.
+    folder_names: &'static [&'static str],
+    /// Most specific first; the last one is the default.
+    cores: &'static [CoreRule],
+}
+
+/// One core: the folder RetroArch keeps its per-game settings in, and its library.
+struct CoreRule {
+    core_dir: &'static str,
+    library: &'static str,
+    /// Words in a core path that name this core (rather than its library in general).
+    path_words: &'static [&'static str],
+    /// Words in a core name that choose this core.
+    name_words: &'static [&'static str],
+}
+
+const SYSTEM_RULES: &[SystemRule] = &[
+    SystemRule {
+        system: "Nintendo - Nintendo DS",
+        hint_words: &["melonds", "desmume"],
+        extensions: &["nds", "dsi", "ids"],
+        folder_names: &[],
+        cores: &[
+            CoreRule { core_dir: "DeSmuME", library: "desmume_libretro", path_words: &["desmume"], name_words: &["desmume"] },
+            CoreRule { core_dir: "melonDS DS", library: "melondsds_libretro", path_words: &["melonds"], name_words: &[] },
+        ],
+    },
+    SystemRule {
+        system: "Nintendo - Nintendo 3DS",
+        hint_words: &["azahar", "citra"],
+        extensions: &["3ds", "cci", "cxi", "3dsx"],
+        folder_names: &[],
+        cores: &[
+            CoreRule { core_dir: "Citra", library: "citra_libretro", path_words: &["citra"], name_words: &["citra"] },
+            CoreRule { core_dir: "Azahar", library: "azahar_libretro", path_words: &["azahar"], name_words: &[] },
+        ],
+    },
+    SystemRule {
+        system: "Sony - PlayStation 2",
+        hint_words: &["pcsx2", "lrps2", "parallel ps2", "playstation 2"],
+        extensions: &[],
+        folder_names: &["ps2", "playstation 2", "pcsx2"],
+        cores: &[
+            CoreRule { core_dir: "LRPS2", library: "lrps2_libretro", path_words: &["lrps2"], name_words: &["lrps2"] },
+            CoreRule { core_dir: "PCSX2", library: "pcsx2_libretro", path_words: &[], name_words: &["pcsx2"] },
+            CoreRule { core_dir: "ParaLLEl PS2", library: "pcsx2_libretro", path_words: &[], name_words: &[] },
+        ],
+    },
+];
+
+impl SystemRule {
+    fn recognises(&self, core_path: &str, core_name: &str, rom_path: &Path) -> bool {
+        let hint = format!("{core_path} {core_name}").to_lowercase();
+        let extension = rom_path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        self.hint_words.iter().any(|word| hint.contains(word))
+            || self.extensions.contains(&extension.as_str())
+            || rom_has_dir_component(rom_path, self.folder_names)
+    }
+
+    /// The core a core path names; else, among the cores sharing that path's library (or all),
+    /// the one the core name chooses; else the last of them.
+    fn choose_core(&self, core_path: &str, core_name: &str) -> &CoreRule {
+        let path = core_path.to_lowercase();
+        let name = core_name.to_lowercase();
+        if let Some(named_by_path) = self.cores.iter().find(|c| c.path_words.iter().any(|w| path.contains(w))) {
+            return named_by_path;
+        }
+        let library_of = |core: &CoreRule| core.library.trim_end_matches("_libretro");
+        let same_library: Vec<&CoreRule> =
+            self.cores.iter().filter(|c| !path.is_empty() && path.contains(library_of(c))).collect();
+        let candidates = if same_library.is_empty() { self.cores.iter().collect() } else { same_library };
+        candidates
+            .iter()
+            .find(|c| c.name_words.iter().any(|w| name.contains(w)))
+            .or(candidates.last())
+            .copied()
+            .unwrap_or(&self.cores[0])
+    }
+}
+
+/// A playlist's core path or name, or `None` when it is empty or RetroArch's "DETECT".
+fn standardize_core_hint(hint: Option<&str>) -> Option<&str> {
+    hint.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DETECT"))
+}
+
+/// Maps a playlist's core path / core name and the ROM to `(core_library_path, core_dir_name,
+/// system_name)` when the system is known ([`SYSTEM_RULES`]) or the playlist names a core.
 pub fn resolve_core_for_rom_with_root(
     ra_root: Option<&Path>,
     core_path_hint: Option<&str>,
     core_name_hint: Option<&str>,
     rom_path: &Path,
 ) -> Option<(PathBuf, String, String)> {
-    let valid_core_hint = core_path_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DETECT"));
-    let hint_lower = format!(
-        "{} {}",
-        valid_core_hint.unwrap_or(""),
-        core_name_hint.unwrap_or("")
-    )
-    .to_lowercase();
-    let ext = rom_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-
-    let is_nds = hint_lower.contains("melonds")
-        || hint_lower.contains("desmume")
-        || matches!(ext.as_str(), "nds" | "dsi" | "ids");
-    if is_nds {
-        let so = valid_core_hint
-            .map(PathBuf::from)
-            .unwrap_or_else(|| find_core_library(ra_root, "melondsds_libretro"));
-        return Some((
-            so,
-            "melonDS DS".to_string(),
-            "Nintendo - Nintendo DS".to_string(),
-        ));
+    let core_path = standardize_core_hint(core_path_hint);
+    let core_name = standardize_core_hint(core_name_hint);
+    let (path_text, name_text) = (core_path.unwrap_or(""), core_name.unwrap_or(""));
+    if let Some(rule) = SYSTEM_RULES.iter().find(|r| r.recognises(path_text, name_text, rom_path)) {
+        let core = rule.choose_core(path_text, name_text);
+        let library = core_path.map(PathBuf::from).unwrap_or_else(|| find_core_library(ra_root, core.library));
+        return Some((library, core.core_dir.to_string(), rule.system.to_string()));
     }
-
-    let is_3ds = hint_lower.contains("azahar")
-        || hint_lower.contains("citra")
-        || matches!(ext.as_str(), "3ds" | "cci" | "cxi" | "3dsx");
-    if is_3ds {
-        let so = valid_core_hint
-            .map(PathBuf::from)
-            .unwrap_or_else(|| find_core_library(ra_root, "azahar_libretro"));
-        return Some((
-            so,
-            "Azahar".to_string(),
-            "Nintendo - Nintendo 3DS".to_string(),
-        ));
-    }
-
-    let is_ps2 = hint_lower.contains("pcsx2")
-        || hint_lower.contains("lrps2")
-        || hint_lower.contains("parallel ps2")
-        || hint_lower.contains("playstation 2")
-        || rom_has_dir_component(rom_path, &["ps2", "playstation 2", "pcsx2"]);
-    if is_ps2 {
-        let so = valid_core_hint
-            .map(PathBuf::from)
-            .unwrap_or_else(|| find_core_library(ra_root, "pcsx2_libretro"));
-        return Some((
-            so,
-            "ParaLLEl PS2".to_string(),
-            "Sony - PlayStation 2".to_string(),
-        ));
-    }
-
-    if let Some(explicit_core) = valid_core_hint {
-        let so = PathBuf::from(explicit_core);
-        let core_dir = infer_generic_core_name(core_name_hint, &so);
-        let sys = core_name_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DETECT"))
-            .unwrap_or(core_dir.as_str())
-            .to_string();
-        return Some((so, core_dir, sys));
-    }
-
-    None
+    let explicit_core = PathBuf::from(core_path?);
+    let core_dir = infer_generic_core_name(core_name_hint, &explicit_core);
+    let system = core_name.map(str::to_string).unwrap_or_else(|| core_dir.clone());
+    Some((explicit_core, core_dir, system))
 }
 
 /// Convenience wrapper for `resolve_core_for_rom_with_root(None, ...)`.
@@ -784,4 +816,81 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
             .with_context(|| format!("Failed to write {}", cfg_path.display()))?;
     }
     Ok(Some(cfg_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_distinct_core_directory_names_for_nds_3ds_and_ps2() {
+        let (_, desmume, _) = resolve_core_for_rom(
+            Some("/usr/lib/libretro/desmume_libretro.so"),
+            Some("DeSmuME"),
+            Path::new("/roms/nds/game.nds"),
+        )
+        .unwrap();
+        assert_eq!(desmume, "DeSmuME");
+
+        let (_, melonds, _) = resolve_core_for_rom(None, None, Path::new("/roms/nds/game.nds")).unwrap();
+        assert_eq!(melonds, "melonDS DS");
+
+        let (_, citra, _) = resolve_core_for_rom(
+            Some("/usr/lib/libretro/citra_libretro.so"),
+            Some("Citra"),
+            Path::new("/roms/3ds/game.3ds"),
+        )
+        .unwrap();
+        assert_eq!(citra, "Citra");
+
+        let (_, azahar, _) = resolve_core_for_rom(None, None, Path::new("/roms/3ds/game.3ds")).unwrap();
+        assert_eq!(azahar, "Azahar");
+
+        let (_, lrps2, _) = resolve_core_for_rom(
+            Some("/usr/lib/libretro/lrps2_libretro.so"),
+            Some("LRPS2"),
+            Path::new("/roms/ps2/game.iso"),
+        )
+        .unwrap();
+        assert_eq!(lrps2, "LRPS2");
+
+        let (_, pcsx2, _) = resolve_core_for_rom(
+            Some("/usr/lib/libretro/pcsx2_libretro.so"),
+            Some("PCSX2"),
+            Path::new("/roms/ps2/game.iso"),
+        )
+        .unwrap();
+        assert_eq!(pcsx2, "PCSX2");
+
+        let (_, parallel, _) = resolve_core_for_rom(
+            Some("/usr/lib/libretro/pcsx2_libretro.so"),
+            None,
+            Path::new("/roms/ps2/game.iso"),
+        )
+        .unwrap();
+        assert_eq!(parallel, "ParaLLEl PS2");
+    }
+
+    #[test]
+    fn core_library_path_outranks_core_name_and_systems_are_named() {
+        let ps2_rom = Path::new("/roms/ps2/game.iso");
+        let core = |path: Option<&str>, name: Option<&str>, rom: &Path| resolve_core_for_rom(path, name, rom).unwrap();
+        // The pcsx2 library serves "PCSX2" and "ParaLLEl PS2", never LRPS2.
+        assert_eq!(core(Some("/cores/pcsx2_libretro.so"), Some("LRPS2"), ps2_rom).1, "ParaLLEl PS2");
+        assert_eq!(core(None, Some("LRPS2"), ps2_rom).1, "LRPS2");
+        assert_eq!(core(None, Some("PCSX2"), ps2_rom).1, "PCSX2");
+        assert_eq!(core(None, None, ps2_rom).1, "ParaLLEl PS2");
+        assert_eq!(core(None, None, ps2_rom).2, "Sony - PlayStation 2");
+        assert_eq!(core(None, None, Path::new("/roms/game.nds")).2, "Nintendo - Nintendo DS");
+        assert_eq!(core(None, None, Path::new("/roms/game.cci")).2, "Nintendo - Nintendo 3DS");
+        // A core library given in the playlist is used as it is.
+        assert_eq!(core(Some("/cores/lrps2_libretro.so"), None, ps2_rom).0, PathBuf::from("/cores/lrps2_libretro.so"));
+        // Unknown systems keep the playlist's own core.
+        let (library, core_dir, system) =
+            core(Some("/cores/snes9x_libretro.so"), Some("Nintendo - SNES / SFC (Snes9x)"), Path::new("/roms/game.sfc"));
+        assert_eq!(library, PathBuf::from("/cores/snes9x_libretro.so"));
+        assert_eq!(core_dir, "Snes9x");
+        assert_eq!(system, "Nintendo - SNES / SFC (Snes9x)");
+        assert!(resolve_core_for_rom(None, None, Path::new("/roms/game.sfc")).is_none());
+    }
 }

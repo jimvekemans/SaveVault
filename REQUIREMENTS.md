@@ -56,29 +56,45 @@ This document exports the complete set of functional, UX, reliability, and packa
 - **REQ-32 — Local-First & Any Remote**: Everything works without a cloud; GitHub or any git remote / folder can be used for the cloud copy.
 - **REQ-33 — Respect the User's List**: Locations chosen by hand are never overridden, better locations are suggestions, removed games are not re-added, and upgraded installs are offered new games instead of having them added silently.
 
+### Phase 7 — RetroArch, Windows Launchers, Store Controls, Registry, Ludusavi Import, Compaction & CLI Automation
+- **REQ-34 — RetroArch Integration & Linux Mouse-Look Bridge**: Discover RetroArch playlists (including archived `#` ROMs) and loose ROMs, isolate per-ROM saves/states, launch games via `--launch`, write fenced per-game `.cfg`/`.opt` control overrides, and drive right-stick mouse look via `retroarch-mkb-bridge` and a keyboard-excluding udev rule (`--print-udev-rule`, `assets/69-savevault-uinput.rules`).
+- **REQ-35 — Expanded Windows & Linux Launcher Coverage**: Scan Faugus Launcher, Epic v2, EA app, Ubisoft Connect, Microsoft Store / Xbox app, Rockstar Games Launcher, Battle.net, and Humble app across native Windows and Wine/Proton prefixes.
+- **REQ-36 — Per-Store Switches & Paused State**: Allow turning each storefront on or off in Settings (and first-run onboarding) so disabled stores are skipped during scans and bulk syncs (`StorePaused`), while still respecting explicit manual/CLI single-game runs.
+- **REQ-37 — Registry Save Export & Restore**: Export and restore per-game registry saves from Wine/Proton `user.reg`/`system.reg` and Windows `reg` without modifying unrelated registry keys.
+- **REQ-38 — Ludusavi Migration, `.ludusavi.yaml` & Fuzzy Title Matching**: Support inspecting and importing Ludusavi backup folders and zips (full + differential) into tracked games (`--import-ludusavi` and UI), honoring per-game `.ludusavi.yaml` files and conservative fuzzy title matching.
+- **REQ-39 — History Compaction with Bundle Backup**: Fold snapshots older than a configured age while preserving labelled and recent snapshots (`--compact-history`, Settings > History size), writing a full git bundle backup first and seamlessly migrating synced machines across compaction generations.
+- **REQ-40 — CLI Automation, Locking & Cross-Version Resilience**: Provide `--wrap`, `--json`, `--protect`, `--restore --force`, exit code 3 (`NeedsAttention`), `SAVEVAULT_DATA_DIR`, cross-process `flock` job locks (`src/instance.rs`), symlink-following/reporting, shared-folder conflict warnings, and forward-compatible unknown `Provider` deserialization.
+
 ---
 
 ## Implementation & Test Traceability Matrix
 
-| Requirement ID | Primary Implementation Modules | Automated Verification (`tests/integration_tests.rs`) |
+| Requirement ID | Primary Implementation Modules | Automated Verification |
 |---|---|---|
 | `REQ-01`, `REQ-04`, `REQ-09` | `src/sync_engine.rs`, `src/git_ops.rs`, `src/app/` | `test_repo_subpath_per_provider_and_flat`, `test_git_commit_history_and_rollback_workflow`, `test_entire_folder_vs_selected_files_sync_and_rollback` |
-| `REQ-02`, `REQ-03`, `REQ-17`, `REQ-18` | `src/auth.rs`, `src/app/` | `test_ssh_key_generation_and_auth_helpers` |
+| `REQ-02`, `REQ-03`, `REQ-17`, `REQ-18` | `src/auth.rs`, `src/app/` | `test_ssh_key_generation_and_auth_helpers`, unit tests in `src/auth.rs` |
 | `REQ-05` | `src/sync_engine.rs`, `src/providers.rs` | `test_cross_provider_save_sync`, `test_cross_provider_rollback_and_legendary_discovery` |
 | `REQ-06`, `REQ-14` | `src/models.rs`, `src/config.rs`, `src/sync_engine.rs` | `test_sync_rate_defaults_and_scheduling`, `test_config_roundtrip` |
-| `REQ-07` | `src/chunker.rs`, `src/sync_engine.rs` | `test_large_file_warning_split_and_reassembly` |
+| `REQ-07` | `src/chunker.rs`, `src/sync_engine.rs` | `test_large_file_warning_split_and_reassembly`, unit tests in `src/chunker.rs` |
 | `REQ-08`, `REQ-20` | `src/providers.rs`, `src/config.rs`, `src/sync_engine.rs` | `test_platform_provider_defaults_and_library_discovery`, `test_steam_cross_library_userdata_and_proton_save_discovery` |
 | `REQ-10`, `REQ-15` | `src/theme.rs`, `src/app/` | `test_jizihub_theme_palettes` |
 | `REQ-11`, `REQ-12`, `REQ-13` | `src/portability.rs`, `src/sync_engine.rs`, `src/app/` | `test_save_state_labels_on_sync_and_commits`, `test_reinstate_full_structure_after_system_reset`, `test_import_from_shared_external_repository`, `test_import_online_save_file_and_folder_with_pre_backup` |
 | `REQ-16` | `src/models.rs`, `src/app/`, `src/sync_engine.rs` | Verified via `sync_multiple_games_with_progress` & `cargo clippy --all-targets` |
-| `REQ-19` | `assets/savevault.svg`, `src/logo.rs`, `src/autostart.rs`, `src/main.rs` | `test_logo_icon_generation`, `test_system_autostart_configuration` |
-| `REQ-21` | `src/save_editor.rs`, `src/app/` | `test_save_file_viewer_and_editor_formats` |
+| `REQ-19` | `assets/savevault.svg`, `src/logo.rs`, `src/autostart.rs`, `src/app/mod.rs` | `test_logo_icon_generation`, `test_system_autostart_configuration` |
+| `REQ-21` | `src/save_editor.rs`, `src/app/editor.rs` | `test_save_file_viewer_and_editor_formats`, unit tests in `src/save_editor.rs` |
 | `REQ-22` | `src/sync_engine.rs`, `src/app/` | `test_remove_game_keep_or_delete_git_folder` |
 | `REQ-23` | `REQUIREMENTS.md`, `README.md`, `scripts/build_appimage.sh` | Release binary build + AppImage execution & `cargo test` |
-| `REQ-24`, `REQ-25`, `REQ-33` | `src/detect/*`, `src/providers.rs` | `detection_finds_exact_save_locations_from_database_cloud_and_smart_scan`, `cloud_placeholder_is_located_by_scan_and_restored_into_the_right_prefix`, unit tests in `src/detect/*` |
+| `REQ-24`, `REQ-25`, `REQ-33` | `src/detect/*`, `src/providers.rs`, `src/launchers/*`, `src/retroarch/scan.rs` | `detection_finds_exact_save_locations_from_database_cloud_and_smart_scan`, `cloud_placeholder_is_located_by_scan_and_restored_into_the_right_prefix`, unit tests in `src/detect/*` |
 | `REQ-26`, `REQ-32` | `src/sync_engine.rs`, `src/git_ops.rs` | `saves_travel_between_two_machines_with_safety_backup`, `conflicting_progress_is_never_overwritten_silently`, `conflict_policy_can_prefer_a_side_automatically`, `offline_snapshots_on_both_machines_are_combined_per_game`, `new_machine_learns_games_from_cloud_catalog_and_restores_on_install`, `reinstalled_game_gets_its_saves_back_and_missing_drive_is_left_alone`, `removing_a_game_from_the_cloud_pauses_it_elsewhere_without_touching_saves`, `unchanged_saves_do_not_create_snapshots` |
 | `REQ-27` | `src/safety.rs` | covered in the two-machine, conflict and profile tests; `zip_extraction_never_escapes_destination`, `tar_gz_extraction_roundtrip` |
 | `REQ-28` | `src/profiles.rs` | `profiles_keep_separate_characters_for_single_slot_games`, `profiles_sync_between_machines_without_cross_talk` |
 | `REQ-29` | `src/detect/mods.rs`, `src/pattern.rs`, `src/sync_engine.rs` | `extra_roots_and_mod_fingerprints_are_part_of_every_snapshot`, unit tests in `src/detect/mods.rs`, `src/pattern.rs` |
 | `REQ-30` | `src/watcher.rs`, `src/app/mod.rs` | unit tests in `src/watcher.rs` |
-| `REQ-31` | `src/config.rs`, `src/git_ops.rs`, `src/safety.rs` | `legacy_config_is_migrated_with_backup_and_secrets_leave_the_config_file`, `git_credentials_travel_in_the_environment_and_only_to_github` |
+| `REQ-31` | `src/config.rs`, `src/git_ops.rs`, `src/safety.rs` | `legacy_config_is_migrated_with_backup_and_secrets_leave_the_config_file`, `git_credentials_travel_in_the_environment_and_only_to_github`, unit tests in `src/config.rs` |
+| `REQ-34` | `src/retroarch/*`, `src/kbm/*`, `src/bin/retroarch_mkb_bridge.rs`, `src/app/kbm_ui.rs`, `assets/69-savevault-uinput.rules` | `test_retroarch_platform_save_states_and_kbm_profiles`, unit tests in `src/retroarch/*` and `src/kbm/mod.rs` |
+| `REQ-35` | `src/providers.rs`, `src/launchers/*` | unit tests in `src/providers.rs` and `src/launchers/*` |
+| `REQ-36` | `src/models.rs`, `src/sync_engine.rs`, `src/app/settings.rs` | `automatic_pass_skips_games_of_a_turned_off_store`, `paused_game_health_is_store_paused`, `linked_copy_on_another_store_does_not_overwrite_a_paused_store`, `store_state_follows_library_checkbox` |
+| `REQ-37` | `src/registry.rs`, `src/sync_engine.rs` | `registry_saves_in_a_wine_prefix_are_snapshotted_and_restored`, unit tests in `src/registry.rs` |
+| `REQ-38` | `src/ludusavi_import.rs`, `src/detect/title.rs`, `src/detect/mod.rs` | `a_manifest_shipped_with_the_game_says_where_its_saves_are`, `nearly_identical_titles_match_but_ambiguous_or_short_ones_do_not`, unit tests in `src/ludusavi_import.rs` & `src/detect/title.rs` |
+| `REQ-39` | `src/git_ops.rs`, `src/sync_engine.rs` | `compacting_folds_old_snapshots_and_keeps_labelled_and_recent_ones`, `compaction_does_not_overwrite_saves_uploaded_meanwhile_by_another_pc`, `other_pcs_switch_to_the_compacted_history_and_keep_their_unsent_saves` |
+| `REQ-40` | `src/cli/*`, `src/instance.rs`, `src/models.rs` | unit tests in `src/cli/mod.rs`, `src/cli/sync.rs`, `src/instance.rs`; `symbolic_links_in_a_save_folder_are_followed_without_looping`, `games_tracking_the_same_whole_folder_are_reported`, `unknown_provider_name_reads_as_other` |

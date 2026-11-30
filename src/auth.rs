@@ -1,3 +1,4 @@
+use crate::net::http_agent;
 use crate::models::AuthMethod;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -40,9 +41,18 @@ pub fn remote_url_for_auth(owner: &str, repo_name: &str, auth: &AuthMethod) -> O
 
 /// Builds a non-interactive `GIT_SSH_COMMAND` string pointing to `private_key_path`.
 pub fn git_ssh_command_for_key(private_key_path: &Path) -> String {
-    let escaped = private_key_path.display().to_string().replace('"', "\\\"");
+    let raw: String = private_key_path
+        .display()
+        .to_string()
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect();
+    #[cfg(unix)]
+    let quoted_key = format!("'{}'", raw.replace('\'', "'\\''"));
+    #[cfg(not(unix))]
+    let quoted_key = format!("\"{}\"", raw.replace('"', "\\\""));
     format!(
-        "ssh -i \"{escaped}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+        "ssh -i {quoted_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
          -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
     )
 }
@@ -162,7 +172,8 @@ pub fn verify_github_token(token: &str) -> Result<String> {
         bail!("Personal Access Token cannot be empty.");
     }
 
-    let mut resp = ureq::get("https://api.github.com/user")
+    let mut resp = http_agent()
+        .get("https://api.github.com/user")
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .header("Authorization", &format!("Bearer {trimmed}"))
@@ -198,8 +209,10 @@ pub fn ensure_remote_repo_exists(
         .context("Could not construct GitHub remote URL")?;
 
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let agent = http_agent();
         let check_url = format!("https://api.github.com/repos/{owner}/{repo_name}");
-        match ureq::get(&check_url)
+        match agent
+            .get(&check_url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/vnd.github+json")
             .header("Authorization", &format!("Bearer {tok}"))
@@ -215,7 +228,8 @@ pub fn ensure_remote_repo_exists(
                     description: "Private game save repository managed by Save Game Manager",
                     auto_init: false,
                 };
-                let mut create_resp = ureq::post("https://api.github.com/user/repos")
+                let mut create_resp = agent
+                    .post("https://api.github.com/user/repos")
                     .header("User-Agent", USER_AGENT)
                     .header("Accept", "application/vnd.github+json")
                     .header("Authorization", &format!("Bearer {tok}"))
@@ -280,7 +294,8 @@ pub fn upload_ssh_public_key_to_github(token: &str, title: &str, public_key: &st
         "title": title,
         "key": public_key.trim(),
     });
-    ureq::post("https://api.github.com/user/keys")
+    http_agent()
+        .post("https://api.github.com/user/keys")
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .header("Authorization", &format!("Bearer {tok}"))
@@ -327,5 +342,13 @@ mod keygen_tests {
         assert!(
             Command::new("ssh-keygen").args(["-y", "-P", "", "-f"]).arg(&plain).output().unwrap().status.success()
         );
+    }
+
+    #[test]
+    fn ssh_command_single_quotes_shell_metacharacters() {
+        let evil = Path::new("/tmp/my 'key' $(id) `id` $HOME\n/id_ed25519");
+        let cmd = git_ssh_command_for_key(evil);
+        assert!(!cmd.contains('\n'));
+        assert!(cmd.contains("'/tmp/my '\\''key'\\'' $(id) `id` $HOME/id_ed25519'"));
     }
 }

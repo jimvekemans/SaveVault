@@ -13,6 +13,7 @@
 use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
 use crate::safety::create_safety_backup;
+use crate::files::{FileAccess, resolve_symlink_target, write_file_atomically};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -186,10 +187,28 @@ fn drive_folder(mapping: &Mapping, drive: &str) -> String {
         })
 }
 
+/// Validates a backup folder/zip name from `mapping.yaml`: `"."` or a single normal component.
+fn validate_backup_name(name: &str) -> Result<()> {
+    if name == "." {
+        return Ok(());
+    }
+    crate::files::validate_file_name(name)
+        .with_context(|| format!("Unsupported backup name in Ludusavi mapping: '{name}'"))
+}
+
+/// Validates a drive sub-folder name from `mapping.yaml`: a single normal component.
+fn validate_drive_folder(name: &str) -> Result<()> {
+    crate::files::validate_file_name(name)
+        .with_context(|| format!("Unsupported drive folder in Ludusavi mapping: '{name}'"))
+}
+
 fn read_backed_up_file(game_dir: &Path, mapping: &Mapping, file: &LatestFile) -> Result<Vec<u8>> {
+    validate_backup_name(&file.backup_name)?;
     let (drive, parts) = split_original(&file.original)
         .with_context(|| format!("Unsupported path in backup: {}", file.original))?;
-    let inner = format!("{}/{}", drive_folder(mapping, &drive), parts.join("/"));
+    let drive_dir = drive_folder(mapping, &drive);
+    validate_drive_folder(&drive_dir)?;
+    let inner = format!("{drive_dir}/{}", parts.join("/"));
     let bytes = if file.backup_name.to_lowercase().ends_with(".zip") {
         let zip_path = game_dir.join(&file.backup_name);
         let handle = fs::File::open(&zip_path)
@@ -347,15 +366,8 @@ pub fn import_into_game(config: &AppConfig, game_dir: &Path, game_id: &GameId) -
 
     let safety_backup = create_safety_backup(config, target, "before Ludusavi import")?;
     for (dest, bytes) in &staged {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
-        let tmp = dest.with_file_name(format!(
-            ".{}.sgm_import_tmp",
-            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-        ));
-        fs::write(&tmp, bytes).with_context(|| format!("Failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, dest).with_context(|| format!("Failed to write {}", dest.display()))?;
+        let target = resolve_symlink_target(dest);
+        write_file_atomically(&target, bytes, FileAccess::KeepExisting)?;
     }
     Ok(ImportOutcome {
         restored: staged.len(),
@@ -537,5 +549,39 @@ backups:
             split_original("/home/u/.local/share/Game/s.sav"),
             Some((String::new(), ["home", "u", ".local", "share", "Game", "s.sav"].map(String::from).to_vec()))
         );
+    }
+
+    #[test]
+    fn mapping_path_traversal_in_backup_name_and_drives_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("drive-C/Users/alice/Saves")).unwrap();
+        fs::write(outside.join("drive-C/Users/alice/Saves/slot1.sav"), b"loot").unwrap();
+
+        let game_dir = tmp.path().join("ludusavi/BadGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        let mapping_bad_backup = Mapping {
+            name: "BadGame".into(),
+            drives: BTreeMap::from([("drive-C".into(), "C:".into())]),
+            backups: Vec::new(),
+        };
+        let bad_backup_file = LatestFile {
+            original: "C:/Users/alice/Saves/slot1.sav".into(),
+            backup_name: "../outside".into(),
+            size: 4,
+        };
+        assert!(read_backed_up_file(&game_dir, &mapping_bad_backup, &bad_backup_file).is_err());
+
+        let mapping_bad_drive = Mapping {
+            name: "BadGame".into(),
+            drives: BTreeMap::from([("../outside".into(), "C:".into())]),
+            backups: Vec::new(),
+        };
+        let ok_backup_file = LatestFile {
+            original: "C:/Users/alice/Saves/slot1.sav".into(),
+            backup_name: ".".into(),
+            size: 4,
+        };
+        assert!(read_backed_up_file(&game_dir, &mapping_bad_drive, &ok_backup_file).is_err());
     }
 }

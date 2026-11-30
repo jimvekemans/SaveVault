@@ -887,7 +887,9 @@ fn legacy_config_is_migrated_with_backup_and_secrets_leave_the_config_file() {
     assert!(!on_disk.contains("ghp_legacysecret"));
     let secrets = tmp.path().join("secrets.json");
     assert!(fs::read_to_string(&secrets).unwrap().contains("ghp_legacysecret"));
-    assert!(fs::read_to_string(tmp.path().join("config.json.v0.bak")).unwrap().contains("ghp_legacysecret"));
+    let bak_text = fs::read_to_string(tmp.path().join("config.json.v0.bak")).unwrap();
+    assert!(!bak_text.contains("ghp_legacysecret"));
+    assert!(bak_text.contains("Old Game"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

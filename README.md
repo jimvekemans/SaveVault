@@ -6,7 +6,8 @@ playthroughs, modded runs) for games that have no such feature, remembers the **
 each snapshot was made with, and syncs everything between PCs through a private git
 repository (GitHub or any remote you own).
 
-It is a single Rust binary with an `eframe`/`egui` desktop UI and a full command line.
+It is a Rust application (`save_game_manager` desktop UI + full CLI, with `default-run` configured,
+plus a small Linux helper binary `retroarch-mkb-bridge` for RetroArch mouse look).
 See [REQUIREMENTS.md](./REQUIREMENTS.md) for the requirement history and test traceability.
 
 ---
@@ -33,10 +34,12 @@ or a reinstall resolves the right folder on its own.
 Launchers scanned: **Steam** (all library folders, Proton prefixes, non-Steam shortcuts),
 **Heroic** (GOG, Epic, Amazon, sideloaded apps, with their Wine prefixes), **Legendary**,
 **GOG**, **Epic Games Launcher** (classic and the new one), **Lutris**, **Bottles**,
-**Faugus Launcher**, and on Windows the **EA app**, **Ubisoft Connect** and the
-**Microsoft Store / Xbox app**. The **Rockstar Games Launcher**, **Battle.net** and the
-**Humble app** are found on Windows and, on Linux and macOS, inside the Wine prefixes Lutris,
-Bottles, Heroic and Faugus use (and `~/.wine`, `~/Games/*`). Anything else can be added by hand.
+**RetroArch** (playlists and loose ROMs with per-ROM save/state filtering), **Faugus Launcher**
+(grouped under "Other" in Settings alongside sideloaded and manually added games), and on Windows
+the **EA app**, **Ubisoft Connect** and the **Microsoft Store / Xbox app**. The
+**Rockstar Games Launcher**, **Battle.net** and the **Humble app** are found on Windows and, on
+Linux and macOS, inside the Wine prefixes Lutris, Bottles, Heroic and Faugus use (and `~/.wine`,
+`~/Games/*`). Anything else can be added by hand.
 
 Each store can be switched off in Settings > Game stores (also offered on first start). A store
 that is off is not searched, and games already tracked from it are paused: kept, but left out of
@@ -69,8 +72,10 @@ warns, because restoring one would roll back the other.
   Games that are running are left alone until they exit.
 - The **Timeline** shows every snapshot with time, PC, label and what changed. Restoring shows a
   preview first (files replaced / brought back / removed, and mod differences).
-- **Nothing overwrites live saves without a safety zip.** Restores, profile switches and incoming
+- **Nothing overwrites live saves without a backup.** Restores, profile switches and incoming
   cloud saves first zip the current files into `safety_backups/`, and "Put back" undoes them.
+  (Direct text edits in the Save Editor write atomically and can optionally keep an in-place
+  `<file>.sgm.bak` copy, which is excluded from git sync.)
 
 ### Profiles: several characters in a one-slot game
 
@@ -114,9 +119,9 @@ token) or any git remote / folder (NAS, USB drive) as a custom remote.
 ### Also included
 
 Cross-store save sharing (same game on Steam and GOG/Epic), import of shared repositories and
-downloaded saves (`.zip`, `.tar`, `.tar.gz`), export of a game's saves as a zip, a save file
-viewer/editor (JSON, config formats, hex + strings for binaries), activity log, light / dark
-theme, start-at-login.
+downloaded saves (`.zip`, `.tar`, `.tar.gz`), export of a game's saves as a zip, an atomic save file
+viewer/editor (JSON, config formats, hex + strings for binaries, with optional `.sgm.bak` backup),
+activity log, light / dark theme, start-at-login.
 
 ### RetroArch: mouse look and keyboard controls
 
@@ -193,8 +198,8 @@ save_game_manager --wrap "<game name or id>" -- %command%
 ```
 
 SaveVault brings newer saves from the repository, starts the game, waits for it to close and
-takes a snapshot. A sync problem never stops the game from starting; it is reported and the
-command exits with code 3 afterwards.
+takes a snapshot. A sync problem never stops the game from starting; it is reported and `--wrap`
+exits with code `3` afterwards if the game exited with `0` (otherwise the game's exit code is kept).
 
 ### Keeping the repository small
 
@@ -223,18 +228,21 @@ listed and left out. Zip backups compressed with bzip2 or zstd are not readable 
 
 ```mermaid
 flowchart TD
-    GUI["src/app/ (egui UI, background jobs)"] --> Engine
-    CLI["src/main.rs (CLI)"] --> Engine
+    GUI["src/app/ (egui UI, background jobs, KBM UI)"] --> Engine
+    CLI["src/cli/ (CLI commands)"] --> Engine
     GUI --> Watcher["src/watcher.rs<br/>process + save-change watcher"]
     GUI --> Detect
     CLI --> Detect
-    Detect["src/detect/<br/>db · template · heuristics · mods"] --> Providers["src/providers.rs<br/>launcher scanning"]
+    GUI --> RetroArch["src/retroarch/ · src/kbm/<br/>overrides · launch · mouse-look bridge"]
+    CLI --> RetroArch
+    Detect["src/detect/<br/>db · template · heuristics · mods · title"] --> Providers["src/providers.rs + src/launchers/<br/>launcher scanning"]
     Engine["src/sync_engine.rs<br/>decide · upload · download · restore"] --> Git["src/git_ops.rs<br/>hardened git wrapper"]
     Engine --> Safety["src/safety.rs<br/>safety zips, archives"]
     Engine --> Chunker["src/chunker.rs<br/>large-file splitting"]
+    Engine --> Registry["src/registry.rs<br/>Wine & Windows registry saves"]
     Profiles["src/profiles.rs"] --> Engine
-    Portability["src/portability.rs<br/>imports, reinstate"] --> Engine
-    Config["src/config.rs<br/>atomic, migrated, secrets apart"] --> Models["src/models.rs"]
+    Portability["src/portability.rs + src/ludusavi_import.rs<br/>imports, Ludusavi, reinstate"] --> Engine
+    Config["src/config.rs + src/instance.rs<br/>atomic, migrated, secrets apart, job lock"] --> Models["src/models.rs"]
 ```
 
 | Module | Responsibility |
@@ -273,11 +281,16 @@ Repositories written by earlier versions are read as-is: nothing is moved.
 | Path | Content |
 |---|---|
 | `~/.config/save_game_manager/config.json` | settings and game list (`0600`) |
-| `~/.config/save_game_manager/secrets.json` | GitHub token, only if one is set (`0600`) |
+| `~/.config/save_game_manager/secrets.json` | GitHub token and/or credential-bearing custom remote URL, only if set (`0600`) |
+| `~/.config/save_game_manager/retroarch_kbm_profiles.json` | RetroArch KBM profile assignments used by the bridge |
 | `~/.local/share/save_game_manager/repo` | local snapshot repository |
 | `~/.local/share/save_game_manager/safety_backups/` | zips taken before files are replaced |
+| `~/.local/share/save_game_manager/history_backups/` | full git bundles written before history compaction |
 | `~/.local/share/save_game_manager/detection/` | save location database index |
-| `~/.local/share/save_game_manager/savevault.log` | activity log (rotated at 2 MB) |
+| `~/.local/share/save_game_manager/registry/` | staged registry exports per game |
+| `~/.local/share/save_game_manager/restored_saves/` | default fallback directory when reinstating unmapped games |
+| `~/.local/share/save_game_manager/savevault.log` | activity log (rotated at 2 MB on startup) |
+| `$XDG_RUNTIME_DIR/savevault-*.lock` | cross-process background / job lock files |
 
 ---
 
@@ -304,12 +317,12 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-59 tests: unit tests next to the code (patterns, templates, database, heuristics, mods,
-watcher, archive safety, git helpers), the original integration suite
-(`tests/integration_tests.rs`), and end-to-end engine tests (`tests/engine_v2_tests.rs`) that
-run two simulated PCs against a bare git remote: transfer, conflicts and policies, offline
-divergence, cloud catalog, reinstall and unplugged-drive cases, profiles, multi-folder games,
-mod fingerprints, detection, and config migration.
+176 tests: 117 unit tests next to the code (patterns, templates, database, heuristics, mods,
+watcher, archive safety, git helpers, launchers, RetroArch/KBM + bridge, save editor, Steam
+accounts), 21 in the original integration suite (`tests/integration_tests.rs`), and 38
+end-to-end engine tests (`tests/engine_v2_tests.rs`) that run two simulated PCs against a bare git remote: transfer,
+conflicts and policies, offline divergence, cloud catalog, reinstall and unplugged-drive cases,
+profiles, multi-folder games, mod fingerprints, detection, and config migration.
 
 For UI checks without a screenshot tool: `SAVEVAULT_SCREENSHOT=<file.ppm>` (optionally
 `SAVEVAULT_VIEW=games:timeline` and `SAVEVAULT_SELECT=<game id>`) renders the window, writes

@@ -1,4 +1,5 @@
 use crate::launchers::{WindowsDrive, gather_windows_drives};
+use crate::vdf::parse_vdf;
 use crate::models::GameId;
 use crate::models::{GameEntry, Platform, Provider, ProviderLibraryConfig, SyncSelectionMode};
 use serde_json::Value;
@@ -84,6 +85,7 @@ pub fn default_library_paths(provider: Provider, platform: Platform, home: &Path
         (Provider::EpicGames, Platform::Linux) => vec![
             home.join("Games/Heroic"),
             home.join(".config/heroic/legendaryConfig/legendary"),
+            home.join(".var/app/com.heroicgameslauncher.hgl/config/heroic/legendaryConfig/legendary"),
             home.join(".config/legendary"),
         ],
         (Provider::EpicGames, Platform::Windows) => vec![
@@ -420,7 +422,7 @@ fn scan_steam_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if fname.starts_with("appmanifest_") && fname.ends_with(".acf")
                     && let Ok(content) = fs::read_to_string(&path)
-                        && let Some((appid, name, installdir)) = parse_steam_acf(&content) {
+                        && let Some(SteamAppManifest { appid, name, installdir }) = parse_steam_acf(&content) {
                             found_manifest = true;
                             if is_steam_runtime_or_tool(&name) {
                                 continue;
@@ -530,6 +532,10 @@ fn is_proton_boilerplate_dir(name: &str) -> bool {
 }
 
 pub(crate) fn refine_discovered_save_dir(candidate: PathBuf) -> PathBuf {
+    refine_discovered_save_dir_depth(candidate, 0)
+}
+
+fn refine_discovered_save_dir_depth(candidate: PathBuf, depth: usize) -> PathBuf {
     // Prefer focused save subdirectories so transient caches/demos aren't synced.
     let rl_savedata = candidate.join("TAGame").join("SaveData");
     if rl_savedata.is_dir() {
@@ -538,6 +544,9 @@ pub(crate) fn refine_discovered_save_dir(candidate: PathBuf) -> PathBuf {
     let ue_saves = candidate.join("Saved").join("SaveGames");
     if ue_saves.is_dir() {
         return ue_saves;
+    }
+    if depth >= crate::detect::heuristics::MAX_REFINE_DEPTH {
+        return candidate;
     }
     // If wrapper vendor folder has no direct files and one non-numeric subfolder (e.g. Rockstar Games/Red Dead Redemption 2).
     if let Ok(entries) = fs::read_dir(&candidate) {
@@ -548,6 +557,9 @@ pub(crate) fn refine_discovered_save_dir(candidate: PathBuf) -> PathBuf {
             let fname = entry.file_name();
             let name = fname.to_string_lossy();
             if name.starts_with('.') {
+                continue;
+            }
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
             }
             if p.is_file() {
@@ -564,7 +576,7 @@ pub(crate) fn refine_discovered_save_dir(candidate: PathBuf) -> PathBuf {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.chars().all(|c| c.is_ascii_digit()))
         {
-            return refine_discovered_save_dir(only);
+            return refine_discovered_save_dir_depth(only, depth + 1);
         }
     }
     candidate
@@ -678,72 +690,32 @@ fn resolve_steam_save_dir(
     resolve_save_dir_candidates(install_candidates, fallback)
 }
 
-/// Extracts key-value `"path"` entries from Steam `libraryfolders.vdf`.
+/// The library folders listed in Steam's `libraryfolders.vdf` (every `"path"` value).
 pub fn parse_steam_libraryfolders_vdf(content: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in content.lines() {
-        if let Some((k, v)) = parse_vdf_kv_line(line)
-            && k.eq_ignore_ascii_case("path") && !v.is_empty() {
-                paths.push(PathBuf::from(v));
-            }
-    }
-    paths
+    parse_vdf(content)
+        .gather_texts("path")
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
-/// Parses `"appid"`, `"name"`, and `"installdir"` from a Steam `appmanifest_*.acf` file.
-pub fn parse_steam_acf(content: &str) -> Option<(String, String, String)> {
-    let mut appid = None;
-    let mut name = None;
-    let mut installdir = None;
-
-    for line in content.lines() {
-        if let Some((k, v)) = parse_vdf_kv_line(line) {
-            match k.to_ascii_lowercase().as_str() {
-                "appid" => appid = Some(v),
-                "name" => name = Some(v),
-                "installdir" => installdir = Some(v),
-                _ => {}
-            }
-        }
-    }
-
-    Some((appid?, name?, installdir?))
+/// What a Steam `appmanifest_<id>.acf` says about one installed game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamAppManifest {
+    pub appid: String,
+    pub name: String,
+    pub installdir: String,
 }
 
-fn parse_vdf_kv_line(line: &str) -> Option<(String, String)> {
-    let mut parts = Vec::new();
-    let mut rest = line.trim();
-    while let Some(start) = rest.find('"') {
-        let after_start = &rest[start + 1..];
-        let mut end_idx = None;
-        let mut escaped = false;
-        for (i, ch) in after_start.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == '"' {
-                end_idx = Some(i);
-                break;
-            }
-        }
-        let end = end_idx?;
-        let val = after_start[..end].replace("\\\\", "\\");
-        parts.push(val);
-        rest = &after_start[end + 1..];
-        if parts.len() == 2 {
-            break;
-        }
-    }
-    if parts.len() == 2 {
-        Some((parts[0].clone(), parts[1].clone()))
-    } else {
-        None
-    }
+pub fn parse_steam_acf(content: &str) -> Option<SteamAppManifest> {
+    let root = parse_vdf(content);
+    let app = root.block("AppState").unwrap_or(&root);
+    Some(SteamAppManifest {
+        appid: app.text("appid")?.to_string(),
+        name: app.text("name")?.to_string(),
+        installdir: app.text("installdir")?.to_string(),
+    })
 }
 
 fn scan_gog_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
@@ -1508,8 +1480,16 @@ fn scan_bottles_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                 let install = prog
                     .get("path")
                     .and_then(|v| v.as_str())
-                    .map(|p| p.replace('\\', "/"))
-                    .and_then(|p| Path::new(&p).parent().map(Path::to_path_buf))
+                    .and_then(|raw| {
+                        let drive = crate::launchers::WindowsDrive {
+                            drive_c: prefix.join("drive_c"),
+                            wine_prefix: Some(prefix.clone()),
+                        };
+                        let resolved = drive
+                            .resolve(raw)
+                            .unwrap_or_else(|| PathBuf::from(raw.replace('\\', "/")));
+                        resolved.parent().map(Path::to_path_buf)
+                    })
                     .filter(|p| p.is_dir());
                 let save_dir = install
                     .as_deref()
@@ -1643,6 +1623,37 @@ fn scan_steam_shortcuts(steam_paths: &[PathBuf]) -> Vec<GameEntry> {
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
+
+    #[test]
+    fn steam_library_folders_and_app_manifests_are_read() {
+        let libraries = r#"
+"libraryfolders"
+{
+	"0" { "path" "/home/me/.local/share/Steam" "apps" { "4200" "123" } }
+	"1" { "path" "D:\\SteamLibrary" }
+}"#;
+        assert_eq!(
+            parse_steam_libraryfolders_vdf(libraries),
+            vec![PathBuf::from("/home/me/.local/share/Steam"), PathBuf::from(r"D:\SteamLibrary")]
+        );
+        let manifest = r#"
+"AppState"
+{
+	"appid"		"1245620"
+	"name"		"ELDEN RING"
+	"installdir"		"ELDEN RING"
+	"UserConfig" { "language" "english" }
+}"#;
+        assert_eq!(
+            parse_steam_acf(manifest),
+            Some(SteamAppManifest {
+                appid: "1245620".into(),
+                name: "ELDEN RING".into(),
+                installdir: "ELDEN RING".into(),
+            })
+        );
+        assert_eq!(parse_steam_acf(r#""AppState" { "appid" "1" }"#), None, "incomplete manifests are skipped");
+    }
 
     #[test]
     fn launcher_app_entry_is_dropped_once_its_games_are_found() {
@@ -1807,5 +1818,25 @@ mod launcher_tests {
         // Titles that already produced a slug are unchanged, so existing ids keep working.
         assert_eq!(slugify_game_name("DARK SOULS™ III"), "dark_souls_iii");
         assert_eq!(slugify_game_name("   "), "unnamed_game");
+    }
+
+    #[test]
+    fn bottles_resolves_windows_external_program_paths_in_prefix() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bottles = tmp.path().join("bottles");
+        let bottle = bottles.join("MyBottle");
+        let install = bottle.join("drive_c/Games/CoolGame");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("game.exe"), b"exe").unwrap();
+        fs::write(
+            bottle.join("bottle.yml"),
+            "External_Programs:\n  abc:\n    name: Cool Game\n    path: 'C:\\Games\\CoolGame\\game.exe'\n",
+        )
+        .unwrap();
+
+        let found = scan_bottles_paths(&[bottles]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Cool Game");
+        assert_eq!(found[0].install_dir.as_deref(), Some(install.as_path()));
     }
 }

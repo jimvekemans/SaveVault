@@ -1,4 +1,5 @@
 use crate::models::{LargeFileWarning, Provider, SyncSelectionMode};
+use crate::files::validate_file_name;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +29,11 @@ pub struct ChunkPartInfo {
     pub index: usize,
     pub size: u64,
     pub sha256: String,
+}
+
+/// A name a chunk manifest gives must be a plain file name in the folder it sits in.
+pub fn validate_manifest_file_name(name: &str) -> Result<()> {
+    validate_file_name(name).context("Invalid file name in a chunk manifest")
 }
 
 /// Returns the manifest filename for a split file.
@@ -324,6 +330,7 @@ pub fn reassemble_or_copy_dir(
                 .with_context(|| format!("Failed to read manifest {}", path.display()))?;
             let manifest: ChunkManifest = serde_json::from_str(&manifest_raw)
                 .with_context(|| format!("Failed to parse manifest {}", path.display()))?;
+            validate_manifest_file_name(&manifest.original_file_name)?;
 
             let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
             let original_rel = if rel_parent.as_os_str().is_empty() {
@@ -372,6 +379,7 @@ pub fn reassemble_from_manifest(
     parts_dir: &Path,
     dst_file: &Path,
 ) -> Result<()> {
+    validate_manifest_file_name(&manifest.original_file_name)?;
     let mut parts = manifest.chunks.clone();
     parts.sort_by_key(|p| p.index);
 
@@ -415,6 +423,7 @@ fn reassemble_into(
     let mut buf = [0u8; STREAM_BUF_SIZE];
 
     for part in parts {
+        validate_manifest_file_name(&part.part_file_name)?;
         let part_path = parts_dir.join(&part.part_file_name);
         let part_file = File::open(&part_path)
             .with_context(|| format!("Missing chunk part {}", part_path.display()))?;
@@ -510,5 +519,71 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(leftovers.len(), 1, "no temporary file is left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn manifest_path_traversal_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let save_dir = tmp.path().join("saves");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let part_bytes = b"payload";
+        let sha = to_hex(&Sha256::digest(part_bytes));
+        fs::write(repo.join("big.sav.sgm_part.000"), part_bytes).unwrap();
+        fs::write(outside.join("secret.txt"), part_bytes).unwrap();
+
+        for bad_name in ["../evil.sav", "/abs/path.sav", "sub/file.sav", r"sub\file.sav", "..", ".", ""] {
+            assert!(validate_manifest_file_name(bad_name).is_err(), "{bad_name}");
+
+            let bad_orig = ChunkManifest {
+                original_file_name: bad_name.to_string(),
+                total_size: part_bytes.len() as u64,
+                full_sha256: sha.clone(),
+                chunk_size: 1024,
+                chunks: vec![ChunkPartInfo {
+                    part_file_name: "big.sav.sgm_part.000".to_string(),
+                    index: 0,
+                    size: part_bytes.len() as u64,
+                    sha256: sha.clone(),
+                }],
+            };
+            fs::write(
+                repo.join("bad.sgm_manifest.json"),
+                serde_json::to_string(&bad_orig).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                reassemble_or_copy_dir(&repo, &save_dir, &SyncSelectionMode::EntireFolder).is_err(),
+                "original_file_name '{bad_name}' must be rejected"
+            );
+            assert!(!tmp.path().join("evil.sav").exists());
+
+            let bad_part = ChunkManifest {
+                original_file_name: "safe.sav".to_string(),
+                total_size: part_bytes.len() as u64,
+                full_sha256: sha.clone(),
+                chunk_size: 1024,
+                chunks: vec![ChunkPartInfo {
+                    part_file_name: if bad_name.is_empty() {
+                        "".to_string()
+                    } else if bad_name == "../evil.sav" {
+                        "../outside/secret.txt".to_string()
+                    } else {
+                        bad_name.to_string()
+                    },
+                    index: 0,
+                    size: part_bytes.len() as u64,
+                    sha256: sha.clone(),
+                }],
+            };
+            assert!(
+                reassemble_from_manifest(&bad_part, &repo, &save_dir.join("safe.sav")).is_err(),
+                "part_file_name for '{bad_name}' must be rejected"
+            );
+        }
     }
 }

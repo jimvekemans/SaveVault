@@ -98,9 +98,8 @@ pub fn prune_unreachable(repo_path: &Path) {
     let _ = git_ok(repo_path, &["gc", "--quiet", "--prune=now"]);
 }
 
-fn git_base(repo_path: &Path) -> Command {
+pub(crate) fn git_command() -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_path);
     cmd.args([
         "-c",
         "commit.gpgsign=false",
@@ -130,6 +129,12 @@ fn git_base(repo_path: &Path) -> Command {
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.env("LC_ALL", "C");
     cmd.stdin(Stdio::null());
+    cmd
+}
+
+fn git_base(repo_path: &Path) -> Command {
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(repo_path);
     cmd
 }
 
@@ -248,6 +253,10 @@ pub fn init_or_open_local_repo(repo_path: &Path, remote_url: Option<&str>) -> Re
                 run_git_checked(cmd, "remote add origin")?;
             }
         }
+        #[cfg(unix)]
+        if crate::config::url_has_credentials(url) {
+            restrict_git_config_to_owner(repo_path);
+        }
     }
 
     Ok(())
@@ -287,10 +296,21 @@ pub fn discard_uncommitted_under(repo_path: &Path, paths: &[PathBuf]) {
     }
 }
 
-pub fn current_branch(repo_path: &Path) -> String {
-    git_out(repo_path, &["symbolic-ref", "--short", "-q", "HEAD"])
+/// Name of the checked-out branch (`main` when the repository has no commits yet), or an error
+/// when `HEAD` is detached.
+pub fn current_branch(repo_path: &Path) -> Result<String> {
+    if let Some(branch) = git_out(repo_path, &["symbolic-ref", "--short", "-q", "HEAD"])
         .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| "main".to_string())
+    {
+        return Ok(branch);
+    }
+    if has_head_commit(repo_path) {
+        bail!(
+            "Repository {} is in detached HEAD state; check out a branch (e.g. 'main') before syncing.",
+            repo_path.display()
+        );
+    }
+    Ok("main".to_string())
 }
 
 fn has_head_commit(repo_path: &Path) -> bool {
@@ -314,7 +334,9 @@ pub fn has_origin_remote(repo_path: &Path) -> bool {
 
 /// Number of local commits not yet on `origin/<branch>` (0 when there is no remote branch).
 pub fn unpushed_commit_count(repo_path: &Path) -> usize {
-    let branch = current_branch(repo_path);
+    let Ok(branch) = current_branch(repo_path) else {
+        return 0;
+    };
     let remote_ref = format!("origin/{branch}");
     if rev_parse(repo_path, &remote_ref).is_none() {
         return if has_origin_remote(repo_path) && has_head_commit(repo_path) {
@@ -339,7 +361,7 @@ pub fn push_to_remote(repo_path: &Path, auth: &AuthMethod) -> Result<()> {
         return Ok(());
     }
 
-    let branch = current_branch(repo_path);
+    let branch = current_branch(repo_path)?;
     let remote = rev_parse(repo_path, &format!("origin/{branch}"));
     // After compacting here, the remote still holds the old history and has to be replaced.
     // The lease makes that fail if another PC uploaded something this PC has not seen yet.
@@ -382,7 +404,7 @@ pub fn fetch_remote(repo_path: &Path, auth: &AuthMethod) -> Result<bool> {
     apply_auth_to_git_command(&mut fetch, auth);
     fetch.args(["fetch", "-q", "--prune", "origin"]);
     run_git_checked(fetch, "fetch origin")?;
-    let branch = current_branch(repo_path);
+    let branch = current_branch(repo_path)?;
     Ok(rev_parse(repo_path, &format!("origin/{branch}")).is_some())
 }
 
@@ -457,7 +479,7 @@ fn diff_name_status(repo_path: &Path, from: &str, to: &str) -> Result<Vec<(char,
 /// one changed only locally stays, and one changed by both is reported as a conflict with the
 /// local version kept (the remote version stays reachable in history).
 pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
-    let branch = current_branch(repo_path);
+    let branch = current_branch(repo_path)?;
     let remote_ref = format!("origin/{branch}");
     let Some(theirs) = rev_parse(repo_path, &remote_ref) else {
         return Ok(IntegrationOutcome::default());
@@ -513,7 +535,7 @@ fn integrate_across_compaction(
 }
 
 fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
-    let branch = current_branch(repo_path);
+    let branch = current_branch(repo_path)?;
     let remote_ref = format!("origin/{branch}");
     let Some(theirs) = rev_parse(repo_path, &remote_ref) else {
         return Ok(IntegrationOutcome::default());
@@ -751,14 +773,40 @@ fn merge_diverged_history(sides: &IntegrationSides, base: Option<String>) -> Res
     let plan = prepare_their_change_plan(their_changes, &our_units);
     let conflicts = gather_unit_conflicts(sides, &plan.conflict_units);
 
-    checkout_paths_from(sides.repo_path, sides.theirs, &plan.take, "checkout remote files")?;
-    remove_tracked_paths(sides.repo_path, &plan.remove, "rm remote-deleted files")?;
-    commit_cloud_merge(sides.repo_path, sides.machine)?;
+    // A merge left half done would block every later sync; undo it if any step fails.
+    if let Err(err) = finish_cloud_merge(sides, &plan) {
+        abort_merge(sides.repo_path);
+        return Err(err);
+    }
     Ok(IntegrationOutcome {
         kind: IntegrationKind::Merged,
         updated_units: plan.updated_units,
         conflicts,
     })
+}
+
+/// The remote URL in `.git/config` holds a token: only this user may read the file. A failure
+/// does not stop the sync, but it is reported.
+#[cfg(unix)]
+fn restrict_git_config_to_owner(repo_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let git_config = repo_path.join(".git/config");
+    if let Err(err) = fs::set_permissions(&git_config, fs::Permissions::from_mode(0o600)) {
+        eprintln!("SaveVault: could not make {} private: {err}", git_config.display());
+    }
+}
+
+/// Takes their changes to games this side did not touch, and commits the merge.
+fn finish_cloud_merge(sides: &IntegrationSides, plan: &TheirChangePlan) -> Result<()> {
+    checkout_paths_from(sides.repo_path, sides.theirs, &plan.take, "checkout remote files")?;
+    remove_tracked_paths(sides.repo_path, &plan.remove, "rm remote-deleted files")?;
+    commit_cloud_merge(sides.repo_path, sides.machine)
+}
+
+fn abort_merge(repo_path: &Path) {
+    if !git_ok(repo_path, &["merge", "--abort"]) {
+        let _ = git_ok(repo_path, &["reset", "--hard", "HEAD"]);
+    }
 }
 
 /// Records `theirs` as merged while keeping this side's tree; files are then taken per profile.
@@ -1065,6 +1113,47 @@ mod tests {
             Some("Before boss")
         );
         assert!(is_non_fast_forward_error("! [rejected] main -> main (fetch first)"));
+    }
+
+    #[test]
+    fn current_branch_handles_unborn_and_rejects_detached_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        assert_eq!(current_branch(&repo).unwrap(), "main");
+
+        fs::write(repo.join("a.txt"), b"v1").unwrap();
+        let c1 = commit_all_if_changed(&repo, "first").unwrap().unwrap();
+        assert_eq!(current_branch(&repo).unwrap(), "main");
+
+        let mut co = git_base(&repo);
+        co.args(["checkout", "-q", "--detach", &c1]);
+        run_git_checked(co, "detach").unwrap();
+        assert!(current_branch(&repo).is_err());
+    }
+
+    #[test]
+    fn abort_merge_clears_merge_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        fs::write(repo.join("a.txt"), b"v1").unwrap();
+        let c1 = commit_all_if_changed(&repo, "first").unwrap().unwrap();
+
+        let mut br = git_base(&repo);
+        br.args(["checkout", "-q", "-b", "other", &c1]);
+        run_git_checked(br, "branch").unwrap();
+        fs::write(repo.join("b.txt"), b"v2").unwrap();
+        commit_all_if_changed(&repo, "second").unwrap();
+
+        let mut back = git_base(&repo);
+        back.args(["checkout", "-q", "main"]);
+        run_git_checked(back, "back").unwrap();
+
+        start_ours_merge(&repo, "other", Some(&c1)).unwrap();
+        assert!(repo.join(".git/MERGE_HEAD").exists());
+        abort_merge(&repo);
+        assert!(!repo.join(".git/MERGE_HEAD").exists());
     }
 }
 

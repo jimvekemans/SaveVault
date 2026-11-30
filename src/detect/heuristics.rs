@@ -233,8 +233,15 @@ fn gather_evidence(dir: &Path) -> DirEvidence {
     ev
 }
 
+/// How many single-subfolder levels a save folder guess may descend (symlink loops end here).
+pub(crate) const MAX_REFINE_DEPTH: usize = 8;
+
 /// Narrows a wrapper folder to the part that actually holds saves.
 pub fn refine_save_dir(candidate: PathBuf) -> PathBuf {
+    refine_save_dir_depth(candidate, 0)
+}
+
+fn refine_save_dir_depth(candidate: PathBuf, depth: usize) -> PathBuf {
     for sub in [
         &["TAGame", "SaveData"][..],
         &["Saved", "SaveGames"][..],
@@ -245,6 +252,9 @@ pub fn refine_save_dir(candidate: PathBuf) -> PathBuf {
             return p;
         }
     }
+    if depth >= MAX_REFINE_DEPTH {
+        return candidate;
+    }
     // A vendor folder with no files and exactly one real subfolder ("Rockstar Games/RDR2").
     if let Ok(entries) = fs::read_dir(&candidate) {
         let mut has_files = false;
@@ -253,6 +263,9 @@ pub fn refine_save_dir(candidate: PathBuf) -> PathBuf {
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
+                continue;
+            }
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
             }
             if p.is_file() {
@@ -268,7 +281,7 @@ pub fn refine_save_dir(candidate: PathBuf) -> PathBuf {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.chars().all(|c| c.is_ascii_digit()))
         {
-            return refine_save_dir(subdirs.remove(0));
+            return refine_save_dir_depth(subdirs.remove(0), depth + 1);
         }
     }
     candidate
@@ -652,5 +665,15 @@ mod tests {
         assert_eq!(found.path, saves);
         assert_eq!(found.score, 85);
         assert!(found.reason.contains("changed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refine_save_dir_survives_symlink_loop() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("Vendor");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        assert_eq!(refine_save_dir(root.clone()), root);
     }
 }
