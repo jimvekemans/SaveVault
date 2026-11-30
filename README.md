@@ -363,8 +363,14 @@ Ludusavi and uses the Ludusavi manifest; see [THIRD_PARTY_NOTICES.md](./THIRD_PA
 
 ## Known limits
 
-- Developed and verified on Linux. The Windows and macOS code paths compile from the same
-  source but have not been run there.
+- Developed and verified on Linux. CI builds and tests SaveVault on Windows and macOS for
+  every change (the Wine / Proton tests run on Linux only), but the app itself has not been
+  used on a real Windows PC or Mac yet.
+- The Windows and macOS downloads are not code-signed: Windows SmartScreen may warn before the
+  first start, and on a Mac the app has to be opened with right-click > Open the first time.
+- `git` is not bundled: install it separately (and OpenSSH for SSH-key sign-in to GitHub).
+- The app menu entry (Settings > "Show SaveVault in the app menu") exists on Linux only and
+  is off until you switch it on.
 - The GitHub token is stored in a user-only file, not in the OS keyring.
 - The save location database cannot know every game; unknown games rely on the smart scan or
   on learning from a play session.
