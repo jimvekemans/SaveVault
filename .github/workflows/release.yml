@@ -21,6 +21,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y librsvg2-bin desktop-file-utils appstream xvfb libgl1-mesa-dri
+          # Window libraries the AppImage bundles (see BUNDLED_LIBS in scripts/build_appimage.sh).
+          sudo apt-get install -y libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libxcursor1 \
+            libxi6 libxrender1 libxfixes3 libxext6 libwayland-egl1
       - name: Rust toolchain
         run: |
           rustup update stable
@@ -31,6 +34,9 @@ jobs:
         run: |
           appimage="$(ls dist/SaveVault-*-x86_64.AppImage)"
           export APPIMAGE_EXTRACT_AND_RUN=1
+          # This runner image lacks libxkbcommon-x11 (like many minimal systems); remove it again
+          # so the test proves the AppImage uses its own copy.
+          sudo apt-get remove -y libxkbcommon-x11-0
           "$appimage" --version
           # As AppImageHub's test does: start under X11 with no network; it must still be
           # running after 20 seconds (timeout's exit code 124), not exit with an error.

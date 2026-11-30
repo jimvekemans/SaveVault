@@ -328,7 +328,9 @@ pwsh scripts/build_windows.ps1         # Windows: dist/SaveVault-<version>-windo
 
 The AppImage script checks the desktop file and AppStream metadata with `desktop-file-validate`
 and `appstreamcli` when they are installed. Build release AppImages on the oldest Ubuntu LTS in
-standard support (22.04 at the time of writing) so they run on older distributions too. The
+standard support (22.04 at the time of writing) so they run on older distributions too. It
+bundles the few window libraries (xkbcommon, Xcursor, Xi and their helpers) that minimal
+systems may lack, so those must be installed where you build; `--help` lists them. The
 AppImage does not add itself to the app menu; Settings › "Show SaveVault in the app menu" does
 that on request.
 

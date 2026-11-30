@@ -20,10 +20,14 @@ target/release/retroarch-mkb-bridge) and packages them into an executable Linux 
 Options:
   --skip-cargo-build    Reuse existing target/release/save_game_manager binary
   --output <PATH>       Custom output AppImage path (default: dist/SaveVault-${APP_VERSION}-${ARCH}.AppImage)
+  -h, --help            Show this help message and exit
 
 The desktop file and AppStream metadata are checked with desktop-file-validate and
 appstreamcli when they are installed (as AppImageHub does); a failed check stops the build.
-  -h, --help            Show this help message and exit
+
+The window libraries listed in BUNDLED_LIBS are copied from this system into the AppImage, so
+they must be installed (on Ubuntu: libxkbcommon-x11-0, libxcursor1, libxi6, libwayland-egl1).
+Build on the oldest system the AppImage should run on: it needs that glibc or newer.
 EOF
 }
 
@@ -53,14 +57,32 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Libraries the window toolkit loads at run time that AppImage's excludelist does not expect
+# on every system (https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist).
+# X11, xcb, GL, EGL and wayland-client always come from the host.
+BUNDLED_LIBS=(
+    libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1
+    libXcursor.so.1 libXi.so.6 libXrender.so.1 libXfixes.so.3 libXext.so.6
+    libwayland-egl.so.1
+)
+# The binary looks in ../lib next to itself first (RPATH, not LD_LIBRARY_PATH, so git, ssh
+# and anything SaveVault opens keep using the system's own libraries).
+BUNDLE_RPATH='$ORIGIN/../lib'
+
 RELEASE_BIN="${PROJECT_DIR}/target/release/save_game_manager"
 if [[ "${SKIP_CARGO_BUILD}" -eq 0 ]]; then
     echo "==> Building release binary via cargo build --release..."
-    cargo build --release --manifest-path "${PROJECT_DIR}/Cargo.toml"
+    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--disable-new-dtags,-rpath,${BUNDLE_RPATH}" \
+        cargo build --release --manifest-path "${PROJECT_DIR}/Cargo.toml"
 fi
 
 if [[ ! -x "${RELEASE_BIN}" ]]; then
     echo "Error: release binary not found or not executable at ${RELEASE_BIN}" >&2
+    exit 1
+fi
+if ! readelf -d "${RELEASE_BIN}" | grep -qF "Library rpath: [${BUNDLE_RPATH}]"; then
+    echo "Error: ${RELEASE_BIN} was not built by this script (no RPATH ${BUNDLE_RPATH});" \
+        "run without --skip-cargo-build." >&2
     exit 1
 fi
 
@@ -82,6 +104,23 @@ if [[ ! -x "${BRIDGE_BIN}" ]]; then
     exit 1
 fi
 install -m 755 "${BRIDGE_BIN}" "${APPDIR}/usr/bin/retroarch-mkb-bridge"
+
+bundle_libs() {
+    local arch_tag="${ARCH}"
+    [[ "${ARCH}" == "x86_64" ]] && arch_tag="x86-64"
+    mkdir -p "${APPDIR}/usr/lib"
+    local lib path
+    for lib in "${BUNDLED_LIBS[@]}"; do
+        path="$(ldconfig -p | awk -v lib="${lib}" -v arch="${arch_tag}" '!found && $1 == lib && index($0, arch) { print $NF; found = 1 }')"
+        if [[ -z "${path}" ]]; then
+            echo "Error: ${lib} is not installed here, so it cannot be bundled (see --help)." >&2
+            exit 1
+        fi
+        install -m 644 "$(readlink -f "${path}")" "${APPDIR}/usr/lib/${lib}"
+    done
+    echo "==> Bundled ${#BUNDLED_LIBS[@]} window libraries in usr/lib"
+}
+bundle_libs
 
 ICON_SRC="${PROJECT_DIR}/assets/savevault.svg"
 if [[ ! -f "${ICON_SRC}" ]]; then
