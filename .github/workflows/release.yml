@@ -1,11 +1,13 @@
 # Builds the Linux AppImage, the Windows zip and the macOS disk image for a version tag
 # (v1.0.0, v1.0.0-rc.1, ...) and publishes them as a GitHub release. A tag with a suffix
-# such as -rc.1 becomes a pre-release.
+# such as -rc.1 becomes a pre-release. Started by hand (Actions > Release > Run workflow) on a
+# branch, it builds and smoke-tests the packages without publishing anything.
 name: Release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,6 +25,8 @@ jobs:
           sudo apt-get install -y librsvg2-bin desktop-file-utils appstream xvfb libgl1-mesa-dri
           # zsyncmake: the update information and the .zsync file published with the AppImage.
           sudo apt-get install -y zsync
+          # The AppImage bundles this git; patchelf points it at its bundled libraries.
+          sudo apt-get install -y git patchelf
           # Window libraries the AppImage bundles (see BUNDLED_LIBS in scripts/build_appimage.sh).
           sudo apt-get install -y libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libxcursor1 \
             libxi6 libxrender1 libxfixes3 libxext6 libwayland-egl1
@@ -41,9 +45,13 @@ jobs:
           test -s "$appimage.zsync"
           export APPIMAGE_EXTRACT_AND_RUN=1
           # This runner image lacks libxkbcommon-x11 (like many minimal systems); remove it again
-          # so the test proves the AppImage uses its own copy.
-          sudo apt-get remove -y libxkbcommon-x11-0
+          # so the test proves the AppImage uses its own copy. The same for git: the AppImage
+          # must work for users without one.
+          sudo apt-get remove -y libxkbcommon-x11-0 git
+          ! command -v git
           "$appimage" --version
+          "$appimage" --check-git https://github.com/${{ github.repository }} | tee check-git.txt
+          grep -q '^Git: bundled git' check-git.txt
           # As AppImageHub's test does: start under X11 with no network; it must still be
           # running after 20 seconds (timeout's exit code 124), not exit with an error.
           # The X server runs outside the offline namespace; the app reaches it through the
@@ -82,8 +90,17 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: |
-          $run = Start-Process -FilePath target\release\save_game_manager.exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
-          if ($run.ExitCode -ne 0) { throw "save_game_manager.exe --version exited with $($run.ExitCode)" }
+          # Run the packaged app as users get it, with no system git reachable (the runner's own
+          # Git for Windows is not on this PATH), so only the bundled MinGit can work.
+          $zip = Get-Item dist\SaveVault-*-windows-x86_64.zip
+          Expand-Archive $zip.FullName -DestinationPath smoke
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\OpenSSH"
+          foreach ($check in @('--version'), @('--check-git', 'https://github.com/${{ github.repository }}')) {
+            $run = Start-Process -FilePath smoke\save_game_manager.exe -ArgumentList $check -Wait -PassThru -NoNewWindow -RedirectStandardOutput out.txt
+            Get-Content out.txt
+            if ($run.ExitCode -ne 0) { throw "save_game_manager.exe $check exited with $($run.ExitCode)" }
+          }
+          if (-not (Select-String -Path out.txt -Pattern '^Git: bundled git' -Quiet)) { throw 'the bundled git was not used' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -98,10 +115,21 @@ jobs:
         run: |
           rustup update stable
           rustup default stable
+      - name: Reuse the git built for the app
+        uses: actions/cache@v4
+        with:
+          path: target/macos-git
+          key: macos-git-${{ hashFiles('scripts/build_macos.sh') }}
       - name: Build disk image
         run: scripts/build_macos.sh
       - name: Smoke test
-        run: target/macos/dmg/SaveVault.app/Contents/MacOS/save_game_manager --version
+        run: |
+          app=target/macos/dmg/SaveVault.app/Contents/MacOS/save_game_manager
+          "$app" --version
+          # /usr/bin/git is only Xcode's stand-in here; a PATH without it shows the app uses its own.
+          PATH=/nonexistent "$app" --check-git https://github.com/${{ github.repository }} | tee check-git.txt
+          grep -q '^Git: bundled git' check-git.txt
+          lipo -archs target/macos/dmg/SaveVault.app/Contents/Resources/git/bin/git
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -110,6 +138,7 @@ jobs:
 
   publish:
     needs: [linux, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -143,6 +172,7 @@ jobs:
           tested on a real Mac, and signed ad hoc only: the first time, right-click the app and
           choose Open.
 
-          SaveVault needs \`git\` installed (and OpenSSH for SSH-key sign-in to GitHub).
+          Every package includes git, so nothing else needs installing. Signing in to GitHub with
+          an SSH key uses the system's OpenSSH (built into Windows 10/11 and macOS).
           EOF
           gh release create "$TAG" dist/* --verify-tag --title "SaveVault ${version}" --notes-file notes.md $prerelease

@@ -15,7 +15,7 @@ use crate::chunker::{
     validate_manifest_file_name,
 };
 use crate::detect::mods::scan_mod_fingerprint;
-use crate::git_ops::{Revision,
+use crate::git_ops::{Revision, git_command,
     HistoryRewriteReport, HistoryScope, IntegrationKind, IntegrationOutcome, PROFILES_DIR,
     ROOTS_DIR, SNAPSHOT_META_FILE, commit_all_if_changed, compact_history,
     delete_snapshot_from_history, discard_uncommitted_under, extract_label_from_commit_message,
@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::SystemTime;
 use tempfile::TempDir;
 use walkdir::WalkDir;
@@ -460,10 +460,10 @@ fn hash_objects(repo: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = Command::new("git")
+    let mut child = git_command()
         .arg("-C")
         .arg(repo)
-        .args(["-c", "core.autocrlf=false", "hash-object", "--no-filters", "--stdin-paths"])
+        .args(["hash-object", "--no-filters", "--stdin-paths"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2542,7 +2542,7 @@ fn unit_matches(unit: &str, game: &GameEntry, layout: RepoLayout) -> bool {
 }
 
 fn commit_summary(repo: &Path, commit: &str) -> Option<CommitInfo> {
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(repo)
         .args(["log", "-1", "--date=iso", "--pretty=format:%H%x1f%h%x1f%ad%x1f%at%x1f%s%x1f%b", commit])

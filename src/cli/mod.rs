@@ -1,6 +1,7 @@
 //! The command line: `save_game_manager --<command> ...`. Without a command the desktop app opens.
 
 mod accounts;
+mod git_check;
 mod history;
 mod import;
 mod scan;
@@ -78,6 +79,8 @@ GENERAL:
     -V, --version                     Show the version
         --minimized                   Open the desktop app minimized (used for autostart)
         --status                      Show settings and every tracked game with its state
+        --check-git [URL]             Check that git works here (SaveVault ships its own in the
+                                      release packages); with URL, also check reaching it
 
 DETECTION:
         --scan                        Find installed games and their save locations, and track them
@@ -185,6 +188,7 @@ pub fn run(args: Vec<String>) -> Result<Next> {
         "-V" | "--version" => print_version(),
         "--print-udev-rule" => print_udev_rule(),
         "--status" => status::print_status(output)?,
+        "--check-git" => git_check::run_check_git(&args)?,
         "--scan" => scan::run_scan(scan::RunMode::Apply)?,
         "--detect" => scan::run_scan(scan::RunMode::Preview)?,
         "--protect" => scan::run_protect(&args)?,

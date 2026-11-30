@@ -39,3 +39,21 @@ SOFTWARE.
 - Project: https://github.com/mtkennerly/ludusavi-manifest
 - Used as: the save location database SaveVault downloads at run time. The data is compiled
   from PCGamingWiki; see that project for its terms.
+
+## Git (in the release packages)
+
+- Project: https://git-scm.com (source: https://github.com/git/git)
+- Included as: the separate `git` program SaveVault runs for its snapshot repository. It is
+  not linked into SaveVault, so SaveVault's own MIT licence is unaffected.
+  - Windows zip: MinGit 2.56.1 from Git for Windows, in `git\`
+    (https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.1, which also holds
+    its source and the licences of the components it bundles).
+  - macOS app: git 2.56.1 built unmodified from
+    https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz, in
+    `Contents/Resources/git`.
+  - Linux AppImage: Ubuntu 22.04's `git` package (source: https://launchpad.net/ubuntu/+source/git)
+    with the shared libraries its HTTPS helper uses (libcurl, GnuTLS, Kerberos, libidn2,
+    nghttp2 and their dependencies; sources via https://launchpad.net/ubuntu/jammy), in
+    `usr/lib`. These libraries are under their own licences (MIT/BSD style and LGPL).
+- Licence: GNU General Public License version 2
+  (https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt)

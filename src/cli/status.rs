@@ -1,5 +1,6 @@
 //! `--status`: settings and every tracked game with its state.
 
+use crate::git_program::git_program;
 use crate::steam_accounts::{display_name_of, gather_steam_accounts};
 use super::{Exit, Output, load, load_db, print_json, running_game_ids};
 use crate::config::redact_url_credentials;
@@ -84,6 +85,7 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
         .collect();
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "git": git_program().describe(),
         "machine": config.machine_name,
         "config": config_path,
         "repository": config.local_repo_path,
@@ -97,6 +99,7 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
 fn print_settings(config: &AppConfig, config_path: &Path) {
     println!("SaveVault {} on {}", env!("CARGO_PKG_VERSION"), Platform::current().display_name());
     println!("This PC: {}", config.machine_name);
+    println!("Git: {}", git_program().describe());
     println!("Config: {}", config_path.display());
     println!("Local repository: {}", config.local_repo_path.display());
     let cloud = match (config.custom_remote(), config.auth.has_remote_credentials()) {

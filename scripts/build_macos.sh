@@ -10,6 +10,11 @@ BUNDLE_VERSION="${APP_VERSION%%-*}"
 SKIP_CARGO_BUILD=0
 ARCHS="universal"
 OUTPUT_PATH=""
+# git built into the app, so users need no Xcode tools (macOS's own git only offers to install
+# them). Bump both together; the checksum is in kernel.org's sha256sums.asc.
+GIT_VERSION="2.56.1"
+GIT_SHA256="f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+GIT_SOURCE=""
 
 usage() {
     cat <<EOF
@@ -20,10 +25,15 @@ dist/SaveVault-${APP_VERSION}-macos-<arch>.dmg. Run on a Mac with the Rust toolc
 (https://rustup.rs) and Xcode command-line tools. The app is signed ad hoc only (no Apple
 Developer ID), so macOS asks for confirmation the first time it is opened.
 
+git ${GIT_VERSION} is built from source (downloaded once from kernel.org, checksum pinned) and
+goes into SaveVault.app/Contents/Resources/git, linked against macOS's own libraries only. The
+build is kept in target/macos-git and reused.
+
 Options:
   --arch <universal|arm64|x86_64>  Which processors to build for (default: universal)
   --skip-cargo-build               Reuse existing release binaries in target/<triple>/release
   --output <PATH>                  Custom output .dmg path
+  --git-source <TARBALL>           Use this git-${GIT_VERSION}.tar.xz instead of downloading it
   -h, --help                       Show this help message and exit
 EOF
 }
@@ -42,6 +52,11 @@ while [[ $# -gt 0 ]]; do
         --output)
             [[ $# -ge 2 ]] || { echo "Error: --output requires a file path argument" >&2; exit 1; }
             OUTPUT_PATH="$2"
+            shift 2
+            ;;
+        --git-source)
+            [[ $# -ge 2 ]] || { echo "Error: --git-source requires a file path argument" >&2; exit 1; }
+            GIT_SOURCE="$2"
             shift 2
             ;;
         -h|--help)
@@ -85,6 +100,95 @@ for target in "${TARGETS[@]}"; do
 done
 echo "==> Combining ${TARGETS[*]} into one executable..."
 lipo -create -output "${APP}/Contents/MacOS/save_game_manager" "${BINARIES[@]}"
+
+GIT_CACHE="${PROJECT_DIR}/target/macos-git/${GIT_VERSION}"
+
+fetch_git_source() {
+    local tarball="${GIT_SOURCE:-${GIT_CACHE}/git-${GIT_VERSION}.tar.xz}"
+    if [[ ! -f "${tarball}" ]]; then
+        local url="https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz"
+        echo "==> Downloading ${url}..." >&2
+        curl -fsSL "${url}" -o "${tarball}"
+    fi
+    if [[ "$(shasum -a 256 "${tarball}" | cut -d' ' -f1)" != "${GIT_SHA256}" ]]; then
+        echo "Error: ${tarball} does not match the pinned SHA-256 of git ${GIT_VERSION}." >&2
+        exit 1
+    fi
+    printf '%s\n' "${tarball}"
+}
+
+# RUNTIME_PREFIX: git finds its helpers and templates relative to itself, wherever the app is.
+build_git_for_arch() {
+    local arch="$1" tarball="$2"
+    local src="${GIT_CACHE}/src-${arch}" dest="${GIT_CACHE}/${arch}"
+    [[ -x "${dest}/bin/git" ]] && return 0
+    echo "==> Building git ${GIT_VERSION} for ${arch}..."
+    rm -rf "${src}" "${dest}.tmp"
+    mkdir -p "${src}"
+    tar -xf "${tarball}" -C "${src}" --strip-components 1
+    local flags="-O2 -arch ${arch} -mmacosx-version-min=11.0"
+    make -C "${src}" -j "$(sysctl -n hw.ncpu)" uname_M="${arch}" \
+        prefix=/usr/local RUNTIME_PREFIX=YesPlease NO_GETTEXT=YesPlease NO_TCLTK=YesPlease \
+        NO_PERL=YesPlease NO_PYTHON=YesPlease SKIP_DASHED_BUILT_INS=YesPlease \
+        INSTALL_SYMLINKS=YesPlease CFLAGS="${flags}" LDFLAGS="${flags}" \
+        DESTDIR="${dest}.tmp" install >/dev/null
+    mv "${dest}.tmp/usr/local" "${dest}"
+    rm -rf "${src}" "${dest}.tmp"
+}
+
+# One git tree whose executables hold every requested architecture.
+combine_git() {
+    local combined="${GIT_CACHE}/${ARCHS}"
+    rm -rf "${combined}"
+    local first="${GIT_ARCHS[0]}"
+    cp -R "${GIT_CACHE}/${first}" "${combined}"
+    local file arch
+    while IFS= read -r file; do
+        local slices=()
+        for arch in "${GIT_ARCHS[@]}"; do
+            slices+=("${GIT_CACHE}/${arch}/${file}")
+        done
+        lipo -create -output "${combined}/${file}" "${slices[@]}"
+    done < <(cd "${combined}" && find . -type f -perm -u+x | while IFS= read -r f; do
+        file "${f}" | grep -q 'Mach-O' && printf '%s\n' "${f#./}"
+    done)
+    printf '%s\n' "${combined}"
+}
+
+# A Mac without Homebrew must be able to run it: only system libraries may be linked.
+check_git_links() {
+    local dir="$1" f foreign
+    while IFS= read -r f; do
+        foreign="$(otool -L "${f}" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/)' || true)"
+        if [[ -n "${foreign}" ]]; then
+            echo "Error: ${f} links libraries a stock Mac lacks: ${foreign}" >&2
+            exit 1
+        fi
+    done < <(find "${dir}" -type f -perm -u+x -exec sh -c 'file "$1" | grep -q Mach-O' _ {} \; -print)
+}
+
+bundle_git() {
+    mkdir -p "${GIT_CACHE}"
+    local tarball target
+    tarball="$(fetch_git_source)"
+    GIT_ARCHS=()
+    for target in "${TARGETS[@]}"; do
+        GIT_ARCHS+=("${target%%-*}")
+    done
+    GIT_ARCHS=("${GIT_ARCHS[@]/aarch64/arm64}")
+    for arch in "${GIT_ARCHS[@]}"; do
+        build_git_for_arch "${arch}" "${tarball}"
+    done
+    local combined
+    combined="$(combine_git)"
+    check_git_links "${combined}"
+    ditto "${combined}" "${APP}/Contents/Resources/git"
+    # Each executable gets its own ad hoc signature; Apple silicon refuses unsigned code.
+    find "${APP}/Contents/Resources/git" -type f -perm -u+x -exec sh -c 'file "$1" | grep -q Mach-O' _ {} \; \
+        -exec codesign --force --sign - {} \;
+    echo "==> Bundled $("${APP}/Contents/Resources/git/bin/git" --version) for ${GIT_ARCHS[*]}"
+}
+bundle_git
 
 make_icon() {
     local svg="${PROJECT_DIR}/assets/savevault.svg"

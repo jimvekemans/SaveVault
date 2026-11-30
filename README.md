@@ -327,7 +327,8 @@ Repositories written by earlier versions are read as-is: nothing is moved.
 ## Building
 
 Prerequisites: Rust (`cargo`), `git`, OpenSSH (for SSH key sign-in), and the desktop
-OpenGL / X11 / Wayland libraries `eframe` needs.
+OpenGL / X11 / Wayland libraries `eframe` needs. A development build uses the `git` on your
+PATH; the release packages bring their own (see below).
 
 ```bash
 cargo run --release
@@ -352,10 +353,22 @@ candidates follow every release, final versions only final ones. The
 AppImage does not add itself to the app menu; Settings › "Show SaveVault in the app menu" does
 that on request.
 
+Every package includes git, so users need none of their own, and SaveVault always prefers that
+copy (`save_game_manager --check-git` shows which git it uses and tests it):
+
+| Package | git | Pinned in |
+|---|---|---|
+| AppImage | the build system's git (Ubuntu 22.04's on the release runner) with its HTTPS helper and libraries, in `usr/lib/git`; needs `git` and `patchelf` where you build | — |
+| Windows zip | MinGit from Git for Windows, in `git\` next to the exe | `$MinGit*` in `scripts/build_windows.ps1` |
+| macOS app | git built from the kernel.org source for both processors, in `Contents/Resources/git` (kept in `target/macos-git`) | `GIT_VERSION` / `GIT_SHA256` in `scripts/build_macos.sh` |
+
+Bump the pins (version and SHA-256 together) for git security releases.
+
 Releases: pushing a tag such as `v1.0.0` (or `v1.0.0-rc.1` for a pre-release) runs
 `.github/workflows/release.yml`, which builds all three packages on GitHub Actions, smoke-tests
-them (the AppImage also offline under X11, as AppImageHub tests it) and publishes them as a
-GitHub release. `.github/workflows/ci.yml` runs clippy and the tests on Linux, Windows and macOS
+them (the AppImage also offline under X11, as AppImageHub tests it; each package's bundled
+git with no system git reachable) and publishes them as a GitHub release. Run by hand from the
+Actions tab on a branch, it builds and smoke-tests without publishing. `.github/workflows/ci.yml` runs clippy and the tests on Linux, Windows and macOS
 for every push to `main`.
 
 ## Testing
@@ -365,8 +378,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-189 tests: 128 unit tests next to the code (patterns, templates, database, heuristics, mods,
-watcher, archive safety, git helpers, launchers, RetroArch/KBM + bridge, save editor, Steam
+198 tests: 137 unit tests next to the code (patterns, templates, database, heuristics, mods,
+watcher, archive safety, git helpers and the bundled-git lookup, launchers, RetroArch/KBM + bridge, save editor, Steam
 accounts), 1 help check in the mouse-look bridge, 21 in the original integration suite (`tests/integration_tests.rs`), and 39
 end-to-end engine tests (`tests/engine_v2_tests.rs`) that run two simulated PCs against a bare git remote: transfer,
 conflicts and policies, offline divergence, cloud catalog, reinstall and unplugged-drive cases,
@@ -388,7 +401,8 @@ Ludusavi and uses the Ludusavi manifest; see [THIRD_PARTY_NOTICES.md](./THIRD_PA
   used on a real Windows PC or Mac yet.
 - The Windows and macOS downloads are not code-signed: Windows SmartScreen may warn before the
   first start, and on a Mac the app has to be opened with right-click > Open the first time.
-- `git` is not bundled: install it separately (and OpenSSH for SSH-key sign-in to GitHub).
+- Signing in to GitHub with an SSH key uses the system's OpenSSH (built into Windows 10/11 and
+  macOS; minimal Linux systems may need the `openssh` package). Token sign-in needs nothing.
 - The app menu entry (Settings > "Show SaveVault in the app menu") exists on Linux only and
   is off until you switch it on.
 - The GitHub token is stored in a user-only file, not in the OS keyring.

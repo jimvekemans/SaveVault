@@ -30,6 +30,8 @@ appstreamcli when they are installed (as AppImageHub does); a failed check stops
 
 The window libraries listed in BUNDLED_LIBS are copied from this system into the AppImage, so
 they must be installed (on Ubuntu: libxkbcommon-x11-0, libxcursor1, libxi6, libwayland-egl1).
+It also bundles this system's git (and its HTTPS helper with the libraries it needs), so users
+need no git of their own; git and patchelf must be installed here.
 Build on the oldest system the AppImage should run on: it needs that glibc or newer.
 
 When zsyncmake is installed (package zsync), the AppImage gets update information pointing at
@@ -111,6 +113,9 @@ if [[ ! -x "${BRIDGE_BIN}" ]]; then
     exit 1
 fi
 install -m 755 "${BRIDGE_BIN}" "${APPDIR}/usr/bin/retroarch-mkb-bridge"
+# Licences, including those of the bundled git and libraries (THIRD_PARTY_NOTICES.md).
+install -D -m 644 -t "${APPDIR}/usr/share/doc/savevault" \
+    "${PROJECT_DIR}/LICENSE" "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md"
 
 bundle_libs() {
     local arch_tag="${ARCH}"
@@ -128,6 +133,64 @@ bundle_libs() {
     echo "==> Bundled ${#BUNDLED_LIBS[@]} window libraries in usr/lib"
 }
 bundle_libs
+
+# Libraries AppImages leave to the host system (AppImage's excludelist, pinned from
+# https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist); everything else
+# the bundled git needs is copied.
+HOST_LIBS=(
+    ld-linux.so.2 ld-linux-x86-64.so.2 libanl.so.1 libBrokenLocale.so.1 libcidn.so.1 libc.so.6
+    libdl.so.2 libm.so.6 libmvec.so.1 libnss_compat.so.2 libnss_dns.so.2 libnss_files.so.2
+    libnss_hesiod.so.2 libnss_nisplus.so.2 libnss_nis.so.2 libpthread.so.0 libresolv.so.2
+    librt.so.1 libthread_db.so.1 libutil.so.1 libstdc++.so.6 libGL.so.1 libEGL.so.1
+    libGLdispatch.so.0 libGLX.so.0 libOpenGL.so.0 libdrm.so.2 libglapi.so.0 libgbm.so.1
+    libxcb.so.1 libX11.so.6 libX11-xcb.so.1 libwayland-client.so.0 libasound.so.2
+    libfontconfig.so.1 libfreetype.so.6 libharfbuzz.so.0 libcom_err.so.2 libexpat.so.1
+    libgcc_s.so.1 libgpg-error.so.0 libICE.so.6 libSM.so.6 libusb-1.0.so.0 libuuid.so.1
+    libz.so.1 libjack.so.0 libpipewire-0.3.so.0 libxcb-dri3.so.0 libxcb-dri2.so.0
+    libfribidi.so.0 libgmp.so.10
+)
+# Users without git get this one (src/git_program.rs finds it). Only git itself and its HTTPS
+# helper are copied: every command SaveVault runs is built into git, and SSH uses the system ssh.
+# The local transports start git-upload-pack and friends, which are git under another name.
+GIT_SELF_LINKS=(git git-upload-pack git-receive-pack git-upload-archive)
+
+copy_needed_libs() {
+    local binary lib path
+    for binary in "$@"; do
+        while read -r lib path; do
+            lib="${lib##*/}"
+            if [[ " ${HOST_LIBS[*]} " == *" ${lib} "* || -e "${APPDIR}/usr/lib/${lib}" ]]; then
+                continue
+            fi
+            install -m 644 "$(readlink -f "${path}")" "${APPDIR}/usr/lib/${lib}"
+        done < <(ldd "${binary}" | awk '$2 == "=>" && $3 ~ /^\// { print $1, $3 }')
+    done
+}
+
+bundle_git() {
+    local system_git exec_path
+    if ! system_git="$(command -v git)" || ! command -v patchelf >/dev/null 2>&1; then
+        echo "Error: git and patchelf must be installed to bundle git (see --help)." >&2
+        exit 1
+    fi
+    exec_path="$(git --exec-path)"
+    local git_dir="${APPDIR}/usr/lib/git"
+    local core="${git_dir}/libexec/git-core"
+    mkdir -p "${git_dir}/bin" "${core}" "${git_dir}/templates"
+    install -m 755 "$(readlink -f "${system_git}")" "${git_dir}/bin/git"
+    install -m 755 "$(readlink -f "${exec_path}/git-remote-http")" "${core}/git-remote-http"
+    ln -s git-remote-http "${core}/git-remote-https"
+    local link
+    for link in "${GIT_SELF_LINKS[@]}"; do
+        ln -s ../../bin/git "${core}/${link}"
+    done
+    copy_needed_libs "${git_dir}/bin/git" "${core}/git-remote-http"
+    # DT_RPATH (not RUNPATH) also covers the libraries those libraries load.
+    patchelf --force-rpath --set-rpath '$ORIGIN/../..' "${git_dir}/bin/git"
+    patchelf --force-rpath --set-rpath '$ORIGIN/../../..' "${core}/git-remote-http"
+    echo "==> Bundled $("${git_dir}/bin/git" --version) in usr/lib/git"
+}
+bundle_git
 
 ICON_SRC="${PROJECT_DIR}/assets/savevault.svg"
 if [[ ! -f "${ICON_SRC}" ]]; then

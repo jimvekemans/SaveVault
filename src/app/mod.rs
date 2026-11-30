@@ -753,6 +753,12 @@ impl SaveGameManagerApp {
             "startup",
             format!("SaveVault {} started. {load_msg}", env!("CARGO_PKG_VERSION")),
         );
+        let git = crate::git_program::git_program();
+        app.push_log(
+            if git.version().is_some() { LogLevel::Info } else { LogLevel::Error },
+            "startup",
+            format!("Snapshots use {}.", git.describe()),
+        );
         app.shared_folders = crate::sync_engine::shared_save_folders(&app.config);
         app.refresh_ssh_preview();
         app.refresh_selected_game_files();

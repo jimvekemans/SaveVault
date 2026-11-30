@@ -250,7 +250,7 @@ pub fn ensure_remote_repo_exists(
         if !key_path.exists() {
             bail!("SSH private key not found at {}", key_path.display());
         }
-        let ls = Command::new("git")
+        let ls = crate::git_ops::git_command()
             .arg("ls-remote")
             .arg(&remote_url)
             .env("GIT_SSH_COMMAND", git_ssh_command_for_key(key_path))

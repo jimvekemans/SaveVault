@@ -7,6 +7,7 @@
 
 use crate::auth::git_ssh_command_for_key;
 use crate::chunker::normalize_rel_path;
+use crate::git_program::git_program;
 use crate::models::{AuthMethod, CommitInfo, Provider};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -102,8 +103,10 @@ pub fn prune_unreachable(repo_path: &Path) {
     let _ = git_ok(repo_path, &["gc", "--quiet", "--prune=now"]);
 }
 
+/// A git command with SaveVault's fixed settings, run by the bundled git when there is one
+/// (see `git_program`).
 pub(crate) fn git_command() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_program().command();
     cmd.args([
         "-c",
         "commit.gpgsign=false",
@@ -197,15 +200,9 @@ fn git_out(repo_path: &Path, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Returns true when the `git` executable can be run.
+/// Returns true when the git SaveVault uses can be run.
 pub fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    git_program().version().is_some()
 }
 
 /// Initializes a local git repository at `repo_path` if needed, configures local identity,
@@ -215,10 +212,10 @@ pub fn init_or_open_local_repo(repo_path: &Path, remote_url: Option<&str>) -> Re
         .with_context(|| format!("Failed to create local repo dir {}", repo_path.display()))?;
 
     if !repo_path.join(".git").exists() {
-        let mut init = Command::new("git");
+        let mut init = git_command();
         init.arg("init").arg("-b").arg("main").arg(repo_path);
         if run_git_checked(init, "init -b main").is_err() {
-            let mut fallback = Command::new("git");
+            let mut fallback = git_command();
             fallback.arg("init").arg(repo_path);
             run_git_checked(fallback, "init")?;
         }

@@ -7,6 +7,7 @@ pub mod config;
 pub mod detect;
 pub mod files;
 pub mod git_ops;
+pub mod git_program;
 pub mod instance;
 pub mod kbm;
 pub mod launchers;
