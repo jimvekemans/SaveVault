@@ -1769,3 +1769,303 @@ fn game_with_every_folder_switched_off_says_so() {
     assert_eq!(outcome.skipped, vec![(GameId::new("steam:quiet_game"), SkipReason::AllFoldersOff)]);
     assert!(!outcome.skipped[0].1.needs_attention());
 }
+
+// ---- Full deletion of snapshots and game backups -----------------------------------------
+
+#[test]
+fn deleting_a_snapshot_purges_it_from_history_without_touching_live_saves_or_other_games() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let a_dir = tmp.path().join("saves_a");
+    let b_dir = tmp.path().join("saves_b");
+    let a_file = a_dir.join("slot.sav");
+    let b_file = b_dir.join("slot.sav");
+    cfg.games.push(game("Alpha", a_dir.clone()));
+    cfg.games.push(game("Beta", b_dir.clone()));
+    let id_a = GameId::new("steam:alpha");
+
+    snapshot(&mut cfg, "steam:alpha", &a_file, "a v1", Some("Start"), RemoteMode::LocalOnly);
+    snapshot(&mut cfg, "steam:alpha", &a_file, "a v2 secret", Some("Middle"), RemoteMode::LocalOnly);
+    snapshot(&mut cfg, "steam:beta", &b_file, "b v1", Some("BetaKeep"), RemoteMode::LocalOnly);
+    snapshot(&mut cfg, "steam:alpha", &a_file, "a v3", Some("End"), RemoteMode::LocalOnly);
+
+    let snaps = list_snapshots(&cfg, &id_a, "", 50).unwrap();
+    assert_eq!(snaps.len(), 3);
+    let v2_hash = snaps[1].commit_hash.clone();
+    let v2_blob = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&cfg.local_repo_path)
+            .args(["rev-parse", &format!("{v2_hash}:steam/alpha/slot.sav")])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Delete middle snapshot (v2).
+    let out = save_game_manager::sync_engine::delete_snapshot(
+        &mut cfg,
+        &id_a,
+        "",
+        &Revision::new(&v2_hash),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    assert_eq!(out.remaining_snapshots, 2);
+    assert!(!git_in(&cfg.local_repo_path, &["cat-file", "-e", &v2_blob]).0);
+    assert_eq!(read(&a_file), "a v3", "live saves untouched");
+    assert_eq!(read(&b_file), "b v1");
+
+    // Labels for surviving snapshots of both games still resolve cleanly.
+    let snaps_after = list_snapshots(&cfg, &id_a, "", 50).unwrap();
+    assert_eq!(snaps_after.len(), 2);
+    assert_eq!(snaps_after[0].label.as_deref(), Some("End"));
+    assert_eq!(snaps_after[1].label.as_deref(), Some("Start"));
+    assert_eq!(
+        list_snapshots(&cfg, &GameId::new("steam:beta"), "", 50).unwrap()[0]
+            .label
+            .as_deref(),
+        Some("BetaKeep")
+    );
+
+    // Delete latest snapshot (v3): live files on disk ("a v3") stay intact and are NOT overwritten
+    // by "a v1" on the next sync!
+    let latest_hash = snaps_after[0].commit_hash.clone();
+    let out_latest = save_game_manager::sync_engine::delete_snapshot(
+        &mut cfg,
+        &id_a,
+        "",
+        &Revision::new(&latest_hash),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    assert_eq!(out_latest.remaining_snapshots, 1);
+    assert_eq!(read(&a_file), "a v3");
+    let live = live_state(&cfg, &cfg.games[0]);
+    assert_eq!(
+        game_health(
+            &cfg.games[0],
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: Some(&live)
+            }
+        ),
+        GameHealth::ChangesPending
+    );
+    let sync_after = sync(&mut cfg, "steam:alpha");
+    assert_eq!(sync_after.uploaded, vec!["steam:alpha"]);
+    assert_eq!(read(&a_file), "a v3");
+
+    // Delete all remaining snapshots one by one -> health becomes NeverBackedUp.
+    for snap in list_snapshots(&cfg, &id_a, "", 50).unwrap() {
+        save_game_manager::sync_engine::delete_snapshot(
+            &mut cfg,
+            &id_a,
+            "",
+            &Revision::new(&snap.commit_hash),
+            RemoteMode::LocalOnly,
+        )
+        .unwrap();
+    }
+    assert!(list_snapshots(&cfg, &id_a, "", 50).unwrap().is_empty());
+    assert_eq!(read(&a_file), "a v3");
+    let live = live_state(&cfg, &cfg.games[0]);
+    assert_eq!(
+        game_health(
+            &cfg.games[0],
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: Some(&live)
+            }
+        ),
+        GameHealth::NeverBackedUp
+    );
+}
+
+#[test]
+fn deleting_a_snapshot_syncs_cleanly_to_another_pc() {
+    let tmp = TempDir::new().unwrap();
+    let remote = bare_remote(tmp.path());
+    let mut desk = machine(tmp.path(), "desk", Some(&remote));
+    let mut laptop = machine(tmp.path(), "laptop", Some(&remote));
+    let (desk_a, desk_b) = (tmp.path().join("desk/a"), tmp.path().join("desk/b"));
+    let (lap_a, lap_b) = (tmp.path().join("laptop/a"), tmp.path().join("laptop/b"));
+    desk.games.push(game("Alpha", desk_a.clone()));
+    desk.games.push(game("Beta", desk_b.clone()));
+    laptop.games.push(game("Alpha", lap_a.clone()));
+    laptop.games.push(game("Beta", lap_b.clone()));
+
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "a1", None, RemoteMode::PushAndPull);
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "a2 delete me", None, RemoteMode::PushAndPull);
+    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "a3", None, RemoteMode::PushAndPull);
+    snapshot(&mut desk, "steam:beta", &desk_b.join("s.sav"), "b1", None, RemoteMode::PushAndPull);
+    sync(&mut laptop, "steam:alpha");
+    sync(&mut laptop, "steam:beta");
+
+    // Laptop makes offline progress on Beta while Desk deletes the middle snapshot of Alpha.
+    snapshot(&mut laptop, "steam:beta", &lap_b.join("s.sav"), "b2 from laptop", None, RemoteMode::LocalOnly);
+    let mid = list_snapshots(&desk, &GameId::new("steam:alpha"), "", 50).unwrap()[1]
+        .commit_hash
+        .clone();
+    let out = save_game_manager::sync_engine::delete_snapshot(
+        &mut desk,
+        &GameId::new("steam:alpha"),
+        "",
+        &Revision::new(&mid),
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
+    assert_eq!(out.uploaded, Some(true), "{:?}", out.upload_error);
+
+    let lap_sync = sync_games(
+        &mut laptop,
+        &[GameId::new("steam:alpha"), GameId::new("steam:beta")],
+        SyncOptions {
+            remote: RemoteMode::PushAndPull,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(lap_sync.conflicts.is_empty(), "{:?}", lap_sync.conflicts);
+    assert!(lap_sync.pushed_to_remote, "{:?}", lap_sync.push_error);
+    assert_eq!(read(&lap_a.join("s.sav")), "a3");
+    assert_eq!(read(&lap_b.join("s.sav")), "b2 from laptop");
+    assert!(!git_in(&laptop.local_repo_path, &["cat-file", "-e", &format!("{mid}^{{commit}}")]).0);
+}
+
+#[test]
+fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_live_saves() {
+    use save_game_manager::sync_engine::{GameTracking, purge_game_backups};
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let a_dir = tmp.path().join("saves_a");
+    let b_dir = tmp.path().join("saves_b");
+    write(&a_dir.join("slot.sav"), "alpha v1");
+    write(&b_dir.join("slot.sav"), "beta v1");
+    cfg.games.push(game("Alpha", a_dir.clone()));
+    cfg.games.push(game("Beta", b_dir.clone()));
+    let id_a = GameId::new("steam:alpha");
+
+    snapshot(&mut cfg, "steam:alpha", &a_dir.join("slot.sav"), "alpha v1", Some("L1"), RemoteMode::LocalOnly);
+    snapshot(&mut cfg, "steam:alpha", &a_dir.join("slot.sav"), "alpha v2", Some("L2"), RemoteMode::LocalOnly);
+    snapshot(&mut cfg, "steam:beta", &b_dir.join("slot.sav"), "beta v1", Some("BK"), RemoteMode::LocalOnly);
+
+    // Create a profile, a safety backup zip, and a finished trial for Alpha.
+    create_profile(&mut cfg, &id_a, "Alt", "", ProfileStart::CopyOfCurrent).unwrap();
+    let oldest = list_snapshots(&cfg, &id_a, "", 50).unwrap().last().unwrap().commit_hash.clone();
+    rollback_game_to_commit(&mut cfg, &id_a, &Revision::new(&oldest), RemoteMode::LocalOnly).unwrap();
+    assert!(!list_safety_backups(&cfg, &cfg.games[0]).is_empty());
+
+    let trial_snap = list_snapshots(&cfg, &id_a, "", 50).unwrap()[0].commit_hash.clone();
+    save_game_manager::trial::start_trial(
+        &mut cfg,
+        &id_a,
+        &Revision::new(&trial_snap),
+        save_game_manager::trial::TrialOptions {
+            revert: save_game_manager::models::TrialRevert::Manual,
+            track_changes: true,
+            source_label: "Trial".into(),
+        },
+    )
+    .unwrap();
+    write(&a_dir.join("slot.sav"), "during trial");
+    save_game_manager::trial::end_trial(
+        &mut cfg,
+        &id_a,
+        save_game_manager::trial::TrialEnd::Revert,
+        true,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    assert_eq!(cfg.games[0].trial_history.len(), 1);
+
+    let secret_blob = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&cfg.local_repo_path)
+            .args(["rev-parse", "HEAD:steam/alpha/slot.sav"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. Purge keeping the game tracked: all backups erased, live saves preserved, can re-backup.
+    write(&a_dir.join("slot.sav"), "live progress kept");
+    let outcome = purge_game_backups(&mut cfg, &id_a, GameTracking::KeepTracked, RemoteMode::LocalOnly).unwrap();
+    assert!(outcome.purged_from_git);
+    assert!(outcome.safety_backups_deleted >= 1);
+    assert_eq!(outcome.trials_deleted, 1);
+    assert!(!outcome.removed_from_config);
+    assert_eq!(read(&a_dir.join("slot.sav")), "live progress kept");
+    assert_eq!(read(&b_dir.join("slot.sav")), "beta v1");
+    assert!(!git_in(&cfg.local_repo_path, &["cat-file", "-e", &secret_blob]).0);
+    assert!(list_snapshots(&cfg, &id_a, "", 50).unwrap().is_empty());
+    assert!(list_safety_backups(&cfg, &cfg.games[0]).is_empty());
+    assert!(cfg.games[0].trial_history.is_empty());
+    assert!(cfg.games[0].profiles.is_empty());
+
+    // A fresh snapshot works afterwards; Beta remained untouched throughout.
+    assert_eq!(sync(&mut cfg, "steam:alpha").uploaded, vec!["steam:alpha"]);
+    assert_eq!(list_snapshots(&cfg, &GameId::new("steam:beta"), "", 50).unwrap().len(), 1);
+
+    // 2. Purge and remove game completely.
+    let removed = purge_game_backups(&mut cfg, &id_a, GameTracking::RemoveGame, RemoteMode::LocalOnly).unwrap();
+    assert!(removed.removed_from_config);
+    assert!(!cfg.games.iter().any(|g| g.id == id_a));
+    assert!(cfg.ignored_game_ids.contains(&id_a));
+    assert_eq!(read(&a_dir.join("slot.sav")), "live progress kept");
+    assert!(!cfg.local_repo_path.join("steam/alpha").exists());
+}
+
+#[test]
+fn purging_a_game_backup_syncs_to_cloud_and_pauses_other_pc() {
+    use save_game_manager::sync_engine::{GameTracking, purge_game_backups};
+
+    let tmp = TempDir::new().unwrap();
+    let remote = bare_remote(tmp.path());
+    let mut a = machine(tmp.path(), "a", Some(&remote));
+    let mut b = machine(tmp.path(), "b", Some(&remote));
+    let a_dir = tmp.path().join("a/saves");
+    let b_dir = tmp.path().join("b/saves");
+    write(&a_dir.join("s.sav"), "data");
+    a.games.push(game("Gone", a_dir.clone()));
+    fs::create_dir_all(&b_dir).unwrap();
+    b.games.push(game("Gone", b_dir.clone()));
+    sync(&mut a, "steam:gone");
+    sync(&mut b, "steam:gone");
+
+    let old_commit = list_snapshots(&a, &GameId::new("steam:gone"), "", 50).unwrap()[0]
+        .commit_hash
+        .clone();
+    let out = purge_game_backups(
+        &mut a,
+        &GameId::new("steam:gone"),
+        GameTracking::RemoveGame,
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
+    assert_eq!(out.uploaded, Some(true), "{:?}", out.upload_error);
+
+    // The remote branch history has zero commits touching steam/gone.
+    let remote_gone = Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .args(["log", "--all", "--format=%H", "--", "steam/gone"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&remote_gone.stdout).trim().is_empty());
+
+    // Machine B syncs: adopts purged history, pauses game, preserves live save on disk.
+    let sync_b = sync(&mut b, "steam:gone");
+    assert!(sync_b.downloaded.is_empty() && sync_b.uploaded.is_empty());
+    assert_eq!(read(&b_dir.join("s.sav")), "data");
+    assert!(!b.games[0].enabled);
+    assert!(!git_in(&b.local_repo_path, &["cat-file", "-e", &format!("{old_commit}^{{commit}}")]).0);
+}

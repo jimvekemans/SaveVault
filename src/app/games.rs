@@ -1,6 +1,61 @@
 use super::*;
 
-enum GameAction {
+const COMPACT_GAMES_WIDTH: f32 = 1040.0;
+const SIDE_BY_SIDE_MIN_WIDTH: f32 = 680.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum SplitLayout {
+    DetailOnly { detail_w: f32 },
+    ListOnly { list_w: f32 },
+    SideBySide { list_w: f32, detail_w: f32 },
+}
+
+/// Keeps a collapsible side panel collapsed by default in compact widths and open by default in
+/// wide widths, while preserving manual user toggles until the layout crosses the breakpoint.
+pub(super) fn sync_collapsible_panel_default(
+    avail_x: f32,
+    compact_below: f32,
+    last_compact: &mut Option<bool>,
+    is_open: &mut bool,
+) -> bool {
+    let is_compact = avail_x < compact_below;
+    if *last_compact != Some(is_compact) {
+        *last_compact = Some(is_compact);
+        *is_open = !is_compact;
+    }
+    is_compact
+}
+
+/// Computes non-overlapping widths for a collapsible left list and right detail pane within `avail_x`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_split_layout(
+    avail_x: f32,
+    gap: f32,
+    show_list: bool,
+    side_by_side_min: f32,
+    list_fraction: f32,
+    list_min: f32,
+    list_max: f32,
+    detail_min: f32,
+) -> SplitLayout {
+    let total_w = avail_x.max(0.0);
+    if !show_list {
+        return SplitLayout::DetailOnly { detail_w: total_w };
+    }
+    if total_w < side_by_side_min {
+        return SplitLayout::ListOnly { list_w: total_w };
+    }
+    let max_for_list = (total_w - gap - detail_min)
+        .max(list_min)
+        .min((total_w - gap).max(0.0));
+    let list_w = (total_w * list_fraction)
+        .clamp(list_min, list_max)
+        .min(max_for_list.max(0.0));
+    let detail_w = (total_w - list_w - gap).max(0.0);
+    SplitLayout::SideBySide { list_w, detail_w }
+}
+
+pub(super) enum GameAction {
     Sync(Option<String>),
     LaunchRetroArch,
     AttachRetroArchRom,
@@ -21,13 +76,26 @@ enum GameAction {
     ChooseFolder,
     ResolveConflict { use_cloud: bool },
     Restore(CommitInfo),
+    UseTemporarily(CommitInfo),
+    EndTrial { keep: bool, force: bool },
+    TrialShowChanges(String, u32),
+    TrialPutBack(String, u32),
+    TrialAsProfile(String, u32),
+    TrialDelete(String),
     BranchProfile(CommitInfo),
+    DeleteSnapshot {
+        commit: CommitInfo,
+        is_latest: bool,
+        is_only: bool,
+    },
     SaveLabel(String, String),
     SwitchProfile(String),
     DeleteProfile(String),
     RenameProfile(String, String),
     CreateProfile,
     Remove,
+    PurgeBackups,
+    DeleteSafetyBackup(PathBuf),
     Export,
     Undo(PathBuf),
     Rescan,
@@ -37,7 +105,7 @@ enum GameAction {
 fn health_color(health: &GameHealth, pal: &JizihubPalette) -> egui::Color32 {
     match health {
         GameHealth::Protected => pal.ok_fg,
-        GameHealth::ChangesPending | GameHealth::NeverBackedUp | GameHealth::Running => pal.accent_text,
+        GameHealth::ChangesPending | GameHealth::NeverBackedUp | GameHealth::Running | GameHealth::Trial => pal.accent_text,
         GameHealth::Conflict | GameHealth::NeedsReview => pal.warn_fg,
         GameHealth::NoSavesYet | GameHealth::NotInstalled | GameHealth::Unavailable | GameHealth::Paused | GameHealth::StorePaused => pal.text_3,
     }
@@ -89,34 +157,78 @@ impl SaveGameManagerApp {
         }
 
         let avail = ui.available_size();
-        let list_w = (avail.x * 0.34).clamp(300.0, 520.0);
         let gap = ui.spacing().item_spacing.x;
-        let detail_w = (avail.x - list_w - gap).max(320.0);
         let panel_h = avail.y.max(300.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(list_w, panel_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    glass_frame_1(pal).show(ui, |ui| {
-                        ui.set_min_height(panel_h - 34.0);
-                        ui.set_width(list_w - 34.0);
-                        self.render_game_list(ui, pal);
-                    });
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(detail_w, panel_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    glass_frame_1(pal).show(ui, |ui| {
-                        ui.set_min_height(panel_h - 34.0);
-                        ui.set_width(detail_w - 34.0);
-                        self.render_game_detail(ui, pal);
-                    });
-                },
-            );
-        });
+        sync_collapsible_panel_default(
+            avail.x,
+            COMPACT_GAMES_WIDTH,
+            &mut self.games_layout_compact,
+            &mut self.games_list_open,
+        );
+        let show_list = self.games_list_open || self.selected_game().is_none();
+        match compute_split_layout(
+            avail.x,
+            gap,
+            show_list,
+            SIDE_BY_SIDE_MIN_WIDTH,
+            0.32,
+            240.0,
+            440.0,
+            360.0,
+        ) {
+            SplitLayout::DetailOnly { detail_w } => {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(detail_w, panel_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        glass_frame_1(pal).show(ui, |ui| {
+                            ui.set_min_height((panel_h - 34.0).max(0.0));
+                            ui.set_width((detail_w - 34.0).max(0.0));
+                            self.render_game_detail(ui, pal);
+                        });
+                    },
+                );
+            }
+            SplitLayout::ListOnly { list_w } => {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(list_w, panel_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        glass_frame_1(pal).show(ui, |ui| {
+                            ui.set_min_height((panel_h - 34.0).max(0.0));
+                            ui.set_width((list_w - 34.0).max(0.0));
+                            self.render_game_list(ui, pal, true);
+                        });
+                    },
+                );
+            }
+            SplitLayout::SideBySide { list_w, detail_w } => {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(list_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            glass_frame_1(pal).show(ui, |ui| {
+                                ui.set_min_height((panel_h - 34.0).max(0.0));
+                                ui.set_width((list_w - 34.0).max(0.0));
+                                self.render_game_list(ui, pal, false);
+                            });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(detail_w, panel_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            glass_frame_1(pal).show(ui, |ui| {
+                                ui.set_min_height((panel_h - 34.0).max(0.0));
+                                ui.set_width((detail_w - 34.0).max(0.0));
+                                self.render_game_detail(ui, pal);
+                            });
+                        },
+                    );
+                });
+            }
+        }
     }
 
     fn render_onboarding(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
@@ -333,11 +445,11 @@ impl SaveGameManagerApp {
                 egui::RichText::new("For emulators, standalone installs, or anything the scan did not find.")
                     .color(pal.text_3),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Name:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.add_game_draft.name)
-                        .desired_width((ui.available_width() - 220.0).max(160.0)),
+                        .desired_width((ui.available_width() - 220.0).max(160.0).min(ui.available_width())),
                 );
                 ui.label("Store:");
                 egui::ComboBox::from_id_salt("add_game_provider")
@@ -348,11 +460,11 @@ impl SaveGameManagerApp {
                         }
                     });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Save folder:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.add_game_draft.save_dir)
-                        .desired_width((ui.available_width() - 100.0).max(160.0)),
+                        .desired_width((ui.available_width() - 100.0).max(160.0).min(ui.available_width())),
                 );
                 if ui.button("Browse...").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -404,23 +516,51 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn render_game_list(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search games...")
-                    .desired_width(ui.available_width() - 150.0),
-            );
-            if outline_orange_button(ui, pal, !self.busy, "Find games")
-                .on_hover_text("Look for installed games and their save folders")
-                .clicked()
-            {
-                self.start_scan(false);
-            }
-            if ui.button("+").on_hover_text("Add a game by hand").clicked() {
-                self.add_game_draft.open = !self.add_game_draft.open;
-            }
-        });
+    fn render_game_list(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, collapse_on_select: bool) {
+        let games_count = self.config.games.len();
+        let is_busy = self.busy;
+        let can_collapse = self.selected_game().is_some();
+        let mut collapse_clicked = false;
+        let mut scan_clicked = false;
+        let mut add_clicked = false;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.strong(format!("Games ({games_count})"));
+            },
+            |ui| {
+                if ui
+                    .add_enabled(can_collapse, egui::Button::new("«"))
+                    .on_hover_text("Collapse games list")
+                    .clicked()
+                {
+                    collapse_clicked = true;
+                }
+                if ui.button("+").on_hover_text("Add a game by hand").clicked() {
+                    add_clicked = true;
+                }
+                if outline_orange_button(ui, pal, !is_busy, "Find games")
+                    .on_hover_text("Look for installed games and their save folders")
+                    .clicked()
+                {
+                    scan_clicked = true;
+                }
+            },
+        );
+        if collapse_clicked {
+            self.games_list_open = false;
+        }
+        if scan_clicked {
+            self.start_scan(false);
+        }
+        if add_clicked {
+            self.add_game_draft.open = !self.add_game_draft.open;
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Search games...")
+                .desired_width(ui.available_width()),
+        );
 
         let stores: BTreeSet<Provider> = self.config.games.iter().map(|g| g.provider).collect();
         let attention_count = self
@@ -538,22 +678,28 @@ impl SaveGameManagerApp {
                                         .selectable(false),
                                 );
                             });
+                            let small_font = egui::TextStyle::Small.resolve(ui.style());
+                            let mut job = egui::text::LayoutJob::default();
+                            let append_seg = |job: &mut egui::text::LayoutJob, text: &str, seg_color: egui::Color32| {
+                                job.append(
+                                    text,
+                                    0.0,
+                                    egui::TextFormat::simple(small_font.clone(), seg_color),
+                                );
+                            };
+                            append_seg(&mut job, &format!("{} · {}", row.health.label(), row.store), color);
+                            if let Some(p) = &row.profile {
+                                append_seg(&mut job, &format!(" · {p}"), pal.text_2);
+                            }
+                            if let Some(l) = &row.label {
+                                append_seg(&mut job, &format!(" · {l}"), pal.accent_text);
+                            }
+                            if row.suggestion {
+                                append_seg(&mut job, " · tip", pal.warn_fg);
+                            }
                             ui.horizontal(|ui| {
                                 ui.add_space(18.0);
-                                ui.label(
-                                    egui::RichText::new(format!("{} · {}", row.health.label(), row.store))
-                                        .small()
-                                        .color(color),
-                                );
-                                if let Some(p) = &row.profile {
-                                    ui.label(egui::RichText::new(format!("· {p}")).small().color(pal.text_2));
-                                }
-                                if let Some(l) = &row.label {
-                                    ui.label(egui::RichText::new(format!("· {l}")).small().color(pal.accent_text));
-                                }
-                                if row.suggestion {
-                                    ui.label(egui::RichText::new("· tip").small().color(pal.warn_fg));
-                                }
+                                ui.add(egui::Label::new(job).truncate().selectable(false));
                             });
                         })
                         .response
@@ -567,6 +713,9 @@ impl SaveGameManagerApp {
             });
         if let Some(id) = clicked {
             self.select_game(id);
+            if collapse_on_select {
+                self.games_list_open = false;
+            }
         }
     }
 
@@ -577,29 +726,56 @@ impl SaveGameManagerApp {
         };
         let health = self.health_of(&game);
         let mut actions: Vec<GameAction> = Vec::new();
+        let games_count = self.config.games.len();
+        let attention_count = self
+            .config
+            .games
+            .iter()
+            .filter(|g| needs_attention(&self.health_of(g)))
+            .count();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(&game.name);
-            render_badge(ui, pal, game.provider.display_name(), BadgeStyle::Subtle);
-            status_dot(ui, health_color(&health, pal));
-            ui.label(egui::RichText::new(health.label()).color(health_color(&health, pal)));
-            if !game.profiles.is_empty() {
-                render_badge(ui, pal, &format!("Profile: {}", game.profile_name(&game.active_profile)), BadgeStyle::Accent);
-            }
-            if let Some(meta) = &game.retroarch {
-                if meta.kbm_enabled {
-                    render_badge(ui, pal, "KBM OVERRIDE", BadgeStyle::Accent);
-                }
-                if accent_button(ui, pal, !self.busy, "Launch in RetroArch").clicked() {
-                    actions.push(GameAction::LaunchRetroArch);
+        ui.horizontal(|ui| {
+            if !self.games_list_open {
+                let toggle_label = if attention_count > 0 {
+                    format!("▸ Games ({games_count}, {attention_count}!)")
+                } else {
+                    format!("▸ Games ({games_count})")
+                };
+                if outline_orange_button(ui, pal, true, &toggle_label)
+                    .on_hover_text("Show games list")
+                    .clicked()
+                {
+                    self.games_list_open = true;
                 }
             }
+            horizontal_scroll_strip(ui, "game_detail_header", ui.available_width(), true, |ui| {
+                ui.heading(&game.name);
+                render_badge(ui, pal, game.provider.display_name(), BadgeStyle::Subtle);
+                status_dot(ui, health_color(&health, pal));
+                ui.label(egui::RichText::new(health.label()).color(health_color(&health, pal)));
+                if !game.profiles.is_empty() {
+                    render_badge(
+                        ui,
+                        pal,
+                        &format!("Profile: {}", game.profile_name(&game.active_profile)),
+                        BadgeStyle::Accent,
+                    );
+                }
+                if let Some(meta) = &game.retroarch {
+                    if meta.kbm_enabled {
+                        render_badge(ui, pal, "KBM OVERRIDE", BadgeStyle::Accent);
+                    }
+                    if accent_button(ui, pal, !self.busy, "Launch in RetroArch").clicked() {
+                        actions.push(GameAction::LaunchRetroArch);
+                    }
+                }
+            });
         });
         let has_retroarch = game.provider == Provider::RetroArch || game.retroarch.is_some();
         if !has_retroarch && self.detail_tab == DetailTab::Controls {
             self.detail_tab = DetailTab::Overview;
         }
-        ui.horizontal(|ui| {
+        horizontal_scroll_strip(ui, "game_detail_tabs", ui.available_width(), true, |ui| {
             let mut tabs = vec![(DetailTab::Overview, "Overview".to_string())];
             if has_retroarch {
                 let kbm_on = game.retroarch.as_ref().is_some_and(|m| m.kbm_enabled);
@@ -623,18 +799,25 @@ impl SaveGameManagerApp {
             }
         });
         ui.separator();
+        if let Some(trial) = game.trial.clone() {
+            self.render_trial_banner(ui, pal, &game, &trial, &mut actions);
+        }
 
         egui::ScrollArea::vertical()
             .id_salt("game_detail_scroll")
             .auto_shrink([false, false])
             .max_height(ui.available_height().max(160.0))
-            .show(ui, |ui| match self.detail_tab {
-                DetailTab::Overview => self.detail_overview(ui, pal, &game, &health, &mut actions),
-                DetailTab::Controls => self.detail_controls(ui, pal, &game, &mut actions),
-                DetailTab::Timeline => self.detail_timeline(ui, pal, &game, &mut actions),
-                DetailTab::Profiles => self.detail_profiles(ui, pal, &game, &mut actions),
-                DetailTab::Folders => self.detail_folders(ui, pal, &game, &mut actions),
-                DetailTab::Advanced => self.detail_advanced(ui, pal, &game, &mut actions),
+            .show(ui, |ui| {
+                let inner_w = ui.available_width();
+                ui.set_max_width(inner_w);
+                match self.detail_tab {
+                    DetailTab::Overview => self.detail_overview(ui, pal, &game, &health, &mut actions),
+                    DetailTab::Controls => self.detail_controls(ui, pal, &game, &mut actions),
+                    DetailTab::Timeline => self.detail_timeline(ui, pal, &game, &mut actions),
+                    DetailTab::Profiles => self.detail_profiles(ui, pal, &game, &mut actions),
+                    DetailTab::Folders => self.detail_folders(ui, pal, &game, &mut actions),
+                    DetailTab::Advanced => self.detail_advanced(ui, pal, &game, &mut actions),
+                }
             });
 
         for action in actions {
@@ -796,6 +979,16 @@ impl SaveGameManagerApp {
             }
             GameAction::ResolveConflict { use_cloud } => self.start_resolve_conflict(id, use_cloud),
             GameAction::Restore(commit) => self.start_restore_preview(id, commit),
+            GameAction::UseTemporarily(commit) => self.open_trial_dialog(id, commit),
+            GameAction::EndTrial { keep, force } => self.begin_end_trial(
+                id,
+                if keep { crate::trial::TrialEnd::Keep } else { crate::trial::TrialEnd::Revert },
+                force,
+            ),
+            GameAction::TrialShowChanges(trial_id, n) => self.toggle_trial_view(game, trial_id, n),
+            GameAction::TrialPutBack(trial_id, n) => self.begin_put_back(id, trial_id, n),
+            GameAction::TrialAsProfile(trial_id, n) => self.begin_trial_as_profile(id, trial_id, n),
+            GameAction::TrialDelete(trial_id) => self.delete_finished_trial_now(&id, &trial_id),
             GameAction::BranchProfile(commit) => {
                 self.new_profile = NewProfileDraft {
                     name: commit
@@ -806,6 +999,20 @@ impl SaveGameManagerApp {
                     ..Default::default()
                 };
                 self.detail_tab = DetailTab::Profiles;
+            }
+            GameAction::DeleteSnapshot {
+                commit,
+                is_latest,
+                is_only,
+            } => {
+                self.delete_snapshot_dialog = Some(DeleteSnapshotDialog {
+                    game_id: id,
+                    profile_id: game.active_profile.clone(),
+                    profile_name: game.profile_name(&game.active_profile),
+                    commit,
+                    is_latest,
+                    is_only,
+                });
             }
             GameAction::SaveLabel(commit, label) => {
                 match set_save_state_label(&mut self.config, &id, &Revision::new(&commit), &label) {
@@ -830,6 +1037,17 @@ impl SaveGameManagerApp {
             },
             GameAction::CreateProfile => self.start_create_profile(id),
             GameAction::Remove => self.pending_remove_game_id = Some(id),
+            GameAction::PurgeBackups => self.purge_game_dialog = Some(id),
+            GameAction::DeleteSafetyBackup(zip) => {
+                match crate::safety::delete_safety_backup(&self.config, game, &zip) {
+                    Ok(()) => {
+                        self.safety_cache = None;
+                        self.confirm_delete_safety = None;
+                        self.set_status("Safety backup deleted.", false);
+                    }
+                    Err(err) => self.set_status(format!("Could not delete safety backup: {err:#}"), true),
+                }
+            }
             GameAction::Export => {
                 let suggested = format!("{}-saves.zip", game.game_slug);
                 if let Some(dst) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
@@ -895,7 +1113,7 @@ impl SaveGameManagerApp {
         {
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     render_badge(ui, pal, "TIP", BadgeStyle::Accent);
                     ui.strong("A more precise save location is known");
                 });
@@ -917,7 +1135,7 @@ impl SaveGameManagerApp {
                     better.stats.files,
                     human_bytes(better.stats.bytes)
                 ));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if accent_button(ui, pal, !self.busy, "Use the precise location").clicked() {
                         actions.push(GameAction::ApplySuggestion);
                     }
@@ -944,7 +1162,7 @@ impl SaveGameManagerApp {
                         .map(|d| d.reason.clone())
                         .unwrap_or_else(|| "Play it once: SaveVault watches which files change and learns the location.".to_string()),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if outline_orange_button(ui, pal, !self.busy, "Choose the folder myself...").clicked() {
                         actions.push(GameAction::ChooseFolder);
                     }
@@ -984,9 +1202,12 @@ impl SaveGameManagerApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.sync_label_input)
                     .hint_text("Name this moment (optional), e.g. Before final boss")
-                    .desired_width((ui.available_width() - 230.0).max(220.0)),
+                    .desired_width((ui.available_width() - 240.0).max(160.0).min(ui.available_width())),
             );
-            if accent_button(ui, pal, !self.busy, "Back up now").clicked() {
+            if accent_button(ui, pal, !self.busy && game.trial.is_none(), "Back up now")
+                .on_disabled_hover_text("Backups wait until the temporary trial ends.")
+                .clicked()
+            {
                 let lbl = self.sync_label_input.trim().to_string();
                 actions.push(GameAction::Sync((!lbl.is_empty()).then_some(lbl)));
             }
@@ -1080,7 +1301,12 @@ impl SaveGameManagerApp {
         }
 
         // Facts.
-        egui::Grid::new("overview_facts").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+        let max_fact_col = (ui.available_width() - 130.0).max(140.0);
+        egui::Grid::new("overview_facts")
+            .num_columns(2)
+            .spacing([14.0, 5.0])
+            .max_col_width(max_fact_col)
+            .show(ui, |ui| {
             ui.label(egui::RichText::new("Last snapshot").color(pal.text_3));
             ui.label(match game.last_synced_at {
                 Some(t) => format!(
@@ -1165,7 +1391,11 @@ impl SaveGameManagerApp {
                 if ui.small_button("View").clicked() {
                     actions.push(GameAction::OpenEditor(game.save_dir.join(f)));
                 }
-                ui.label(egui::RichText::new(f).monospace().small().color(pal.text_2));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(f).monospace().small().color(pal.text_2))
+                        .truncate(),
+                )
+                .on_hover_text(f);
             });
         }
         if self.available_files_cache.len() > 200 {
@@ -1389,20 +1619,41 @@ impl SaveGameManagerApp {
         if self.commits_loaded_for.as_ref() != Some(&key) {
             self.refresh_timeline();
         }
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Every snapshot of \"{}\". Restoring is always undoable.",
-                    game.profile_name(&game.active_profile)
-                ))
-                .color(pal.text_2),
+        let profile_desc = format!(
+            "Every snapshot of \"{}\". Restoring is always undoable.",
+            game.profile_name(&game.active_profile)
+        );
+        if ui.available_width() >= 540.0 {
+            let filter_buf = &mut self.commit_filter;
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    horizontal_scroll_strip(
+                        ui,
+                        "timeline_subheader",
+                        ui.available_width(),
+                        false,
+                        |ui| {
+                            ui.label(egui::RichText::new(&profile_desc).color(pal.text_2));
+                        },
+                    );
+                },
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(filter_buf)
+                            .hint_text("Search labels...")
+                            .desired_width(180.0),
+                    );
+                },
             );
+        } else {
+            ui.label(egui::RichText::new(profile_desc).color(pal.text_2));
             ui.add(
                 egui::TextEdit::singleline(&mut self.commit_filter)
                     .hint_text("Search labels...")
-                    .desired_width(ui.available_width().max(160.0)),
+                    .desired_width(ui.available_width()),
             );
-        });
+        }
         ui.add_space(4.0);
 
         if self.commits.is_empty() {
@@ -1426,25 +1677,48 @@ impl SaveGameManagerApp {
         for (i, c) in commits.iter().enumerate() {
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(relative_time(c.unix_time))
-                            .strong()
-                            .color(if i == 0 { pal.accent_text } else { pal.text_1 }),
-                    );
-                    ui.label(egui::RichText::new(&c.timestamp).small().color(pal.text_3));
-                    if i == 0 && needle.is_empty() {
-                        render_badge(ui, pal, "LATEST", BadgeStyle::Subtle);
-                    }
-                    if let Some(lbl) = &c.label {
-                        render_badge(ui, pal, lbl, BadgeStyle::Accent);
-                    }
-                    if let Some(m) = &c.machine {
-                        render_badge(ui, pal, m, BadgeStyle::Subtle);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if outline_orange_button(ui, pal, !self.busy, "Restore...").clicked() {
+                let is_latest = i == 0 && needle.is_empty();
+                let is_busy = self.busy;
+                let can_try = !is_busy && game.trial.is_none() && !self.running.contains(&game.id);
+                let mut toggle_label_edit = false;
+                split_header_row(
+                    ui,
+                    ("snapshot_header", game.id.as_str(), c.commit_hash.as_str()),
+                    28.0,
+                    520.0,
+                    false,
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(relative_time(c.unix_time))
+                                .strong()
+                                .color(if i == 0 { pal.accent_text } else { pal.text_1 }),
+                        );
+                        ui.label(egui::RichText::new(&c.timestamp).small().color(pal.text_3));
+                        if is_latest {
+                            render_badge(ui, pal, "LATEST", BadgeStyle::Subtle);
+                        }
+                        if let Some(lbl) = &c.label {
+                            render_badge(ui, pal, lbl, BadgeStyle::Accent);
+                        }
+                        if let Some(m) = &c.machine {
+                            render_badge(ui, pal, m, BadgeStyle::Subtle);
+                        }
+                    },
+                    |ui| {
+                        if outline_orange_button(ui, pal, !is_busy && game.trial.is_none(), "Restore...")
+                            .on_disabled_hover_text("End the temporary trial first.")
+                            .clicked()
+                        {
                             actions.push(GameAction::Restore(c.clone()));
+                        }
+                        if ui
+                            .add_enabled(can_try, egui::Button::new("Use temporarily..."))
+                            .on_hover_text(
+                                "Try this save for a while, then go back to your current saves (when the game closes, when SaveVault closes, or when you choose)",
+                            )
+                            .clicked()
+                        {
+                            actions.push(GameAction::UseTemporarily(c.clone()));
                         }
                         if ui
                             .button("New profile from this")
@@ -1454,15 +1728,38 @@ impl SaveGameManagerApp {
                             actions.push(GameAction::BranchProfile(c.clone()));
                         }
                         if ui.button("Label").clicked() {
-                            if self.editing_label_commit.as_deref() == Some(c.commit_hash.as_str()) {
-                                self.editing_label_commit = None;
-                            } else {
-                                self.editing_label_commit = Some(c.commit_hash.clone());
-                                self.editing_label_text = c.label.clone().unwrap_or_default();
-                            }
+                            toggle_label_edit = true;
                         }
-                    });
-                });
+                        let is_actual_latest = self
+                            .commits
+                            .first()
+                            .is_some_and(|first| first.commit_hash == c.commit_hash);
+                        let is_only = self.commits.len() == 1;
+                        if ui
+                            .add_enabled(
+                                !is_busy && game.trial.is_none(),
+                                egui::Button::new(egui::RichText::new("Delete...").color(pal.error_fg)),
+                            )
+                            .on_hover_text("Permanently remove this snapshot from SaveVault history (never deletes live saves)")
+                            .on_disabled_hover_text("End the temporary trial first.")
+                            .clicked()
+                        {
+                            actions.push(GameAction::DeleteSnapshot {
+                                commit: c.clone(),
+                                is_latest: is_actual_latest,
+                                is_only,
+                            });
+                        }
+                    },
+                );
+                if toggle_label_edit {
+                    if self.editing_label_commit.as_deref() == Some(c.commit_hash.as_str()) {
+                        self.editing_label_commit = None;
+                    } else {
+                        self.editing_label_commit = Some(c.commit_hash.clone());
+                        self.editing_label_text = c.label.clone().unwrap_or_default();
+                    }
+                }
                 ui.small(
                     egui::RichText::new(format!(
                         "{} · {} file(s) changed · {}",
@@ -1473,15 +1770,31 @@ impl SaveGameManagerApp {
                     .color(pal.text_3),
                 );
                 if self.editing_label_commit.as_deref() == Some(c.commit_hash.as_str()) {
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.editing_label_text);
-                        if accent_button(ui, pal, true, "Save").clicked() {
-                            actions.push(GameAction::SaveLabel(c.commit_hash.clone(), self.editing_label_text.clone()));
-                        }
-                        if ui.button("Clear").clicked() {
-                            actions.push(GameAction::SaveLabel(c.commit_hash.clone(), String::new()));
-                        }
-                    });
+                    let mut do_save = false;
+                    let mut do_clear = false;
+                    let label_buf = &mut self.editing_label_text;
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(label_buf)
+                                    .desired_width(ui.available_width()),
+                            );
+                        },
+                        |ui| {
+                            if ui.button("Clear").clicked() {
+                                do_clear = true;
+                            }
+                            if accent_button(ui, pal, true, "Save").clicked() {
+                                do_save = true;
+                            }
+                        },
+                    );
+                    if do_save {
+                        actions.push(GameAction::SaveLabel(c.commit_hash.clone(), self.editing_label_text.clone()));
+                    } else if do_clear {
+                        actions.push(GameAction::SaveLabel(c.commit_hash.clone(), String::new()));
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -1518,17 +1831,26 @@ impl SaveGameManagerApp {
         for p in &summaries {
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(&p.name);
-                    if p.active {
-                        render_badge(ui, pal, "IN USE", BadgeStyle::Accent);
-                    }
-                    if !p.note.is_empty() {
-                        ui.label(egui::RichText::new(&p.note).small().color(pal.text_3));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let is_busy = self.busy;
+                let mut start_rename = false;
+                split_header_row(
+                    ui,
+                    ("profile_header", game.id.as_str(), p.id.as_str()),
+                    28.0,
+                    460.0,
+                    false,
+                    |ui| {
+                        ui.strong(&p.name);
+                        if p.active {
+                            render_badge(ui, pal, "IN USE", BadgeStyle::Accent);
+                        }
+                        if !p.note.is_empty() {
+                            ui.label(egui::RichText::new(&p.note).small().color(pal.text_3));
+                        }
+                    },
+                    |ui| {
                         if !p.active {
-                            if accent_button(ui, pal, !self.busy && !running, "Switch to this")
+                            if accent_button(ui, pal, !is_busy && !running, "Switch to this")
                                 .on_hover_text("Saves your current profile first, then puts this profile's files in place")
                                 .clicked()
                             {
@@ -1539,10 +1861,13 @@ impl SaveGameManagerApp {
                             }
                         }
                         if ui.button("Rename").clicked() {
-                            self.renaming_profile = Some((p.id.clone(), p.name.clone()));
+                            start_rename = true;
                         }
-                    });
-                });
+                    },
+                );
+                if start_rename {
+                    self.renaming_profile = Some((p.id.clone(), p.name.clone()));
+                }
                 ui.small(
                     egui::RichText::new(match &p.last_snapshot {
                         Some(c) => format!("Last snapshot {} ({})", relative_time(c.unix_time), c.timestamp),
@@ -1554,15 +1879,24 @@ impl SaveGameManagerApp {
                     && *rid == p.id
                 {
                     let mut done = false;
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(text);
-                        if ui.button("Save name").clicked() {
-                            actions.push(GameAction::RenameProfile(rid.clone(), text.clone()));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            done = true;
-                        }
-                    });
+                    let mut save_name = false;
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+                        },
+                        |ui| {
+                            if ui.button("Cancel").clicked() {
+                                done = true;
+                            }
+                            if ui.button("Save name").clicked() {
+                                save_name = true;
+                            }
+                        },
+                    );
+                    if save_name {
+                        actions.push(GameAction::RenameProfile(rid.clone(), text.clone()));
+                    }
                     if done {
                         self.renaming_profile = None;
                     }
@@ -1607,7 +1941,7 @@ impl SaveGameManagerApp {
                     self.new_profile.from_commit = None;
                 }
             } else {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.radio_value(&mut self.new_profile.copy_current, false, "Fresh start (no saves)");
                     ui.radio_value(&mut self.new_profile.copy_current, true, "Copy of my current saves");
                 });
@@ -1685,18 +2019,53 @@ impl SaveGameManagerApp {
         // Primary folder.
         ui.strong("Save folder");
         let mut path_text = game.save_dir.display().to_string();
-        ui.horizontal(|ui| {
-            let resp = ui.add(egui::TextEdit::singleline(&mut path_text).desired_width(ui.available_width() - 170.0));
-            if resp.lost_focus() && path_text.trim() != game.save_dir.display().to_string() && !path_text.trim().is_empty() {
+        if ui.available_width() >= 320.0 {
+            let mut lost_focus_commit = false;
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut path_text)
+                            .desired_width(ui.available_width()),
+                    );
+                    if resp.lost_focus() {
+                        lost_focus_commit = true;
+                    }
+                },
+                |ui| {
+                    if ui.button("Open").clicked() {
+                        actions.push(GameAction::OpenFolder(game.save_dir.clone()));
+                    }
+                    if ui.button("Browse...").clicked() {
+                        actions.push(GameAction::ChooseFolder);
+                    }
+                },
+            );
+            if lost_focus_commit
+                && path_text.trim() != game.save_dir.display().to_string()
+                && !path_text.trim().is_empty()
+            {
                 self.set_manual_location(&id, PathBuf::from(path_text.trim()));
             }
-            if ui.button("Browse...").clicked() {
-                actions.push(GameAction::ChooseFolder);
+        } else {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut path_text).desired_width(ui.available_width()),
+            );
+            if resp.lost_focus()
+                && path_text.trim() != game.save_dir.display().to_string()
+                && !path_text.trim().is_empty()
+            {
+                self.set_manual_location(&id, PathBuf::from(path_text.trim()));
             }
-            if ui.button("Open").clicked() {
-                actions.push(GameAction::OpenFolder(game.save_dir.clone()));
-            }
-        });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Browse...").clicked() {
+                    actions.push(GameAction::ChooseFolder);
+                }
+                if ui.button("Open").clicked() {
+                    actions.push(GameAction::OpenFolder(game.save_dir.clone()));
+                }
+            });
+        }
         if let Some(t) = &game.save_dir_template {
             ui.small(
                 egui::RichText::new(format!("Portable location: {t}"))
@@ -1707,7 +2076,7 @@ impl SaveGameManagerApp {
         }
 
         let is_entire = matches!(game.sync_selection, SyncSelectionMode::EntireFolder);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.radio(is_entire, "Everything in the folder").clicked() && !is_entire {
                 self.with_game_mut(&id, |g| g.sync_selection = SyncSelectionMode::EntireFolder);
             }
@@ -1829,7 +2198,7 @@ impl SaveGameManagerApp {
                 }
             });
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("add_root_kind")
                 .selected_text(self.add_root_kind.display_name())
                 .show_ui(ui, |ui| {
@@ -1932,7 +2301,7 @@ impl SaveGameManagerApp {
             });
             self.mods_cache = None;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Add mods folder...").clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
             {
@@ -1983,7 +2352,7 @@ impl SaveGameManagerApp {
             self.with_game_mut(&id, |g| g.enabled = enabled);
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Check for changes:");
             let mut rate = game.sync_rate_override;
             let current = match rate {
@@ -2012,7 +2381,7 @@ impl SaveGameManagerApp {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("When I close the game:");
             let mut choice = game.backup_on_exit;
             let global = self.config.backup_on_game_exit;
@@ -2069,6 +2438,13 @@ impl SaveGameManagerApp {
             if ui.button("Stop tracking this game...").clicked() {
                 actions.push(GameAction::Remove);
             }
+            if danger_button(ui, pal, !self.busy && game.trial.is_none(), "Delete all backups...")
+                .on_hover_text("Permanently erase all snapshots, safety zips, and trial logs for this game (never deletes live saves)")
+                .on_disabled_hover_text("End the temporary trial first.")
+                .clicked()
+            {
+                actions.push(GameAction::PurgeBackups);
+            }
         });
 
         ui.add_space(10.0);
@@ -2100,6 +2476,23 @@ impl SaveGameManagerApp {
                 if ui.small_button("Show file").clicked() {
                     actions.push(GameAction::OpenFolder(b.path.clone()));
                 }
+                if self.confirm_delete_safety.as_ref() == Some(&b.path) {
+                    if ui
+                        .small_button(egui::RichText::new("Delete?").color(pal.error_fg).strong())
+                        .clicked()
+                    {
+                        actions.push(GameAction::DeleteSafetyBackup(b.path.clone()));
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        self.confirm_delete_safety = None;
+                    }
+                } else if ui
+                    .small_button(egui::RichText::new("Delete").color(pal.error_fg))
+                    .on_hover_text("Permanently delete this safety backup zip")
+                    .clicked()
+                {
+                    self.confirm_delete_safety = Some(b.path.clone());
+                }
             });
         }
         ui.small(
@@ -2107,6 +2500,7 @@ impl SaveGameManagerApp {
                 .monospace()
                 .color(pal.text_3),
         );
+        self.render_trial_history(ui, pal, game, actions);
     }
 }
 
@@ -2117,4 +2511,63 @@ fn scan_mod_fingerprint_cached(app: &mut SaveGameManagerApp, game: &GameEntry) -
         app.mods_cache = Some((game.id.clone(), count));
     }
     app.mods_cache.as_ref().and_then(|(_, c)| *c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsible_panel_defaults_by_breakpoint_and_preserves_manual_toggles() {
+        let mut last_compact = None;
+        let mut is_open = true;
+
+        // Compact width collapses by default on first observation.
+        assert!(sync_collapsible_panel_default(900.0, COMPACT_GAMES_WIDTH, &mut last_compact, &mut is_open));
+        assert!(!is_open);
+
+        // User expands manually while remaining compact -> preserved across frames.
+        is_open = true;
+        assert!(sync_collapsible_panel_default(820.0, COMPACT_GAMES_WIDTH, &mut last_compact, &mut is_open));
+        assert!(is_open);
+
+        // Crossing into wide mode opens by default.
+        assert!(!sync_collapsible_panel_default(1180.0, COMPACT_GAMES_WIDTH, &mut last_compact, &mut is_open));
+        assert!(is_open);
+
+        // User collapses manually while remaining wide -> preserved across frames.
+        is_open = false;
+        assert!(!sync_collapsible_panel_default(1200.0, COMPACT_GAMES_WIDTH, &mut last_compact, &mut is_open));
+        assert!(!is_open);
+
+        // Crossing back into compact mode collapses by default again.
+        assert!(sync_collapsible_panel_default(980.0, COMPACT_GAMES_WIDTH, &mut last_compact, &mut is_open));
+        assert!(!is_open);
+    }
+
+    #[test]
+    fn split_layout_fits_within_available_width_and_collapses_below_side_by_side_min() {
+        let gap = 10.0;
+        assert_eq!(
+            compute_split_layout(860.0, gap, false, SIDE_BY_SIDE_MIN_WIDTH, 0.32, 240.0, 440.0, 360.0),
+            SplitLayout::DetailOnly { detail_w: 860.0 }
+        );
+        assert_eq!(
+            compute_split_layout(620.0, gap, true, SIDE_BY_SIDE_MIN_WIDTH, 0.32, 240.0, 440.0, 360.0),
+            SplitLayout::ListOnly { list_w: 620.0 }
+        );
+
+        for avail_x in [680.0_f32, 760.0, 900.0, 1200.0, 1600.0] {
+            match compute_split_layout(avail_x, gap, true, SIDE_BY_SIDE_MIN_WIDTH, 0.32, 240.0, 440.0, 360.0) {
+                SplitLayout::SideBySide { list_w, detail_w } => {
+                    assert!(
+                        list_w + gap + detail_w <= avail_x + 0.01,
+                        "avail_x={avail_x}: list_w={list_w} + gap={gap} + detail_w={detail_w} exceeded avail_x"
+                    );
+                    assert!(detail_w >= 360.0, "avail_x={avail_x}: detail_w={detail_w} below 360");
+                }
+                other => panic!("expected SideBySide at avail_x={avail_x}, got {other:?}"),
+            }
+        }
+    }
 }

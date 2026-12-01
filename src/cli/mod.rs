@@ -6,6 +6,7 @@ mod import;
 mod scan;
 mod status;
 mod sync;
+mod trial;
 
 use crate::app::StartWindow;
 use crate::config::{default_config_path, load_config};
@@ -114,18 +115,40 @@ AUTOMATION:
         --wrap <GAME> -- <command...> Bring the newest saves here, run the game, snapshot when it closes
                                       (Steam launch options: save_game_manager --wrap <GAME> -- %command%)
         --json                        With --status, --sync*, --history, --restore, --wrap,
-                                      --compact-history, --import-ludusavi: print JSON
-                                      (progress goes to stderr)
+                                      --compact-history, --delete-snapshot, --delete-backup,
+                                      --import-ludusavi, --trial-start, --trial-status,
+                                      --trial-end: print JSON (progress goes to stderr)
 
 HISTORY & PROFILES:
         --history <GAME>              List a game's snapshots
         --restore <GAME> <SNAPSHOT> [--force]
                                       Restore a snapshot (a safety zip of current files is kept);
                                       refused while the game is running unless --force
+        --delete-snapshot <GAME> <SNAPSHOT> [--profile <PROFILE>]
+                                      Permanently delete one snapshot from history (local and cloud);
+                                      live save files on disk are not touched
+        --delete-backup <GAME> [--remove]
+                                      Permanently erase all backups of a game (git history, safety
+                                      zips, trials, registry staging); with --remove also stop
+                                      tracking the game. Live save files on disk are not touched
         --profiles <GAME>             List a game's save profiles
         --new-profile <GAME> <NAME>   Create an empty profile (a fresh character / playthrough)
         --switch-profile <GAME> <PROFILE>
                                       Swap the live saves to another profile
+
+TEMPORARY TRIALS (use an older save for a while, then go back):
+        --trial-start <GAME> <SNAPSHOT> [--revert manual|game|app] [--track]
+                                      Put a snapshot's saves in place temporarily. Your current
+                                      saves are backed up first and the game is not backed up
+                                      until the trial ends. --revert: go back only on request
+                                      (manual, default), when the game closes (game; honoured by
+                                      --wrap and the desktop app), or when the desktop app closes
+                                      (app). --track records what the game changes (this PC only)
+        --trial-status [GAME]         Show active trials and, when tracked, what changed
+        --trial-end <GAME> [--keep] [--force]
+                                      Go back to the saves from before the trial, or with --keep
+                                      make the trial's files your saves; refused while the game
+                                      is running unless --force
 
 ENVIRONMENT:
     SAVEVAULT_DATA_DIR                Folder for SaveVault's own data (repository clone, safety
@@ -151,8 +174,9 @@ pub fn run(args: Vec<String>) -> Result<Next> {
     // (`--sync*` and `--wrap` take it themselves, the latter only around its two syncs.)
     let _lock = match command {
         "--scan" | "--protect" | "--label-steam-account" | "--steam-accounts" | "--restore"
-        | "--new-profile" | "--switch-profile" | "--reinstate" | "--pull"
-        | "--import-ludusavi" | "--compact-history" => Some(job_lock()?),
+        | "--delete-snapshot" | "--delete-backup" | "--new-profile" | "--switch-profile"
+        | "--reinstate" | "--pull" | "--import-ludusavi" | "--compact-history"
+        | "--trial-start" | "--trial-end" => Some(job_lock()?),
         _ => None,
     };
     let exit = match command {
@@ -179,9 +203,14 @@ pub fn run(args: Vec<String>) -> Result<Next> {
         "--compact-history" => history::run_compact_history(&args, output)?,
         "--history" => history::print_history(&args, output)?,
         "--restore" => history::run_restore(&args, output)?,
+        "--delete-snapshot" => history::run_delete_snapshot(&args, output)?,
+        "--delete-backup" => history::run_delete_backup(&args, output)?,
         "--profiles" => history::print_profiles(&args)?,
         "--new-profile" => history::run_new_profile(&args)?,
         "--switch-profile" => history::run_switch_profile(&args)?,
+        "--trial-start" => trial::run_trial_start(&args, output)?,
+        "--trial-status" => trial::print_trial_status(&args, output)?,
+        "--trial-end" => trial::run_trial_end(&args, output)?,
         unknown => {
             eprintln!("Unknown option: {unknown}\n");
             print_help();
@@ -311,7 +340,7 @@ fn job_lock() -> Result<File> {
 mod tests {
     use super::*;
 
-    const COMMAND_SOURCES: [&str; 7] = [
+    const COMMAND_SOURCES: [&str; 8] = [
         include_str!("mod.rs"),
         include_str!("accounts.rs"),
         include_str!("history.rs"),
@@ -319,6 +348,7 @@ mod tests {
         include_str!("scan.rs"),
         include_str!("status.rs"),
         include_str!("sync.rs"),
+        include_str!("trial.rs"),
     ];
 
     /// Every string literal in the command code that starts with a double dash, so a new

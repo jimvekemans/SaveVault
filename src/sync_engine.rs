@@ -15,13 +15,13 @@ use crate::chunker::{
     validate_manifest_file_name,
 };
 use crate::detect::mods::scan_mod_fingerprint;
-use crate::git_ops::{Revision, 
-    IntegrationKind, IntegrationOutcome, PROFILES_DIR, ROOTS_DIR, SNAPSHOT_META_FILE,
-    commit_all_if_changed, compact_history, discard_uncommitted_under,
-    extract_label_from_commit_message, extract_path_at, fetch_remote,
-    has_origin_remote, head_commit, init_or_open_local_repo, integrate_remote,
-    is_non_fast_forward_error, list_commits_for_path, list_commits_for_paths, list_tree,
-    push_to_remote, read_file_at,
+use crate::git_ops::{Revision,
+    HistoryRewriteReport, HistoryScope, IntegrationKind, IntegrationOutcome, PROFILES_DIR,
+    ROOTS_DIR, SNAPSHOT_META_FILE, commit_all_if_changed, compact_history,
+    delete_snapshot_from_history, discard_uncommitted_under, extract_label_from_commit_message,
+    extract_path_at, fetch_remote, has_origin_remote, head_commit, init_or_open_local_repo,
+    integrate_remote, is_non_fast_forward_error, list_commits_for_path, list_commits_for_paths,
+    list_tree, purge_path_from_history, push_to_remote, read_file_at, resolve_commit,
 };
 use crate::models::{
     AppConfig, Provider, CatalogRoot, CommitInfo, ConflictInfo, ConflictPolicy, DetectionInfo,
@@ -30,7 +30,7 @@ use crate::models::{
     StoreState, SyncSelectionMode,
 };
 use crate::pattern::PathFilter;
-use crate::safety::create_safety_backup;
+use crate::safety::{create_safety_backup, delete_all_safety_backups};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,9 @@ pub enum SkipReason {
     AllFoldersOff,
     SaveFailed(String),
     RestoreFailed(String),
+    /// The game is temporarily using an older save (see `trial`); nothing is backed up or
+    /// replaced until that ends.
+    TrialActive,
 }
 
 impl SkipReason {
@@ -109,6 +112,9 @@ impl std::fmt::Display for SkipReason {
             SkipReason::AllFoldersOff => f.write_str("every save folder is switched off"),
             SkipReason::StoreTurnedOff(provider) => {
                 write!(f, "paused: {} is turned off in Settings", provider.display_name())
+            }
+            SkipReason::TrialActive => {
+                f.write_str("temporarily using an older save; backups resume when the trial ends")
             }
             SkipReason::SaveFailed(err) => write!(f, "could not be saved: {err}"),
             SkipReason::RestoreFailed(err) => write!(
@@ -591,6 +597,8 @@ pub enum GameHealth {
     Paused,
     /// The game's store is switched off in Settings.
     StorePaused,
+    /// An older save is being used temporarily; backups wait until the trial ends.
+    Trial,
 }
 
 impl GameHealth {
@@ -607,6 +615,7 @@ impl GameHealth {
             GameHealth::Running => "Playing now",
             GameHealth::Paused => "Paused",
             GameHealth::StorePaused => "Paused (store off)",
+            GameHealth::Trial => "Trying an older save",
         }
     }
 
@@ -623,6 +632,7 @@ impl GameHealth {
             GameHealth::Running => "A snapshot is taken when you close the game.",
             GameHealth::Paused => "Not being backed up.",
             GameHealth::StorePaused => "Its store is turned off in Settings; not backed up automatically.",
+            GameHealth::Trial => "An older save is in use temporarily. Backups wait until you revert or keep it.",
         }
     }
 }
@@ -655,6 +665,9 @@ pub struct HealthInputs<'a> {
 
 pub fn game_health(game: &GameEntry, inputs: HealthInputs<'_>) -> GameHealth {
     let HealthInputs { process, store, live } = inputs;
+    if game.trial.is_some() {
+        return GameHealth::Trial;
+    }
     if game.sync_state.conflict.is_some() {
         return GameHealth::Conflict;
     }
@@ -734,6 +747,10 @@ fn reconcile_cross_provider_inner(
     paused_stores: &BTreeSet<Provider>,
     before_overwrite: &mut dyn FnMut(&GameEntry),
 ) -> Result<Option<String>> {
+    // A copy that is being tried temporarily must not hand its files to the other stores.
+    if games.iter().any(|g| g.game_slug == game_slug && g.sync_across_providers && g.trial.is_some()) {
+        return Ok(None);
+    }
     let linked_indices = gather_linked_indices(games, game_slug, paused_stores);
     if linked_indices.len() < 2 {
         return Ok(None);
@@ -1649,7 +1666,7 @@ fn root_filter(config: &AppConfig, game: &GameEntry, root: &SaveRoot) -> PathFil
 
 /// Makes `root.path` equal to the copy in `src_dir`: restores / reassembles every file and
 /// removes live files (inside the root's scope) that the copy does not have.
-fn restore_root_from(config: &AppConfig, game: &GameEntry, root: &SaveRoot, src_dir: &Path) -> Result<usize> {
+pub(crate) fn restore_root_from(config: &AppConfig, game: &GameEntry, root: &SaveRoot, src_dir: &Path) -> Result<usize> {
     let restored = restore_root_files_from(config, game, root, src_dir)?;
     // Restoring the folder that stages a game's registry keys is only half of it: the keys
     // have to go back into the registry as well.
@@ -2223,6 +2240,12 @@ impl<'a> SyncPass<'a> {
             config.games[idx].last_sync_status = Some("Waiting: not located on this PC yet".to_string());
             return Some(SkipReason::NotLocatedHere);
         }
+        if let Some(trial) = &game.trial {
+            let status = format!("Trial: using {} (reverts {})", trial.source_label, trial.revert.display_name());
+            self.say(LogLevel::Info, &format!("{tag}: {}.", SkipReason::TrialActive));
+            config.games[idx].last_sync_status = Some(status);
+            return Some(SkipReason::TrialActive);
+        }
         let store_off = config.store_state(game.provider) == StoreState::Off;
         if store_off && self.opts.store_pause == StorePause::Respect {
             let reason = SkipReason::StoreTurnedOff(game.provider);
@@ -2660,7 +2683,7 @@ pub struct RestorePreview {
 
 /// Extracts the files of `profile_id` as they were at `commit` into a temporary folder,
 /// one sub-folder per root id.
-fn extract_profile_at(
+pub(crate) fn extract_profile_at(
     config: &AppConfig,
     game: &GameEntry,
     profile_id: &str,
@@ -2757,6 +2780,7 @@ pub fn rollback_game_to_commit(
         .position(|g| g.id == game_id)
         .with_context(|| format!("Game '{game_id}' not found"))?;
     let target_game = config.games[idx].clone();
+    crate::trial::ensure_not_in_trial(&target_game)?;
     if target_game.is_placeholder() {
         bail!("{} has no save folder on this PC yet.", target_game.name);
     }
@@ -2903,6 +2927,7 @@ pub fn remove_game_entry(
         .iter()
         .position(|g| g.id == game_id)
         .with_context(|| format!("Game '{game_id}' not found"))?;
+    crate::trial::ensure_not_in_trial(&config.games[idx])?;
     let removed_game = config.games.remove(idx);
     let subpath = repo_subpath_for_game(&removed_game, config.repo_layout());
 
@@ -2980,6 +3005,374 @@ pub fn remove_game_entry(
         committed_sha,
         pushed_to_remote,
         push_error,
+    })
+}
+
+// ---- Full deletion of snapshots and game backups --------------------------------------
+
+fn fetch_for_history_rewrite(config: &AppConfig, remote: RemoteMode) -> Result<bool> {
+    let repo = &config.local_repo_path;
+    let remote_ready = remote.uses_remote() && config.remote_configured() && has_origin_remote(repo);
+    if remote_ready && fetch_remote(repo, &config.auth)? {
+        let integrated = integrate_remote(repo, &config.machine_name)?;
+        if !integrated.conflicts.is_empty() {
+            bail!(
+                "Some games have different new saves here and in the cloud. Choose which to keep for those first, then try again."
+            );
+        }
+    }
+    Ok(remote_ready)
+}
+
+fn lookup_remapped(map: &std::collections::HashMap<String, String>, old: &str) -> Option<String> {
+    map.iter()
+        .find(|(from, _)| {
+            !from.is_empty()
+                && !old.is_empty()
+                && (from.starts_with(old) || old.starts_with(from.as_str()))
+        })
+        .map(|(_, to)| to.clone())
+}
+
+fn remap_after_rewrite(
+    config: &mut AppConfig,
+    report: &HistoryRewriteReport,
+    drop_label: impl Fn(&SaveStateLabel) -> bool,
+) {
+    config.save_state_labels.retain_mut(|label| {
+        if drop_label(label) {
+            return false;
+        }
+        match lookup_remapped(&report.emitted_remap, &label.commit_hash) {
+            Some(new) => {
+                label.commit_hash = new;
+                true
+            }
+            None => false,
+        }
+    });
+    for game in &mut config.games {
+        if let Some(conflict) = game.sync_state.conflict.as_mut() {
+            match lookup_remapped(&report.parent_remap, &conflict.cloud_commit) {
+                Some(new) => conflict.cloud_commit = new,
+                None => game.sync_state.conflict = None,
+            }
+        }
+        if let Some(trial) = game.trial.as_mut()
+            && let Some(new) = lookup_remapped(&report.parent_remap, &trial.source_commit)
+        {
+            trial.source_commit = new;
+        }
+    }
+}
+
+/// Summary of permanently deleting one snapshot from history.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct DeleteSnapshotOutcome {
+    pub game_id: GameId,
+    pub profile_id: String,
+    pub deleted_commit: String,
+    pub remaining_snapshots: usize,
+    pub repository_bytes_before: u64,
+    pub repository_bytes_after: u64,
+    /// `None` when no cloud copy is configured.
+    pub uploaded: Option<bool>,
+    pub upload_error: Option<String>,
+}
+
+/// Permanently removes a single snapshot (`commit_hash`) for `(game_id, profile_id)` from
+/// SaveVault's git history (and pushes the rewritten history when `remote` is enabled).
+///
+/// Local live save files in the game's save folder are never modified or deleted.
+pub fn delete_snapshot(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    profile_id: &str,
+    commit_hash: &Revision,
+    remote: RemoteMode,
+) -> Result<DeleteSnapshotOutcome> {
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == game_id)
+        .cloned()
+        .with_context(|| format!("Game '{game_id}' not found"))?;
+    crate::trial::ensure_not_in_trial(&game)?;
+    if !game.profile_ids().iter().any(|p| p == profile_id) {
+        bail!("Profile '{profile_id}' not found for {}.", game.name);
+    }
+
+    let repo = config.local_repo_path.clone();
+    if !repo.join(".git").exists() {
+        bail!("No snapshots exist yet for {}.", game.name);
+    }
+    let remote_ready = fetch_for_history_rewrite(config, remote)?;
+    if head_commit(&repo).is_none() {
+        bail!("No snapshots exist yet for {}.", game.name);
+    }
+
+    let full_hash = resolve_commit(&repo, commit_hash.as_str())
+        .with_context(|| format!("Snapshot '{}' does not exist in this repository.", commit_hash.as_str()))?;
+
+    let layout = config.repo_layout();
+    let subpath = repo_subpath_for_game(&game, layout);
+    let scope = HistoryScope::Profile {
+        game_dir: subpath.clone(),
+        profile_id: profile_id.to_string(),
+    };
+    let bytes_before = dir_size(&repo.join(".git"));
+    let report = delete_snapshot_from_history(&repo, &full_hash, &scope, &config.machine_name)?;
+
+    remap_after_rewrite(config, &report, |l| {
+        l.game_id == game_id
+            && !l.commit_hash.is_empty()
+            && (l.commit_hash.starts_with(&full_hash) || full_hash.starts_with(&l.commit_hash))
+    });
+
+    let tree = current_tree(&repo);
+    let target_specs = profile_pathspecs(&game, layout, profile_id);
+    let remaining_snapshots = list_commits_for_paths(&repo, &target_specs, 100_000)?.len();
+
+    for i in 0..config.games.len() {
+        let g = &config.games[i];
+        if repo_subpath_for_game(g, layout) != subpath || g.active_profile != profile_id {
+            continue;
+        }
+        let specs = profile_pathspecs(g, layout, profile_id);
+        let newest = list_commits_for_paths(&repo, &specs, 1)?.into_iter().next();
+        match newest {
+            None => {
+                let g_mut = &mut config.games[i];
+                g_mut.sync_state.live_fingerprint = None;
+                g_mut.sync_state.mirror_digest = None;
+                g_mut.last_synced_at = None;
+                g_mut.active_save_label = None;
+                g_mut.last_sync_status = Some("Snapshot deleted (no snapshots left)".to_string());
+            }
+            Some(latest) => {
+                let new_label = label_for_commit(
+                    config,
+                    &g.id,
+                    &Revision::new(&latest.commit_hash),
+                    Some(&latest.message),
+                );
+                let (new_digest, _) = mirror_digest(&tree, config, g, &g.active_profile);
+                let matches_live = !g.is_placeholder() && live_matches_mirror(config, g, &tree);
+                let new_live_fp = if matches_live {
+                    Some(live_state(config, g).fingerprint)
+                } else {
+                    // Mark live saves as differing from the new (older) mirror so the next sync
+                    // preserves live saves instead of rolling them back.
+                    Some(String::new())
+                };
+                let g_mut = &mut config.games[i];
+                g_mut.active_save_label = new_label;
+                if g_mut.sync_state.mirror_digest.as_deref() != Some(new_digest.as_str()) {
+                    g_mut.sync_state.mirror_digest = Some(new_digest);
+                    g_mut.sync_state.live_fingerprint = new_live_fp;
+                    g_mut.last_sync_status = Some("Latest snapshot deleted".to_string());
+                }
+            }
+        }
+    }
+
+    write_repo_metadata_manifest(config)?;
+    let short = &full_hash[..full_hash.len().min(7)];
+    commit_all_if_changed(
+        &repo,
+        &with_machine(
+            config,
+            &format!("Update catalog after deleting snapshot {short} for {}", game.name),
+        ),
+    )?;
+
+    let (uploaded, upload_error) = if remote_ready {
+        match push_to_remote(&repo, &config.auth) {
+            Ok(()) => (Some(true), None),
+            Err(err) => (Some(false), Some(format!("{err:#}"))),
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(DeleteSnapshotOutcome {
+        game_id: game_id.clone(),
+        profile_id: profile_id.to_string(),
+        deleted_commit: full_hash,
+        remaining_snapshots,
+        repository_bytes_before: bytes_before,
+        repository_bytes_after: dir_size(&repo.join(".git")),
+        uploaded,
+        upload_error,
+    })
+}
+
+/// Whether a purged game remains tracked in configuration or is removed too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameTracking {
+    /// Keep the game in `config.games` so the user can start fresh backups later.
+    KeepTracked,
+    /// Also stop tracking the game and add it to `ignored_game_ids`.
+    RemoveGame,
+}
+
+/// Summary of purging all SaveVault backups for a game.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PurgeGameOutcome {
+    pub game_id: GameId,
+    pub game_name: String,
+    pub repo_subpath: PathBuf,
+    pub purged_from_git: bool,
+    pub safety_backups_deleted: usize,
+    pub trials_deleted: usize,
+    pub registry_staging_deleted: bool,
+    pub removed_from_config: bool,
+    pub repository_bytes_before: u64,
+    pub repository_bytes_after: u64,
+    /// `None` when no cloud copy is configured.
+    pub uploaded: Option<bool>,
+    pub upload_error: Option<String>,
+}
+
+/// Permanently deletes all SaveVault backups for `game_id`: its entire git history (all
+/// profiles and roots), all safety backup zips, all finished trials, and any local registry
+/// staging folder, pushing the rewritten history when `remote` is enabled.
+///
+/// Local live save files in `game.save_dir` / `extra_roots` and the real Windows / Wine
+/// registry are never modified or deleted.
+pub fn purge_game_backups(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    tracking: GameTracking,
+    remote: RemoteMode,
+) -> Result<PurgeGameOutcome> {
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == game_id)
+        .cloned()
+        .with_context(|| format!("Game '{game_id}' not found"))?;
+    crate::trial::ensure_not_in_trial(&game)?;
+
+    let layout = config.repo_layout();
+    let subpath = repo_subpath_for_game(&game, layout);
+    let shared: Vec<String> = config
+        .games
+        .iter()
+        .filter(|g| g.id != game_id && repo_subpath_for_game(g, layout) == subpath)
+        .map(|g| format!("{} ({})", g.name, g.id))
+        .collect();
+    if !shared.is_empty() {
+        bail!(
+            "Cannot delete all backups of {} because its repository folder ({}) is shared with: {}. Enable \"Make a separate folder in the repo per provider\" in Settings or remove the shared game first.",
+            game.name,
+            subpath.display(),
+            shared.join(", ")
+        );
+    }
+
+    let repo = config.local_repo_path.clone();
+    let has_git = repo.join(".git").exists();
+    let remote_ready = if has_git {
+        fetch_for_history_rewrite(config, remote)?
+    } else {
+        false
+    };
+    let bytes_before = if has_git { dir_size(&repo.join(".git")) } else { 0 };
+    let mut purged_from_git = false;
+
+    if has_git && head_commit(&repo).is_some() {
+        let scope = HistoryScope::Subtree(subpath.clone());
+        if let Some(report) = purge_path_from_history(&repo, &scope, &config.machine_name)? {
+            purged_from_git = true;
+            remap_after_rewrite(config, &report, |l| l.game_id == game_id);
+        } else {
+            config.save_state_labels.retain(|l| l.game_id != game_id);
+        }
+    } else {
+        config.save_state_labels.retain(|l| l.game_id != game_id);
+    }
+
+    let repo_game_dir = repo.join(&subpath);
+    if repo_game_dir.exists() {
+        fs::remove_dir_all(&repo_game_dir).with_context(|| {
+            format!(
+                "Failed to remove backup folder {} from git repository",
+                repo_game_dir.display()
+            )
+        })?;
+        if config.separate_folder_per_provider
+            && let Some(parent) = repo_game_dir.parent()
+            && parent != repo
+            && fs::read_dir(parent).map(|mut it| it.next().is_none()).unwrap_or(false)
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+
+    let safety_backups_deleted = delete_all_safety_backups(config, &game)?;
+    let trials_deleted = crate::trial::delete_all_trials_for_game(config, game_id)?;
+    let registry_staging_deleted = if !game.registry_keys.is_empty() {
+        crate::registry::delete_staging_dir(&game)?
+    } else {
+        false
+    };
+
+    let removed_from_config = match tracking {
+        GameTracking::RemoveGame => {
+            config.games.retain(|g| g.id != game_id);
+            if !config.ignored_game_ids.contains(game_id) {
+                config.ignored_game_ids.push(game_id.clone());
+            }
+            true
+        }
+        GameTracking::KeepTracked => {
+            if let Some(g) = config.games.iter_mut().find(|g| g.id == game_id) {
+                g.profiles.clear();
+                g.active_profile.clear();
+                g.main_profile_name = None;
+                g.sync_state = crate::models::GameSyncState::default();
+                g.last_synced_at = None;
+                g.active_save_label = None;
+                g.last_sync_status = Some("All backups deleted".to_string());
+            }
+            false
+        }
+    };
+
+    if has_git && (purged_from_git || repo.join(REPO_METADATA_FILE).exists()) {
+        write_repo_metadata_manifest(config)?;
+        let msg = format!(
+            "Update catalog after purging {}/{}",
+            game.provider.slug(),
+            game.game_slug
+        );
+        commit_all_if_changed(&repo, &with_machine(config, &msg))?;
+    }
+
+    let (uploaded, upload_error) = if remote_ready && head_commit(&repo).is_some() {
+        match push_to_remote(&repo, &config.auth) {
+            Ok(()) => (Some(true), None),
+            Err(err) => (Some(false), Some(format!("{err:#}"))),
+        }
+    } else {
+        (None, None)
+    };
+
+    let bytes_after = if has_git { dir_size(&repo.join(".git")) } else { 0 };
+    Ok(PurgeGameOutcome {
+        game_id: game.id,
+        game_name: game.name,
+        repo_subpath: subpath,
+        purged_from_git,
+        safety_backups_deleted,
+        trials_deleted,
+        registry_staging_deleted,
+        removed_from_config,
+        repository_bytes_before: bytes_before,
+        repository_bytes_after: bytes_after,
+        uploaded,
+        upload_error,
     })
 }
 

@@ -26,6 +26,18 @@ pub fn staging_dir(game: &GameEntry) -> PathBuf {
     staging_dir_in(&default_data_dir(), game)
 }
 
+/// Deletes SaveVault's local registry export staging folder for `game` (never touches the
+/// actual Windows / Wine registry). Returns `true` if a staging folder existed and was removed.
+pub fn delete_staging_dir(game: &GameEntry) -> Result<bool> {
+    let dir = staging_dir(game);
+    if !dir.exists() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(&dir)
+        .with_context(|| format!("Failed to remove registry staging {}", dir.display()))?;
+    Ok(true)
+}
+
 fn staging_dir_in(data_dir: &Path, game: &GameEntry) -> PathBuf {
     data_dir
         .join("registry")

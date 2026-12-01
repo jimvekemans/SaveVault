@@ -65,6 +65,7 @@ fn needs_attention(outcome: &SyncOutcome) -> bool {
 pub(super) fn run_sync(selection: Selection<'_>, output: Output) -> Result<Exit> {
     let _lock = job_lock()?;
     let (config_path, mut config) = load()?;
+    super::trial::settle(&config_path, &mut config);
     let ids = gather_game_ids(&config, selection, output)?;
     if ids.is_empty() {
         match output {
@@ -199,6 +200,7 @@ pub(super) fn run_wrap(args: &[String], output: Output) -> Result<Exit> {
         wait_for_game_exit(config, id, Duration::from_secs(20));
     }
 
+    super::trial::after_wrapped_game(needle);
     let after = sync_for_wrap(needle, "after play", RunningGames::Include);
     let attention = before.is_none()
         || after.is_none()

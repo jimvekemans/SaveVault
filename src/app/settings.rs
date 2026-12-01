@@ -33,13 +33,13 @@ fn render_github_username_row(
     let username_missing = missing_flag && github_username.trim().is_empty();
     sign_in_field_frame(pal, section_highlighted, username_missing).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("GitHub Username:");
             let reserve = if username_missing { 95.0 } else { 0.0 };
             if ui
                 .add(
                     egui::TextEdit::singleline(github_username)
-                        .desired_width((ui.available_width() - reserve).max(180.0)),
+                        .desired_width((ui.available_width() - reserve).max(180.0).min(ui.available_width())),
                 )
                 .changed()
             {
@@ -367,7 +367,7 @@ impl SaveGameManagerApp {
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.config.repo_name)
-                                    .desired_width((ui.available_width() - 380.0).max(220.0)),
+                                    .desired_width((ui.available_width() - 380.0).max(220.0).min(ui.available_width())),
                             )
                             .changed()
                         {
@@ -380,13 +380,13 @@ impl SaveGameManagerApp {
                             "https://github.com/new",
                         );
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Local repository clone path:");
                         let mut repo_str = self.config.local_repo_path.display().to_string();
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut repo_str)
-                                    .desired_width((ui.available_width() - 95.0).max(200.0)),
+                                    .desired_width((ui.available_width() - 95.0).max(200.0).min(ui.available_width())),
                             )
                             .changed()
                         {
@@ -410,7 +410,7 @@ impl SaveGameManagerApp {
                         changed = true;
                     }
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Check all games for changes:");
                         egui::ComboBox::from_id_salt("global_sync_rate_combo")
                             .selected_text(self.config.global_sync_rate.display_label())
@@ -468,7 +468,7 @@ impl SaveGameManagerApp {
                     {
                         changed = true;
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Warning & split threshold (MB):");
                         if ui
                             .add(
@@ -566,13 +566,13 @@ impl SaveGameManagerApp {
                         .color(pal.text_3),
                     );
                     let mut custom = self.config.custom_remote_url.clone().unwrap_or_default();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Custom remote (instead of GitHub):");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut custom)
                                     .hint_text("git URL or folder, e.g. /mnt/nas/saves.git")
-                                    .desired_width(ui.available_width().max(260.0)),
+                                    .desired_width(ui.available_width()),
                             )
                             .changed()
                         {
@@ -591,7 +591,7 @@ impl SaveGameManagerApp {
                     };
                     let prev_choice = choice;
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.radio_value(
                             &mut choice,
                             AuthKindChoice::ExistingSshKey,
@@ -676,12 +676,12 @@ impl SaveGameManagerApp {
                                 .color(pal.text_3),
                             );
                         } else {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let mut preview = pub_preview.to_string();
                                 ui.add(
                                     egui::TextEdit::multiline(&mut preview)
                                         .desired_rows(2)
-                                        .desired_width((ui.available_width() - 140.0).max(240.0)),
+                                        .desired_width((ui.available_width() - 140.0).max(240.0).min(ui.available_width())),
                                 );
                                 if ui.button("Copy Public Key").clicked() {
                                     ui.ctx().copy_text(pub_preview.to_string());
@@ -745,7 +745,7 @@ impl SaveGameManagerApp {
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut p)
-                                                .desired_width((ui.available_width() - reserve).max(180.0)),
+                                                .desired_width((ui.available_width() - reserve).max(180.0).min(ui.available_width())),
                                         )
                                         .changed()
                                     {
@@ -784,13 +784,13 @@ impl SaveGameManagerApp {
                                         .color(pal.text_3),
                                     );
                                     let mut pat_buf = pat_for_api.as_ref().map(|pat| pat.expose().to_string()).unwrap_or_default();
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label("Optional PAT:");
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(&mut pat_buf)
                                                     .password(true)
-                                                    .desired_width(ui.available_width().max(200.0)),
+                                                    .desired_width(ui.available_width()),
                                             )
                                             .changed()
                                         {
@@ -833,13 +833,13 @@ impl SaveGameManagerApp {
                                 ui,
                                 |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label("New Private Key Path:");
                                         let mut p = private_key_path.display().to_string();
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(&mut p)
-                                                    .desired_width((ui.available_width() - 150.0).max(180.0)),
+                                                    .desired_width((ui.available_width() - 150.0).max(180.0).min(ui.available_width())),
                                             )
                                             .changed()
                                         {
@@ -859,13 +859,13 @@ impl SaveGameManagerApp {
                                             refresh_ssh = true;
                                         }
                                     });
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label("Passphrase (optional):");
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(passphrase.expose_mut())
                                                     .password(true)
-                                                    .desired_width(ui.available_width().max(180.0)),
+                                                    .desired_width(ui.available_width()),
                                             )
                                             .changed()
                                         {
@@ -873,13 +873,13 @@ impl SaveGameManagerApp {
                                         }
                                     });
                                     let mut pat_buf = pat_for_api.as_ref().map(|pat| pat.expose().to_string()).unwrap_or_default();
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label("Optional PAT (to upload key & create repo):");
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(&mut pat_buf)
                                                     .password(true)
-                                                    .desired_width(ui.available_width().max(180.0)),
+                                                    .desired_width(ui.available_width()),
                                             )
                                             .changed()
                                         {
@@ -978,7 +978,7 @@ impl SaveGameManagerApp {
                                         .add(
                                             egui::TextEdit::singleline(token.expose_mut())
                                                 .password(true)
-                                                .desired_width((ui.available_width() - reserve).max(180.0)),
+                                                .desired_width((ui.available_width() - reserve).max(180.0).min(ui.available_width())),
                                         )
                                         .changed()
                                     {
@@ -1101,12 +1101,12 @@ impl SaveGameManagerApp {
                 .color(pal.text_3),
             );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("RetroArch binary / command:");
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.config.retroarch_binary)
-                            .desired_width((ui.available_width() - 120.0).max(180.0)),
+                            .desired_width((ui.available_width() - 120.0).max(180.0).min(ui.available_width())),
                     )
                     .changed()
                 {
@@ -1205,12 +1205,12 @@ impl SaveGameManagerApp {
         glass_frame_1(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong("Automatic protection");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("This PC is called:");
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.config.machine_name)
-                            .desired_width((ui.available_width() * 0.45).max(220.0)),
+                            .desired_width((ui.available_width() * 0.45).max(220.0).min(ui.available_width())),
                     )
                     .on_hover_text("Shown next to snapshots so you can tell your computers apart")
                     .changed()
@@ -1227,7 +1227,7 @@ impl SaveGameManagerApp {
             {
                 *changed = true;
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .checkbox(
                         &mut self.config.safety_backups,
@@ -1246,7 +1246,7 @@ impl SaveGameManagerApp {
                 }
                 ui.label("per game");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("If two PCs both have new saves for a game:");
                 egui::ComboBox::from_id_salt("conflict_policy")
                     .selected_text(self.config.conflict_policy.display_name())
@@ -1376,7 +1376,7 @@ fn render_library_folders(
     platform: Platform,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Add Library Folder...").clicked()
             && let Some(dir) = rfd::FileDialog::new().pick_folder()
             && !library.library_paths.contains(&dir)
@@ -1392,7 +1392,7 @@ fn render_library_folders(
     });
     let mut remove_idx = None;
     for (idx, path) in library.library_paths.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let exists = path.exists();
             render_badge(
                 ui,
@@ -1402,7 +1402,10 @@ fn render_library_folders(
             );
             let mut path_str = path.display().to_string();
             if ui
-                .add(egui::TextEdit::singleline(&mut path_str).desired_width((ui.available_width() - 90.0).max(180.0)))
+                .add(
+                    egui::TextEdit::singleline(&mut path_str)
+                        .desired_width((ui.available_width() - 90.0).max(180.0).min(ui.available_width())),
+                )
                 .changed()
             {
                 *path = PathBuf::from(path_str);

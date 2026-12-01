@@ -151,10 +151,10 @@ impl SaveGameManagerApp {
                 egui::RichText::new("Source Repo (GitHub URL or local folder, leave blank to use current):")
                     .color(pal.text_3),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.reinstate_source)
-                        .desired_width((ui.available_width() - 165.0).max(160.0)),
+                        .desired_width((ui.available_width() - 165.0).max(160.0).min(ui.available_width())),
                 );
                 if ui.button("Browse Local Repo...").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -166,10 +166,10 @@ impl SaveGameManagerApp {
                 egui::RichText::new("Fallback local saves folder (when a game isn't installed yet):")
                     .color(pal.text_3),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.reinstate_fallback_dir)
-                        .desired_width((ui.available_width() - 95.0).max(160.0)),
+                        .desired_width((ui.available_width() - 95.0).max(160.0).min(ui.available_width())),
                 );
                 if ui.button("Browse...").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -219,11 +219,11 @@ impl SaveGameManagerApp {
             );
             ui.add_space(6.0);
             ui.small(egui::RichText::new("External Repo URL or Path:").color(pal.text_3));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.ext_repo_source)
                         .hint_text("https://github.com/user/saves.git or local folder")
-                        .desired_width((ui.available_width() - 315.0).max(140.0)),
+                        .desired_width((ui.available_width() - 315.0).max(140.0).min(ui.available_width())),
                 );
                 if ui.button("Browse Folder...").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -277,7 +277,7 @@ impl SaveGameManagerApp {
                     return;
                 }
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Discovered Game:");
                     let selected_summary = self
                         .import_state
@@ -288,7 +288,7 @@ impl SaveGameManagerApp {
                         .unwrap_or_else(|| "Select a game...".to_string());
 
                     egui::ComboBox::from_id_salt("ext_repo_game_select")
-                        .width((ui.available_width() - 125.0).max(180.0))
+                        .width((ui.available_width() - 125.0).max(180.0).min(ui.available_width()))
                         .selected_text(selected_summary)
                         .show_ui(ui, |ui| {
                             for g in &inspection.games {
@@ -329,7 +329,7 @@ impl SaveGameManagerApp {
                     .cloned()
                     .unwrap_or_default();
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Save State / Commit:");
                     let current_commit_label = match &self.import_state.ext_selected_commit {
                         None => "Latest (HEAD)".to_string(),
@@ -347,7 +347,7 @@ impl SaveGameManagerApp {
                             .unwrap_or_else(|| hash.clone()),
                     };
                     egui::ComboBox::from_id_salt("ext_repo_commit_select")
-                        .width((ui.available_width() - 145.0).max(180.0))
+                        .width((ui.available_width() - 145.0).max(180.0).min(ui.available_width()))
                         .selected_text(current_commit_label)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -371,10 +371,10 @@ impl SaveGameManagerApp {
                         });
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Target Provider:");
                     egui::ComboBox::from_id_salt("ext_target_provider")
-                        .width(140.0)
+                        .width(140.0_f32.min(ui.available_width()))
                         .selected_text(self.import_state.ext_target_provider.display_name())
                         .show_ui(ui, |ui| {
                             for &p in Provider::all() {
@@ -389,15 +389,15 @@ impl SaveGameManagerApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.import_state.ext_custom_label)
                             .hint_text("Keep original or override...")
-                            .desired_width(ui.available_width().max(120.0)),
+                            .desired_width(ui.available_width()),
                     );
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Target Local Save Folder:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.import_state.ext_target_save_dir)
-                            .desired_width((ui.available_width() - 95.0).max(140.0)),
+                            .desired_width((ui.available_width() - 95.0).max(140.0).min(ui.available_width())),
                     );
                     if ui.button("Browse...").clicked()
                         && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -485,38 +485,40 @@ impl SaveGameManagerApp {
                             let resp = frame
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(&c.short_hash)
-                                                .monospace()
-                                                .strong()
-                                                .color(if selected {
-                                                    pal.accent_text
-                                                } else {
-                                                    pal.text_1
-                                                }),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(&c.timestamp)
-                                                .small()
-                                                .color(pal.text_3),
-                                        );
-                                        if let Some(lbl) = &c.label {
-                                            render_badge(ui, pal, lbl, BadgeStyle::Accent);
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.small(
-                                                    egui::RichText::new(format!(
-                                                        "{} file(s)",
-                                                        c.changed_files.len()
-                                                    ))
+                                    let file_count = c.changed_files.len();
+                                    split_header_row(
+                                        ui,
+                                        ("ext_commit_header", sel_id.as_str(), c.commit_hash.as_str()),
+                                        22.0,
+                                        300.0,
+                                        false,
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&c.short_hash)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(if selected {
+                                                        pal.accent_text
+                                                    } else {
+                                                        pal.text_1
+                                                    }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&c.timestamp)
+                                                    .small()
                                                     .color(pal.text_3),
-                                                );
-                                            },
-                                        );
-                                    });
+                                            );
+                                            if let Some(lbl) = &c.label {
+                                                render_badge(ui, pal, lbl, BadgeStyle::Accent);
+                                            }
+                                        },
+                                        |ui| {
+                                            ui.small(
+                                                egui::RichText::new(format!("{file_count} file(s)"))
+                                                    .color(pal.text_3),
+                                            );
+                                        },
+                                    );
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&c.message)
@@ -565,10 +567,10 @@ impl SaveGameManagerApp {
             ui.small(
                 egui::RichText::new("Downloaded Save File / Folder / Archive:").color(pal.text_3),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.online_source_path)
-                        .desired_width((ui.available_width() - 250.0).max(140.0)),
+                        .desired_width((ui.available_width() - 250.0).max(140.0).min(ui.available_width())),
                 );
                 if ui.button("Pick File / Archive...").clicked()
                     && let Some(file) = rfd::FileDialog::new().pick_file()
@@ -582,7 +584,7 @@ impl SaveGameManagerApp {
                 }
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Target Game:");
                 let existing_text = self
                     .import_state
@@ -593,7 +595,7 @@ impl SaveGameManagerApp {
                     .unwrap_or_else(|| "Create New Game Entry".to_string());
 
                 egui::ComboBox::from_id_salt("online_import_target_game")
-                    .width((ui.available_width() - 100.0).max(180.0))
+                    .width((ui.available_width() - 100.0).max(180.0).min(ui.available_width()))
                     .selected_text(existing_text)
                     .show_ui(ui, |ui| {
                         if ui
@@ -626,15 +628,15 @@ impl SaveGameManagerApp {
                     });
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Game Title:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.online_game_name)
-                        .desired_width((ui.available_width() - 220.0).max(140.0)),
+                        .desired_width((ui.available_width() - 220.0).max(140.0).min(ui.available_width())),
                 );
                 ui.label("Provider:");
                 egui::ComboBox::from_id_salt("online_import_provider")
-                    .width(ui.available_width().max(110.0))
+                    .width(ui.available_width().min(180.0))
                     .selected_text(self.import_state.online_provider.display_name())
                     .show_ui(ui, |ui| {
                         for &p in Provider::all() {
@@ -647,11 +649,11 @@ impl SaveGameManagerApp {
                     });
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Target Local Save Folder:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.online_target_save_dir)
-                        .desired_width((ui.available_width() - 95.0).max(140.0)),
+                        .desired_width((ui.available_width() - 95.0).max(140.0).min(ui.available_width())),
                 );
                 if ui.button("Browse...").clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -664,7 +666,7 @@ impl SaveGameManagerApp {
                 ui.label("Save State Label:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.import_state.online_label)
-                        .desired_width((ui.available_width() * 0.4).max(140.0)),
+                        .desired_width((ui.available_width() * 0.4).max(140.0).min(ui.available_width())),
                 );
                 ui.checkbox(
                     &mut self.import_state.online_backup_existing,

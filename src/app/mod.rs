@@ -10,6 +10,7 @@ mod import;
 mod kbm_ui;
 mod logs;
 mod settings;
+mod trial_ui;
 
 use crate::models::GameId;
 use kbm_ui::{KbmRebindScope, KbmRebindState, render_kbm_profile_editor};
@@ -55,15 +56,17 @@ use crate::save_editor::{EditBackup,
     validate_save_content,
 };
 use crate::sync_engine::{
-    GameHealth, LiveState, RestorePreview, SyncOptions, SyncOutcome,
-    HealthInputs, ProcessState, SkipReason, StorePause, game_health, games_due_periodic, list_all_save_files, list_snapshots, live_state,
-    preview_restore, pull_cloud_catalog, remove_game_entry, SnapshotFolder,
-    repo_subpath_for_game, resolve_conflict_keep_local, resolve_conflict_use_cloud,
-    rollback_game_to_commit, set_save_state_label, sync_games,
+    GameHealth, GameTracking, LiveState, RestorePreview, SyncOptions, SyncOutcome,
+    HealthInputs, ProcessState, SkipReason, StorePause, delete_snapshot, game_health, games_due_periodic,
+    list_all_save_files, list_snapshots, live_state, preview_restore, pull_cloud_catalog,
+    purge_game_backups, remove_game_entry, SnapshotFolder, repo_subpath_for_game,
+    resolve_conflict_keep_local, resolve_conflict_use_cloud, rollback_game_to_commit,
+    set_save_state_label, sync_games,
 };
 use crate::theme::{
-    self, BadgeStyle, JizihubPalette, accent_button, glass_frame_1, glass_frame_2, glass_frame_3,
-    outline_orange_button, paint_ambient_backdrop, render_badge,
+    self, BadgeStyle, JizihubPalette, accent_button, danger_button, glass_frame_1, glass_frame_2,
+    glass_frame_3, horizontal_scroll_strip, outline_orange_button, paint_ambient_backdrop,
+    render_badge, split_header_row,
 };
 use crate::steam_accounts::{SteamAccountId, display_name_of, gather_steam_accounts};
 use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
@@ -254,6 +257,13 @@ enum Pending {
         since: SystemTime,
     },
     Scan,
+    /// A game in a temporary trial closed: record its changes, maybe revert.
+    Trial {
+        not_before: Instant,
+        game_id: GameId,
+    },
+    /// Finish trials that are already over (startup).
+    SettleTrials,
 }
 
 struct AddGameDraft {
@@ -289,6 +299,15 @@ struct RestoreDialog {
     commit: CommitInfo,
     preview: Option<RestorePreview>,
     mod_diff: ModDiff,
+}
+
+struct DeleteSnapshotDialog {
+    game_id: GameId,
+    profile_id: String,
+    profile_name: String,
+    commit: CommitInfo,
+    is_latest: bool,
+    is_only: bool,
 }
 
 struct ImportTabState {
@@ -348,6 +367,10 @@ pub struct SaveGameManagerApp {
     search: String,
     filter: GameFilter,
     selected_game_id: Option<GameId>,
+    games_list_open: bool,
+    games_layout_compact: Option<bool>,
+    editor_files_open: bool,
+    editor_layout_compact: Option<bool>,
     detail_tab: DetailTab,
     available_files_cache: Vec<String>,
     cached_files_for_game: Option<GameId>,
@@ -358,7 +381,13 @@ pub struct SaveGameManagerApp {
     editing_label_commit: Option<String>,
     editing_label_text: String,
     restore_dialog: Option<RestoreDialog>,
+    delete_snapshot_dialog: Option<DeleteSnapshotDialog>,
+    purge_game_dialog: Option<GameId>,
+    trial_dialog: Option<trial_ui::TrialDialog>,
+    trial_view: Option<trial_ui::TrialView>,
+    close: trial_ui::CloseState,
     pending_remove_game_id: Option<GameId>,
+    confirm_delete_safety: Option<PathBuf>,
     new_profile: NewProfileDraft,
     renaming_profile: Option<(String, String)>,
     profile_cache: Option<(GameId, Vec<ProfileSummary>)>,
@@ -600,6 +629,10 @@ impl SaveGameManagerApp {
             search: String::new(),
             filter: GameFilter::All,
             selected_game_id,
+            games_list_open: false,
+            games_layout_compact: None,
+            editor_files_open: false,
+            editor_layout_compact: None,
             detail_tab: DetailTab::Overview,
             available_files_cache: Vec::new(),
             cached_files_for_game: None,
@@ -610,7 +643,13 @@ impl SaveGameManagerApp {
             editing_label_commit: None,
             editing_label_text: String::new(),
             restore_dialog: None,
+            delete_snapshot_dialog: None,
+            purge_game_dialog: None,
+            trial_dialog: None,
+            trial_view: None,
+            close: trial_ui::CloseState::default(),
             pending_remove_game_id: None,
+            confirm_delete_safety: None,
             new_profile: NewProfileDraft::default(),
             renaming_profile: None,
             profile_cache: None,
@@ -721,6 +760,9 @@ impl SaveGameManagerApp {
 
         // Load (and if allowed refresh) the save location database, then look for games.
         app.start_db_load();
+        if app.config.games.iter().any(|g| g.trial.is_some()) {
+            app.pending.push(Pending::SettleTrials);
+        }
         if app.config.onboarding_done {
             app.pending.push(Pending::Scan);
             let due = app.startup_ids();
@@ -956,6 +998,7 @@ impl SaveGameManagerApp {
             self.kbm_rebind = None;
             self.editing_label_commit = None;
             self.renaming_profile = None;
+            self.confirm_delete_safety = None;
             self.exclude_buffer = None;
             self.sync_label_input.clear();
             self.refresh_selected_game_files();
@@ -1337,6 +1380,13 @@ impl SaveGameManagerApp {
                 preview,
                 mod_diff,
             } => {
+                if let Some(dialog) = self.trial_dialog.as_mut()
+                    && dialog.game_id == game_id
+                    && dialog.commit.commit_hash == commit
+                {
+                    dialog.preview = Some((*preview).clone());
+                    dialog.mod_diff = mod_diff.clone();
+                }
                 if let Some(dialog) = self.restore_dialog.as_mut()
                     && dialog.game_id == game_id
                     && dialog.commit.commit_hash == commit
@@ -1384,6 +1434,7 @@ impl SaveGameManagerApp {
                         let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
                         crate::retroarch::ensure_mkb_bridge_running(&reg_path, crate::retroarch::BridgeLifetime::EndsWithThisProcess);
                     }
+                    self.mark_trial_game_ran(&game_id);
                     self.running.insert(game_id);
                 }
                 WatchEvent::Session(SessionEvent::Ended { game_id, started_at }) => {
@@ -1394,6 +1445,17 @@ impl SaveGameManagerApp {
                     game.sync_state.last_played_at = Some(Utc::now());
                     let game = game.clone();
                     self.push_log(LogLevel::Info, "watch", format!("{} closed.", game.name));
+                    if game.trial.is_some() {
+                        // A game in a trial is never snapshotted; its changes are recorded and,
+                        // if asked, the saves from before the trial come back.
+                        if self.owns_background() {
+                            self.pending.push(Pending::Trial {
+                                not_before: Instant::now() + POST_SESSION_DELAY,
+                                game_id,
+                            });
+                        }
+                        continue;
+                    }
                     let unsure = game.is_placeholder()
                         || game.detection.as_ref().is_some_and(|d| {
                             d.source != DetectionSource::Manual && d.confidence < AUTO_ENABLE_CONFIDENCE
@@ -1434,13 +1496,18 @@ impl SaveGameManagerApp {
         }
         let now = Instant::now();
         let ready = self.pending.iter().position(|p| match p {
-            Pending::Sync { not_before, .. } | Pending::Learn { not_before, .. } => *not_before <= now,
+            Pending::Sync { not_before, .. }
+            | Pending::Learn { not_before, .. }
+            | Pending::Trial { not_before, .. } => *not_before <= now,
             Pending::Scan => self.db_checked,
+            Pending::SettleTrials => true,
         });
         match ready.map(|i| self.pending.remove(i)) {
             Some(Pending::Sync { ids, title, .. }) => self.start_sync(ids, None, title, SyncKind::Automatic),
             Some(Pending::Learn { game_id, since, .. }) => self.start_learn(game_id, since),
             Some(Pending::Scan) => self.start_scan(true),
+            Some(Pending::Trial { game_id, .. }) => self.begin_trial_game_closed(game_id),
+            Some(Pending::SettleTrials) => self.begin_settle_trials(),
             None => ctx.request_repaint_after(Duration::from_millis(500)),
         }
     }
@@ -1636,6 +1703,11 @@ impl SaveGameManagerApp {
             preview: None,
             mod_diff: ModDiff::default(),
         });
+        self.spawn_preview_job(game_id, hash);
+    }
+
+    /// Compares snapshot `hash` with the live files; the result fills whichever dialog asked.
+    fn spawn_preview_job(&mut self, game_id: GameId, hash: String) {
         self.run_job("Comparing snapshot", move |cfg, _| {
             let preview = preview_restore(cfg, &game_id, &Revision::new(&hash))?;
             let game = cfg.games.iter().find(|g| g.id == game_id);
@@ -1756,6 +1828,7 @@ impl SaveGameManagerApp {
                 .find(|g| g.id == game_id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Game not found"))?;
+            crate::trial::ensure_not_in_trial(&game)?;
             create_safety_backup(cfg, &game, "before undo")?;
             let n = restore_roots_zip(&zip, &game.active_roots())?;
             crate::registry::apply_to_registry(&game)?;
@@ -1809,6 +1882,62 @@ impl SaveGameManagerApp {
             };
             Ok(JobOutput {
                 is_error: outcome.push_error.is_some(),
+                message,
+                payload: JobPayload::Refresh,
+            })
+        });
+    }
+
+    fn start_delete_snapshot(&mut self, game_id: GameId, profile_id: String, commit_hash: String) {
+        let short = commit_hash[..commit_hash.len().min(7)].to_string();
+        let remote = self.config.remote_mode();
+        self.run_job(format!("Deleting snapshot {short}"), move |cfg, _| {
+            let outcome = delete_snapshot(cfg, &game_id, &profile_id, &Revision::new(&commit_hash), remote)?;
+            let cloud = match (outcome.uploaded, &outcome.upload_error) {
+                (Some(true), _) => " Cloud copy updated.".to_string(),
+                (Some(false), Some(err)) => format!(" Cloud upload failed ({err}); it will retry on next sync."),
+                _ => String::new(),
+            };
+            let message = format!(
+                "Deleted snapshot {short} ({} remain; repo {} -> {}). Your save files on disk were not touched.{cloud}",
+                outcome.remaining_snapshots,
+                human_bytes(outcome.repository_bytes_before),
+                human_bytes(outcome.repository_bytes_after),
+            );
+            Ok(JobOutput {
+                is_error: outcome.upload_error.is_some(),
+                message,
+                payload: JobPayload::Refresh,
+            })
+        });
+    }
+
+    fn start_purge_game(&mut self, game_id: GameId, tracking: GameTracking) {
+        self.pending_remove_game_id = None;
+        self.purge_game_dialog = None;
+        let remote = self.config.remote_mode();
+        self.run_job("Deleting all game backups", move |cfg, _| {
+            let outcome = purge_game_backups(cfg, &game_id, tracking, remote)?;
+            let cloud = match (outcome.uploaded, &outcome.upload_error) {
+                (Some(true), _) => " Cloud copy updated.".to_string(),
+                (Some(false), Some(err)) => format!(" Cloud upload failed ({err}); it will retry on next sync."),
+                _ => String::new(),
+            };
+            let removed_note = if outcome.removed_from_config {
+                " Game removed from tracking."
+            } else {
+                ""
+            };
+            let message = format!(
+                "Deleted all backups for '{}' ({} safety zip(s), {} trial log(s); repo {} -> {}).{removed_note} Your save files on disk were not touched.{cloud}",
+                outcome.game_name,
+                outcome.safety_backups_deleted,
+                outcome.trials_deleted,
+                human_bytes(outcome.repository_bytes_before),
+                human_bytes(outcome.repository_bytes_after),
+            );
+            Ok(JobOutput {
+                is_error: outcome.upload_error.is_some(),
                 message,
                 payload: JobPayload::Refresh,
             })
@@ -2072,41 +2201,11 @@ impl SaveGameManagerApp {
         self.desktop_theme_read = Instant::now();
     }
 
-    /// Width of the top bar's right-hand actions: "Back up everything", plus the job title and
-    /// spinner while a job runs.
-    fn top_bar_actions_width(&self, ui: &egui::Ui) -> f32 {
-        let text_width = |text: egui::RichText, style: egui::TextStyle| {
-            egui::WidgetText::from(text)
-                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
-                .size()
-                .x
-        };
-        let spacing = ui.spacing();
-        let button = text_width(egui::RichText::new("Back up everything").strong(), egui::TextStyle::Button)
-            + 2.0 * spacing.button_padding.x;
-        let busy = if self.busy {
-            text_width(egui::RichText::new(&self.busy_title).small(), egui::TextStyle::Small)
-                + spacing.interact_size.y
-                + 2.0 * spacing.item_spacing.x
-        } else {
-            0.0
-        };
-        button + busy + spacing.item_spacing.x
-    }
-
     /// The tab buttons in a strip that scrolls sideways (mouse wheel too) when it is wider than
     /// `width`. A tab chosen elsewhere (e.g. "Fix in Settings") is scrolled into view.
     fn render_tab_strip(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, width: f32) {
-        ui.scope(|ui| {
-            ui.style_mut().always_scroll_the_only_direction = true;
-            // A visible bar (not egui's hover-only one) shows that more tabs are off to the side.
-            ui.style_mut().spacing.scroll = egui::style::ScrollStyle { bar_width: 4.0, ..egui::style::ScrollStyle::solid() };
-            egui::ScrollArea::horizontal()
-                .id_salt("top_bar_tabs")
-                .max_width(width)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| self.render_tab_buttons(ui, pal));
-                });
+        horizontal_scroll_strip(ui, "top_bar_tabs", width, true, |ui| {
+            self.render_tab_buttons(ui, pal);
         });
     }
 
@@ -2147,23 +2246,33 @@ impl SaveGameManagerApp {
     }
 
     /// "Back up everything", and the running job's title and spinner (laid out right to left).
-    fn render_top_bar_actions(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        let protectable: Vec<GameId> = self
-            .config
-            .games
-            .iter()
-            .filter(|g| g.enabled && !g.is_placeholder())
-            .filter(|g| self.config.store_state(g.provider) == StoreState::On)
-            .map(|g| g.id.clone())
-            .collect();
-        if accent_button(ui, pal, !self.busy && !protectable.is_empty(), "Back up everything")
+    fn render_top_bar_actions(
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        busy: bool,
+        busy_title: &str,
+        can_backup: bool,
+        backup_clicked: &mut bool,
+    ) {
+        if accent_button(ui, pal, !busy && can_backup, "Back up everything")
             .on_hover_text("Snapshot every tracked game now (only what changed is stored)")
             .clicked()
         {
-            self.start_sync(protectable, None, "Back up everything".to_string(), SyncKind::Bulk);
+            *backup_clicked = true;
         }
-        if self.busy {
-            ui.label(egui::RichText::new(&self.busy_title).small().color(pal.accent_text));
+        if busy {
+            let text = egui::RichText::new(busy_title).small().color(pal.accent_text);
+            let galley_w = egui::WidgetText::from(text.clone())
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small)
+                .size()
+                .x;
+            let max_w = ui.available_width().clamp(0.0, 180.0);
+            if galley_w > max_w {
+                ui.add_sized([max_w, 18.0], egui::Label::new(text).truncate())
+                    .on_hover_text(busy_title);
+            } else {
+                ui.label(text);
+            }
             ui.spinner();
         }
     }
@@ -2171,71 +2280,127 @@ impl SaveGameManagerApp {
     fn render_top_bar(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         glass_frame_3(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let protectable: Vec<GameId> = self
+                .config
+                .games
+                .iter()
+                .filter(|g| g.enabled && !g.is_placeholder())
+                .filter(|g| self.config.store_state(g.provider) == StoreState::On)
+                .map(|g| g.id.clone())
+                .collect();
+            let busy = self.busy;
+            let busy_title = self.busy_title.clone();
+            let mut backup_clicked = false;
             ui.horizontal(|ui| {
                 paint_logo_mark(ui, pal);
                 ui.label(egui::RichText::new(APP_NAME).strong().size(16.0).color(pal.text_1));
                 ui.separator();
                 // The tabs scroll sideways when the window is narrow; the actions stay pinned
                 // to the top right.
-                let tabs_width = (ui.available_width() - self.top_bar_actions_width(ui)).max(0.0);
-                self.render_tab_strip(ui, pal, tabs_width);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.render_top_bar_actions(ui, pal);
-                });
+                egui::Sides::new().shrink_left().height(30.0).show(
+                    ui,
+                    |ui| {
+                        self.render_tab_strip(ui, pal, ui.available_width());
+                    },
+                    |ui| {
+                        Self::render_top_bar_actions(
+                            ui,
+                            pal,
+                            busy,
+                            &busy_title,
+                            !protectable.is_empty(),
+                            &mut backup_clicked,
+                        );
+                    },
+                );
             });
+            if backup_clicked {
+                self.start_sync(protectable, None, "Back up everything".to_string(), SyncKind::Bulk);
+            }
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.set_width(ui.available_width());
-                let (cloud_text, cloud_on) = if self.cloud_needs_sign_in {
-                    ("CLOUD: SIGN-IN NEEDED".to_string(), false)
-                } else if !self.config.remote_configured() {
-                    ("ON THIS PC ONLY".to_string(), false)
-                } else if !self.config.sync_enabled {
-                    ("CLOUD: PAUSED".to_string(), false)
-                } else if self.unpushed > 0 {
-                    (format!("CLOUD: {} TO UPLOAD", self.unpushed), true)
-                } else {
-                    ("CLOUD: IN SYNC".to_string(), true)
-                };
+            let (cloud_text, cloud_on) = if self.cloud_needs_sign_in {
+                ("CLOUD: SIGN-IN NEEDED".to_string(), false)
+            } else if !self.config.remote_configured() {
+                ("ON THIS PC ONLY".to_string(), false)
+            } else if !self.config.sync_enabled {
+                ("CLOUD: PAUSED".to_string(), false)
+            } else if self.unpushed > 0 {
+                (format!("CLOUD: {} TO UPLOAD", self.unpushed), true)
+            } else {
+                ("CLOUD: IN SYNC".to_string(), true)
+            };
+            let protected = self
+                .config
+                .games
+                .iter()
+                .filter(|g| matches!(self.health_of(g), GameHealth::Protected))
+                .count();
+            let enabled_count = self.config.games.iter().filter(|g| g.enabled).count();
+            let playing_count = self.running.len();
+            let cloud_needs_sign_in = self.cloud_needs_sign_in;
+            let mut open_cloud_settings = false;
+            let render_status_badges = |ui: &mut egui::Ui, open_cloud_settings: &mut bool| {
                 render_badge(
                     ui,
                     pal,
                     &cloud_text,
                     if cloud_on { BadgeStyle::Accent } else { BadgeStyle::Subtle },
                 );
-                if self.cloud_needs_sign_in
+                if cloud_needs_sign_in
                     && ui
                         .small_button("Fix in Settings")
                         .on_hover_text("Your snapshots have a cloud repository, but SaveVault has no working sign-in for it. Snapshots are kept on this PC until that is fixed.")
                         .clicked()
                 {
-                    self.active_tab = AppTab::Settings;
-                    self.settings_highlight = Some(SettingsHighlight::CloudSignIn);
-                    self.scroll_to_settings_highlight = true;
+                    *open_cloud_settings = true;
                 }
-                let protected = self
-                    .config
-                    .games
-                    .iter()
-                    .filter(|g| matches!(self.health_of(g), GameHealth::Protected))
-                    .count();
                 render_badge(
                     ui,
                     pal,
-                    &format!("{protected}/{} PROTECTED", self.config.games.iter().filter(|g| g.enabled).count()), BadgeStyle::Subtle);
-                if !self.running.is_empty() {
-                    render_badge(ui, pal, &format!("{} PLAYING", self.running.len()), BadgeStyle::Accent);
+                    &format!("{protected}/{enabled_count} PROTECTED"),
+                    BadgeStyle::Subtle,
+                );
+                if playing_count > 0 {
+                    render_badge(ui, pal, &format!("{playing_count} PLAYING"), BadgeStyle::Accent);
                 }
-                let status_color = if self.is_error_status { pal.error_fg } else { pal.ok_fg };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            };
+
+            let status_color = if self.is_error_status { pal.error_fg } else { pal.ok_fg };
+            let row_w = ui.available_width();
+            if row_w >= 500.0 {
+                ui.horizontal(|ui| {
+                    ui.set_width(row_w);
+                    let max_badges_w = (row_w - 170.0).max(120.0);
+                    horizontal_scroll_strip(ui, "top_bar_status_badges", max_badges_w, true, |ui| {
+                        render_status_badges(ui, &mut open_cloud_settings);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&self.status_message).small().color(status_color))
+                                .truncate(),
+                        )
+                        .on_hover_text(&self.status_message);
+                    });
+                });
+            } else {
+                horizontal_scroll_strip(ui, "top_bar_status_badges", row_w, true, |ui| {
+                    render_status_badges(ui, &mut open_cloud_settings);
+                });
+                ui.horizontal(|ui| {
+                    ui.set_width(row_w);
                     ui.add(
                         egui::Label::new(egui::RichText::new(&self.status_message).small().color(status_color))
                             .truncate(),
                     )
                     .on_hover_text(&self.status_message);
                 });
-            });
+            }
+            if open_cloud_settings {
+                self.active_tab = AppTab::Settings;
+                self.settings_highlight = Some(SettingsHighlight::CloudSignIn);
+                self.scroll_to_settings_highlight = true;
+            }
         });
     }
 
@@ -2277,20 +2442,36 @@ impl SaveGameManagerApp {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        pal.warn_fg,
-                        format!("Files that need a look ({})", self.warnings.len()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut dismiss_warnings = false;
+                let mut open_settings = false;
+                let warn_count = self.warnings.len();
+                split_header_row(
+                    ui,
+                    "warnings_banner_header",
+                    28.0,
+                    420.0,
+                    true,
+                    |ui| {
+                        ui.colored_label(
+                            pal.warn_fg,
+                            format!("Files that need a look ({warn_count})"),
+                        );
+                    },
+                    |ui| {
                         if ui.button("Dismiss").clicked() {
-                            self.warnings.clear();
+                            dismiss_warnings = true;
                         }
                         if ui.button("Splitting settings").clicked() {
-                            self.active_tab = AppTab::Settings;
+                            open_settings = true;
                         }
-                    });
-                });
+                    },
+                );
+                if dismiss_warnings {
+                    self.warnings.clear();
+                }
+                if open_settings {
+                    self.active_tab = AppTab::Settings;
+                }
                 for w in &self.warnings {
                     ui.label(
                         egui::RichText::new(format!(
@@ -2315,13 +2496,20 @@ impl SaveGameManagerApp {
             return;
         };
         let subpath = repo_subpath_for_game(&game, self.config.repo_layout());
+        let in_trial = game.trial.is_some();
 
-        let mut action: Option<Option<SnapshotFolder>> = None;
+        enum RemoveChoice {
+            KeepBackups,
+            PurgeAll,
+            Cancel,
+        }
+        let mut choice: Option<RemoveChoice> = None;
         egui::Window::new("Remove Game")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                ui.set_max_width(520.0);
                 ui.strong(format!("Stop tracking {}?", game.name));
                 ui.add_space(6.0);
                 ui.label("Your save files on disk are never deleted by this.");
@@ -2331,23 +2519,228 @@ impl SaveGameManagerApp {
                         .small()
                         .color(pal.text_3),
                 );
+                ui.add_space(4.0);
+                ui.small(
+                    egui::RichText::new(
+                        "Deleting all backups permanently erases this game's full git history (all profiles), safety backup zips, and trial logs locally and in the cloud.",
+                    )
+                    .color(pal.warn_fg),
+                );
+                if in_trial {
+                    ui.colored_label(pal.warn_fg, "End the active temporary trial first before deleting backups.");
+                }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if outline_orange_button(ui, pal, !self.busy, "Stop tracking, keep snapshots").clicked() {
-                        action = Some(Some(SnapshotFolder::Keep));
+                    if outline_orange_button(ui, pal, !self.busy, "Stop tracking, keep backups").clicked() {
+                        choice = Some(RemoveChoice::KeepBackups);
                     }
-                    if accent_button(ui, pal, !self.busy, "Stop tracking and delete snapshots").clicked() {
-                        action = Some(Some(SnapshotFolder::Delete));
+                    if danger_button(
+                        ui,
+                        pal,
+                        !self.busy && !in_trial,
+                        "Stop tracking & delete all backups",
+                    )
+                    .clicked()
+                    {
+                        choice = Some(RemoveChoice::PurgeAll);
                     }
                     if ui.button("Cancel").clicked() {
-                        action = Some(None);
+                        choice = Some(RemoveChoice::Cancel);
                     }
                 });
             });
 
-        match action {
-            Some(Some(snapshot_folder)) => self.confirm_remove_game(target_id, snapshot_folder),
-            Some(None) => self.pending_remove_game_id = None,
+        match choice {
+            Some(RemoveChoice::KeepBackups) => self.confirm_remove_game(target_id, SnapshotFolder::Keep),
+            Some(RemoveChoice::PurgeAll) => self.start_purge_game(target_id, GameTracking::RemoveGame),
+            Some(RemoveChoice::Cancel) => self.pending_remove_game_id = None,
+            None => {}
+        }
+    }
+
+    fn render_delete_snapshot_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+        let Some(dialog) = self.delete_snapshot_dialog.as_ref() else {
+            return;
+        };
+        let game_name = self
+            .config
+            .games
+            .iter()
+            .find(|g| g.id == dialog.game_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let in_trial = self
+            .config
+            .games
+            .iter()
+            .find(|g| g.id == dialog.game_id)
+            .is_some_and(|g| g.trial.is_some());
+        let mut confirm = false;
+        let mut cancel = false;
+
+        egui::Window::new("Delete snapshot permanently")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.strong(format!("Delete this snapshot of {game_name}?"));
+                ui.small(
+                    egui::RichText::new(format!("Profile: {} · {}", dialog.profile_name, dialog.commit.short_hash))
+                        .color(pal.text_3),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({})",
+                            dialog.commit.timestamp,
+                            relative_time(dialog.commit.unix_time)
+                        ))
+                        .color(pal.text_2),
+                    );
+                    if let Some(lbl) = &dialog.commit.label {
+                        render_badge(ui, pal, lbl, BadgeStyle::Accent);
+                    }
+                    if let Some(m) = &dialog.commit.machine {
+                        render_badge(ui, pal, m, BadgeStyle::Subtle);
+                    }
+                });
+                ui.add_space(6.0);
+                if dialog.is_only {
+                    ui.colored_label(
+                        pal.warn_fg,
+                        "This is the only snapshot for this profile. Deleting it leaves no backups until you take a new snapshot.",
+                    );
+                } else if dialog.is_latest {
+                    ui.colored_label(
+                        pal.warn_fg,
+                        "This is the latest snapshot. Your live save files on disk will stay intact and show as \"New progress\".",
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "This snapshot will be permanently purged from SaveVault history (and from the cloud if enabled) and cannot be undone.",
+                    )
+                    .color(pal.warn_fg),
+                );
+                ui.small(
+                    egui::RichText::new("Your live save files on disk are never touched.")
+                        .color(pal.text_3),
+                );
+                if in_trial {
+                    ui.colored_label(pal.warn_fg, "End the active temporary trial first.");
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if danger_button(ui, pal, !self.busy && !in_trial, "Delete permanently").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirm {
+            if let Some(d) = self.delete_snapshot_dialog.take() {
+                self.start_delete_snapshot(d.game_id, d.profile_id, d.commit.commit_hash);
+            }
+        } else if cancel {
+            self.delete_snapshot_dialog = None;
+        }
+    }
+
+    fn render_purge_game_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+        let Some(target_id) = self.purge_game_dialog.clone() else {
+            return;
+        };
+        let Some(game) = self.config.games.iter().find(|g| g.id == target_id).cloned() else {
+            self.purge_game_dialog = None;
+            return;
+        };
+        let subpath = repo_subpath_for_game(&game, self.config.repo_layout());
+        let safety_count = list_safety_backups(&self.config, &game).len();
+        let trial_count = game.trial_history.len();
+        let in_trial = game.trial.is_some();
+
+        enum PurgeChoice {
+            KeepTracked,
+            RemoveGame,
+            Cancel,
+        }
+        let mut choice: Option<PurgeChoice> = None;
+
+        egui::Window::new("Delete all backups for game")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(540.0);
+                ui.strong(format!(
+                    "Permanently delete all SaveVault backups for {} ({})?",
+                    game.name,
+                    game.provider.display_name()
+                ));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Repository folder: {} · {} safety backup zip(s) · {} trial log(s)",
+                        subpath.display(),
+                        safety_count,
+                        trial_count
+                    ))
+                    .monospace()
+                    .small()
+                    .color(pal.text_3),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "This permanently erases every snapshot and the full git history across all profiles, all safety backup zips, and all trial logs — locally and in the cloud if enabled. It cannot be undone.",
+                    )
+                    .color(pal.warn_fg),
+                );
+                ui.small(
+                    egui::RichText::new(
+                        "Your live save files in the game's save folder on disk are never modified or deleted.",
+                    )
+                    .color(pal.text_3),
+                );
+                if in_trial {
+                    ui.colored_label(pal.warn_fg, "End the active temporary trial before deleting backups.");
+                }
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if outline_orange_button(
+                        ui,
+                        pal,
+                        !self.busy && !in_trial,
+                        "Delete all backups, keep tracking",
+                    )
+                    .clicked()
+                    {
+                        choice = Some(PurgeChoice::KeepTracked);
+                    }
+                    if danger_button(
+                        ui,
+                        pal,
+                        !self.busy && !in_trial,
+                        "Delete all backups & remove game",
+                    )
+                    .clicked()
+                    {
+                        choice = Some(PurgeChoice::RemoveGame);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(PurgeChoice::Cancel);
+                    }
+                });
+            });
+
+        match choice {
+            Some(PurgeChoice::KeepTracked) => self.start_purge_game(target_id, GameTracking::KeepTracked),
+            Some(PurgeChoice::RemoveGame) => self.start_purge_game(target_id, GameTracking::RemoveGame),
+            Some(PurgeChoice::Cancel) => self.purge_game_dialog = None,
             None => {}
         }
     }
@@ -2517,6 +2910,7 @@ impl eframe::App for SaveGameManagerApp {
         self.poll_watcher();
         self.pump_pending(ctx);
         self.check_periodic_sync();
+        self.service_close(ctx);
         self.refresh_desktop_theme();
         // Keep ticking so delayed work and the watcher are serviced while idle.
         ctx.request_repaint_after(Duration::from_secs(2));
@@ -2561,6 +2955,10 @@ impl eframe::App for SaveGameManagerApp {
 
         self.render_remove_game_prompt(&ctx, &pal);
         self.render_restore_dialog(&ctx, &pal);
+        self.render_delete_snapshot_dialog(&ctx, &pal);
+        self.render_purge_game_dialog(&ctx, &pal);
+        self.render_trial_dialog(&ctx, &pal);
+        self.render_close_dialog(&ctx, &pal);
         if !ctx.input(|i| i.pointer.any_down()) {
             if let Some(dirty_id) = self.kbm_dirty_game_id.take() {
                 self.commit_kbm_game(&dirty_id, false);
@@ -2590,7 +2988,7 @@ pub fn run(start_window: StartWindow) -> Result<()> {
             .with_app_id("savevault")
             .with_icon(Arc::new(build_app_icon()))
             .with_inner_size([1220.0, 820.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([560.0, 480.0]),
         ..Default::default()
     };
 

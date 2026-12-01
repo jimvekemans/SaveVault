@@ -208,6 +208,7 @@ pub fn switch_profile(
     remote: RemoteMode,
 ) -> Result<usize> {
     let game = find_game(config, game_id)?.clone();
+    crate::trial::ensure_not_in_trial(&game)?;
     if game.is_placeholder() {
         bail!("{} has no save folder on this PC yet.", game.name);
     }

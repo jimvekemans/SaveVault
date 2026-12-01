@@ -82,6 +82,14 @@ fn strip_drive(arg: &str) -> &str {
     }
 }
 
+fn is_steam_install_helper(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "Install=1"
+            || normalize(a).ends_with("/iscriptevaluator.exe")
+            || a.eq_ignore_ascii_case("iscriptevaluator.exe")
+    })
+}
+
 fn process_matches(probe: &GameProbe, args: &[String]) -> bool {
     if let Some(rom) = &probe.retroarch_rom {
         let exe_is_ra = args
@@ -93,7 +101,7 @@ fn process_matches(probe: &GameProbe, args: &[String]) -> bool {
     }
     if let Some(app_id) = &probe.steam_app_id {
         let needle = format!("AppId={app_id}");
-        if args.iter().any(|a| a == &needle) {
+        if args.iter().any(|a| a == &needle) && !is_steam_install_helper(args) {
             return true;
         }
     }
@@ -401,6 +409,38 @@ mod tests {
         // Wine drive letters other than Z: still match on the install folder name.
         let s_drive = running_games(&probes[..1], &[args(&[r"S:\common\ELDEN RING\Game\eldenring.exe"])]);
         assert_eq!(s_drive.len(), 1);
+    }
+
+    #[test]
+    fn ignores_steam_install_script_evaluator() {
+        let probes = vec![probe(
+            "steam:elden_ring",
+            Some("1245620"),
+            Some("/mnt/T7/SteamLibrary/steamapps/common/ELDEN RING"),
+        )];
+        let install_helper = vec![args(&[
+            "/home/u/.local/share/Steam/steamrt64/reaper",
+            "SteamLaunch",
+            "AppId=1245620",
+            "Install=1",
+            "--",
+            "/mnt/T7/SteamLibrary/steamapps/common/Proton - Experimental/proton",
+            "run",
+            "/home/u/.local/share/Steam/legacycompat/iscriptevaluator.exe",
+            "legacycompat\\evaluatorscript_1245620.vdf",
+        ])];
+        assert!(running_games(&probes, &install_helper).is_empty());
+
+        let actual_launch = vec![args(&[
+            "/home/u/.local/share/Steam/steamrt64/reaper",
+            "SteamLaunch",
+            "AppId=1245620",
+            "--",
+            "/mnt/T7/SteamLibrary/steamapps/common/Proton - Experimental/proton",
+            "waitforexitandrun",
+            "/mnt/T7/SteamLibrary/steamapps/common/ELDEN RING/Game/start_protected_game.exe",
+        ])];
+        assert_eq!(running_games(&probes, &actual_launch).len(), 1);
     }
 
     #[test]

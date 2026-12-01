@@ -230,7 +230,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
     let mut updated = None;
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(
-            egui::vec2(230.0, 24.0),
+            egui::vec2(230.0_f32.min(ui.available_width()), 24.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(egui::RichText::new(label).color(pal.text_2));
@@ -394,7 +394,7 @@ pub fn render_kbm_profile_editor(
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().slider_width = 200.0;
+            ui.spacing_mut().slider_width = 200.0_f32.min(ui.available_width());
             ui.label("Mouse sensitivity:");
             let resp = ui.add(
                 egui::Slider::new(&mut profile.mouse_sensitivity, 100.0..=65000.0)
@@ -458,7 +458,7 @@ pub fn render_kbm_profile_editor(
         }
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().slider_width = 200.0;
+            ui.spacing_mut().slider_width = 200.0_f32.min(ui.available_width());
             let mut dz_pct = profile.mouse_deadzone * 100.0;
             ui.label("Anti-deadzone floor:");
             let resp = ui

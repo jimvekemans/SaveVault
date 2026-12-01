@@ -1,12 +1,14 @@
-//! Snapshots and profiles: `--history`, `--restore`, `--compact-history`, `--profiles`,
-//! `--new-profile`, `--switch-profile`.
+//! Snapshots and profiles: `--history`, `--restore`, `--delete-snapshot`, `--delete-backup`,
+//! `--compact-history`, `--profiles`, `--new-profile`, `--switch-profile`.
 
 use super::{Exit, Output, arg, find_game_id, load, print_json, running_game_ids};
 use crate::config::save_config;
-use crate::profiles::{ProfileStart, create_profile, profile_summaries, switch_profile};
 use crate::git_ops::Revision;
+use crate::models::GameEntry;
+use crate::profiles::{ProfileStart, create_profile, profile_summaries, switch_profile};
 use crate::sync_engine::{
-    CompactionSummary, compact_snapshot_history, list_snapshots, preview_restore, rollback_game_to_commit,
+    CompactionSummary, GameTracking, compact_snapshot_history, delete_snapshot, list_snapshots,
+    preview_restore, purge_game_backups, rollback_game_to_commit,
 };
 use anyhow::{Context, Result, bail};
 
@@ -144,20 +146,23 @@ pub(super) fn run_new_profile(args: &[String]) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
+fn resolve_profile_id(game: &GameEntry, wanted: &str) -> Result<String> {
+    game.profile_ids()
+        .into_iter()
+        .find(|p| {
+            p == wanted
+                || game.profile_name(p).eq_ignore_ascii_case(wanted)
+                || (p.is_empty() && wanted.eq_ignore_ascii_case("main"))
+        })
+        .with_context(|| format!("No profile '{wanted}'. See --profiles."))
+}
+
 pub(super) fn run_switch_profile(args: &[String]) -> Result<Exit> {
     let (config_path, mut config) = load()?;
     let id = find_game_id(&config, arg(args, 1, "game")?)?;
     let wanted = arg(args, 2, "profile")?.to_string();
     let game = config.games.iter().find(|g| g.id == id).context("game vanished")?;
-    let profile_id = game
-        .profile_ids()
-        .into_iter()
-        .find(|p| {
-            p == &wanted
-                || game.profile_name(p).eq_ignore_ascii_case(&wanted)
-                || (p.is_empty() && wanted.eq_ignore_ascii_case("main"))
-        })
-        .with_context(|| format!("No profile '{wanted}'. See --profiles."))?;
+    let profile_id = resolve_profile_id(game, &wanted)?;
     if running_game_ids(&config).contains(&id) {
         bail!("Close the game before switching profiles.");
     }
@@ -166,4 +171,134 @@ pub(super) fn run_switch_profile(args: &[String]) -> Result<Exit> {
     save_config(&config_path, &config)?;
     println!("Switched; {} file(s) put in place.", placed?);
     Ok(Exit::Success)
+}
+
+pub(super) fn run_delete_snapshot(args: &[String], output: Output) -> Result<Exit> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut profile_opt: Option<&str> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--profile" {
+            let val = args
+                .get(i + 1)
+                .map(String::as_str)
+                .context("Missing profile after --profile. See --help.")?;
+            profile_opt = Some(val);
+            i += 2;
+        } else {
+            positional.push(&args[i]);
+            i += 1;
+        }
+    }
+    let game_arg = positional
+        .first()
+        .copied()
+        .context("Missing game. See --help.")?;
+    let snapshot = positional
+        .get(1)
+        .copied()
+        .context("Missing snapshot id. See --help.")?
+        .to_string();
+    if positional.len() > 2 {
+        bail!("Unexpected argument: {}. See --help.", positional[2]);
+    }
+
+    let (config_path, mut config) = load()?;
+    let id = find_game_id(&config, game_arg)?;
+    let game = config.games.iter().find(|g| g.id == id).context("game vanished")?;
+    let profile_id = match profile_opt {
+        Some(wanted) => resolve_profile_id(game, wanted)?,
+        None => game.active_profile.clone(),
+    };
+    let remote = config.remote_mode();
+    let result = delete_snapshot(&mut config, &id, &profile_id, &Revision::new(&snapshot), remote);
+    save_config(&config_path, &config)?;
+    let outcome = result?;
+
+    match output {
+        Output::Json => print_json(&serde_json::json!({ "deleted_snapshot": outcome }))?,
+        Output::Text => {
+            let short = &outcome.deleted_commit[..outcome.deleted_commit.len().min(7)];
+            println!(
+                "Deleted snapshot {short} ({} snapshot(s) remain). Repository: {} KB -> {} KB.",
+                outcome.remaining_snapshots,
+                outcome.repository_bytes_before / 1024,
+                outcome.repository_bytes_after / 1024,
+            );
+            println!("Live save files on disk were not touched.");
+            match (outcome.uploaded, &outcome.upload_error) {
+                (Some(true), _) => println!("The cloud copy was updated."),
+                (Some(false), Some(err)) => {
+                    println!("Uploading failed and will be retried on the next sync: {err}")
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(if outcome.uploaded == Some(false) {
+        Exit::NeedsAttention
+    } else {
+        Exit::Success
+    })
+}
+
+pub(super) fn run_delete_backup(args: &[String], output: Output) -> Result<Exit> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut remove_game = false;
+    for arg_val in args.iter().skip(1) {
+        if arg_val == "--remove" {
+            remove_game = true;
+        } else {
+            positional.push(arg_val);
+        }
+    }
+    let game_arg = positional
+        .first()
+        .copied()
+        .context("Missing game. See --help.")?;
+    if positional.len() > 1 {
+        bail!("Unexpected argument: {}. See --help.", positional[1]);
+    }
+
+    let (config_path, mut config) = load()?;
+    let id = find_game_id(&config, game_arg)?;
+    let tracking = if remove_game {
+        GameTracking::RemoveGame
+    } else {
+        GameTracking::KeepTracked
+    };
+    let remote = config.remote_mode();
+    let result = purge_game_backups(&mut config, &id, tracking, remote);
+    save_config(&config_path, &config)?;
+    let outcome = result?;
+
+    match output {
+        Output::Json => print_json(&serde_json::json!({ "deleted_backup": outcome }))?,
+        Output::Text => {
+            println!(
+                "Deleted all backups for '{}' ({} safety zip(s), {} trial log(s)). Repository: {} KB -> {} KB.",
+                outcome.game_name,
+                outcome.safety_backups_deleted,
+                outcome.trials_deleted,
+                outcome.repository_bytes_before / 1024,
+                outcome.repository_bytes_after / 1024,
+            );
+            if outcome.removed_from_config {
+                println!("Removed '{}' from the tracked games list.", outcome.game_name);
+            }
+            println!("Live save files on disk were not touched.");
+            match (outcome.uploaded, &outcome.upload_error) {
+                (Some(true), _) => println!("The cloud copy was updated."),
+                (Some(false), Some(err)) => {
+                    println!("Uploading failed and will be retried on the next sync: {err}")
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(if outcome.uploaded == Some(false) {
+        Exit::NeedsAttention
+    } else {
+        Exit::Success
+    })
 }

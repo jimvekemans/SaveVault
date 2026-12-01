@@ -29,7 +29,7 @@ impl SaveGameManagerApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.log_search)
                         .hint_text("search logs...")
-                        .desired_width((ui.available_width() - 250.0).max(160.0)),
+                        .desired_width((ui.available_width() - 250.0).max(160.0).min(ui.available_width())),
                 );
                 if outline_orange_button(ui, pal, true, "Copy Filtered Logs").clicked() {
                     copy_filtered = true;

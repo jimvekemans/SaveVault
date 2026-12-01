@@ -26,4 +26,5 @@ pub mod steam_accounts;
 pub mod vdf;
 pub mod sync_engine;
 pub mod theme;
+pub mod trial;
 pub mod watcher;

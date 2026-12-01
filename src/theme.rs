@@ -341,6 +341,23 @@ pub fn outline_orange_button(
     ui.add_enabled(enabled, btn)
 }
 
+/// Renders a red destructive action button.
+pub fn danger_button(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    enabled: bool,
+    text: &str,
+) -> egui::Response {
+    let fill = Color32::from_rgba_unmultiplied(pal.error_fg.r(), pal.error_fg.g(), pal.error_fg.b(), 32);
+    let label = egui::RichText::new(text).color(pal.error_fg).strong();
+    let btn = egui::Button::new(label)
+        .fill(fill)
+        .stroke(Stroke::new(1.0, pal.error_fg))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(Vec2::new(0.0, 28.0));
+    ui.add_enabled(enabled, btn)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeStyle {
     /// Accent orange.
@@ -366,6 +383,93 @@ pub fn render_badge(ui: &mut egui::Ui, pal: &JizihubPalette, text: &str, style: 
         });
 }
 
+/// Renders a single-line horizontally scrollable strip bounded to `max_width`.
+///
+/// Set `wheel_scrolls_horizontally` to `true` for standalone bars outside vertical scroll areas,
+/// and `false` when nested inside a vertical `ScrollArea` so mouse-wheel scrolling stays vertical.
+pub fn horizontal_scroll_strip<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    max_width: f32,
+    wheel_scrolls_horizontally: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope(|ui| {
+        ui.style_mut().always_scroll_the_only_direction = wheel_scrolls_horizontally;
+        ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 4.0,
+            ..egui::style::ScrollStyle::solid()
+        };
+        egui::ScrollArea::horizontal()
+            .id_salt(id_salt)
+            .max_width(max_width.max(0.0))
+            .min_scrolled_width(0.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    add_contents(ui)
+                })
+                .inner
+            })
+            .inner
+    })
+    .inner
+}
+
+/// Renders a header row with a side-scrollable left section and right-aligned actions that never overlap.
+///
+/// When `ui.available_width() >= stack_below_width`, the left strip shrinks to whatever width remains
+/// after laying out the right actions; below `stack_below_width`, the two sections stack vertically as
+/// separate side-scrollable strips.
+pub fn split_header_row<RetL, RetR>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    row_height: f32,
+    stack_below_width: f32,
+    wheel_scrolls_horizontally: bool,
+    add_left: impl FnOnce(&mut egui::Ui) -> RetL,
+    add_right: impl FnOnce(&mut egui::Ui) -> RetR,
+) -> (RetL, RetR) {
+    let avail_w = ui.available_width();
+    if avail_w >= stack_below_width {
+        egui::Sides::new()
+            .shrink_left()
+            .height(row_height)
+            .show(
+                ui,
+                |ui| {
+                    horizontal_scroll_strip(
+                        ui,
+                        (&id_salt, 0_u8),
+                        ui.available_width(),
+                        wheel_scrolls_horizontally,
+                        add_left,
+                    )
+                },
+                add_right,
+            )
+    } else {
+        let left = horizontal_scroll_strip(
+            ui,
+            (&id_salt, 0_u8),
+            avail_w,
+            wheel_scrolls_horizontally,
+            add_left,
+        );
+        let right = horizontal_scroll_strip(
+            ui,
+            (&id_salt, 1_u8),
+            avail_w,
+            wheel_scrolls_horizontally,
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_right)
+                    .inner
+            },
+        );
+        (left, right)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +490,106 @@ mod tests {
         assert_eq!(standardize_color_scheme("   variant       variant          uint32 0\n"), None);
         assert_eq!(standardize_color_scheme(""), None);
         assert_eq!(standardize_color_scheme("Error org.freedesktop.DBus.Error.ServiceUnknown"), None);
+    }
+
+    #[test]
+    fn horizontal_scroll_strip_stays_within_max_width_for_wide_content() {
+        let ctx = egui::Context::default();
+        let mut outer_rect = egui::Rect::NOTHING;
+        let max_w = 240.0;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(400.0);
+                    let resp = ui.scope(|ui| {
+                        horizontal_scroll_strip(ui, "test_strip", max_w, true, |ui| {
+                            for i in 0..8 {
+                                let _ = ui.button(format!("Wide button item {i}"));
+                            }
+                        });
+                    });
+                    outer_rect = resp.response.rect;
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            outer_rect.width() <= max_w + 1.0,
+            "expected strip width <= {max_w}, got {}",
+            outer_rect.width()
+        );
+    }
+
+    #[test]
+    fn split_header_row_never_overlaps_or_exceeds_panel_width() {
+        for panel_width in [800.0_f32, 540.0, 520.0, 340.0] {
+            let ctx = egui::Context::default();
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut left_clip_rect = egui::Rect::NOTHING;
+            let mut left_widgets_rect = egui::Rect::NOTHING;
+            let mut right_rect = egui::Rect::NOTHING;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(panel_width + 64.0, 400.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_width(panel_width);
+                        ui.set_max_width(panel_width);
+                        let resp = ui.vertical(|ui| {
+                            ui.set_width(panel_width);
+                            split_header_row(
+                                ui,
+                                ("test_split", panel_width as i32),
+                                28.0,
+                                520.0,
+                                false,
+                                |ui| {
+                                    left_clip_rect = ui.clip_rect();
+                                    let r1 = ui.label("14 day(s) ago 2026-11-16 16:56:58 +0100");
+                                    let r2 = ui.label("Very long custom snapshot label badge text");
+                                    left_widgets_rect = r1.rect.union(r2.rect);
+                                },
+                                |ui| {
+                                    let b1 = ui.button("Restore...");
+                                    let b2 = ui.button("New profile from this");
+                                    let b3 = ui.button("Label");
+                                    right_rect = b1.rect.union(b2.rect).union(b3.rect);
+                                },
+                            );
+                        });
+                        panel_rect = resp.response.rect;
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!(
+                panel_rect.width() <= panel_width + 1.0,
+                "panel_width={panel_width}: outer width {} exceeded panel_width",
+                panel_rect.width()
+            );
+            if panel_width >= 520.0 {
+                assert!(
+                    left_clip_rect.right() <= right_rect.left() + 1.0,
+                    "panel_width={panel_width}: left clip {left_clip_rect:?} overlapped right {right_rect:?}"
+                );
+            } else {
+                assert!(
+                    left_widgets_rect.bottom() <= right_rect.top() + 1.0,
+                    "panel_width={panel_width}: stacked rows overlapped left={left_widgets_rect:?}, right={right_rect:?}"
+                );
+            }
+        }
     }
 }

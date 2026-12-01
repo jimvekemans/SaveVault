@@ -194,6 +194,47 @@ pub fn list_safety_backups(config: &AppConfig, game: &GameEntry) -> Vec<SafetyBa
     out
 }
 
+/// Permanently deletes a single safety backup zip belonging to `game`.
+pub fn delete_safety_backup(config: &AppConfig, game: &GameEntry, zip_path: &Path) -> Result<()> {
+    if zip_path.extension().and_then(|x| x.to_str()) != Some("zip") {
+        bail!("Not a safety backup zip: {}", zip_path.display());
+    }
+    if !zip_path.is_file() {
+        bail!("Safety backup {} does not exist.", zip_path.display());
+    }
+    let expected_dir = game_safety_dir(config, game);
+    let canon_dir = fs::canonicalize(&expected_dir)
+        .with_context(|| format!("Safety backup folder {} does not exist.", expected_dir.display()))?;
+    let parent = zip_path
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .with_context(|| format!("Invalid safety backup path: {}", zip_path.display()))?;
+    if parent != canon_dir {
+        bail!("Refusing to delete file outside {}'s safety backups folder.", game.name);
+    }
+    fs::remove_file(zip_path)
+        .with_context(|| format!("Failed to delete safety backup {}", zip_path.display()))?;
+    let _ = fs::remove_dir(&expected_dir);
+    Ok(())
+}
+
+/// Permanently deletes every safety backup zip for `game` and returns how many were removed.
+pub fn delete_all_safety_backups(config: &AppConfig, game: &GameEntry) -> Result<usize> {
+    let dir = game_safety_dir(config, game);
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let count = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zip"))
+        .count();
+    fs::remove_dir_all(&dir)
+        .with_context(|| format!("Failed to remove safety backups {}", dir.display()))?;
+    Ok(count)
+}
+
 /// Reads the description embedded in a SaveVault zip, if present.
 pub fn read_backup_info(zip_path: &Path) -> Option<BackupInfo> {
     let file = File::open(zip_path).ok()?;
@@ -409,5 +450,44 @@ mod tests {
         assert_eq!(fs::read(dst.join("pack/a/one.sav")).unwrap(), b"1");
         assert!(is_supported_archive(&tgz));
         assert!(!is_supported_archive(Path::new("save.rar")));
+    }
+
+    #[test]
+    fn safety_backup_deletion_removes_only_zips_inside_games_safety_dir() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg.local_repo_path = tmp.path().join("repo");
+        let save_dir = tmp.path().join("saves");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::write(save_dir.join("slot.sav"), b"data").unwrap();
+        let game = GameEntry {
+            id: GameId::new("steam:safety_test"),
+            name: "Safety Test".into(),
+            game_slug: "safety_test".into(),
+            provider: crate::models::Provider::Steam,
+            save_dir,
+            ..Default::default()
+        };
+
+        let z1 = create_safety_backup(&cfg, &game, "first").unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let z2 = create_safety_backup(&cfg, &game, "second").unwrap().unwrap();
+        assert_eq!(list_safety_backups(&cfg, &game).len(), 2);
+
+        // Outside zip is rejected even if it exists.
+        let outside = tmp.path().join("outside.zip");
+        fs::write(&outside, b"keep me").unwrap();
+        assert!(delete_safety_backup(&cfg, &game, &outside).is_err());
+        assert!(outside.is_file());
+
+        // Single delete removes z1 only.
+        delete_safety_backup(&cfg, &game, &z1).unwrap();
+        assert!(!z1.exists());
+        assert!(z2.is_file());
+
+        // Delete all removes z2 and the now-empty game safety dir.
+        assert_eq!(delete_all_safety_backups(&cfg, &game).unwrap(), 1);
+        assert!(!z2.exists());
+        assert!(list_safety_backups(&cfg, &game).is_empty());
     }
 }

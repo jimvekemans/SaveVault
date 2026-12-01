@@ -71,6 +71,11 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
                 "save_dir": g.save_dir,
                 "active_profile": g.active_profile,
                 "conflict": g.sync_state.conflict.is_some(),
+                "trial": g.trial.as_ref().map(|t| serde_json::json!({
+                    "description": t.source_label,
+                    "started_at": t.started_at,
+                    "track_changes": t.track_changes,
+                })),
                 "last_synced_at": g.last_synced_at,
                 "last_sync_status": g.last_sync_status,
                 "steam_accounts": steam_accounts,

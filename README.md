@@ -81,6 +81,13 @@ Steam account IDs in Settings > Steam accounts.
   cloud saves first zip the current files into `safety_backups/`, and "Put back" undoes them.
   (Direct text edits in the Save Editor write atomically and can optionally keep an in-place
   `<file>.sgm.bak` copy, which is excluded from git sync.)
+- **Use a save temporarily**: pick **Use temporarily…** on any snapshot in the **Timeline** to
+  try it for a while and return to the saves that were live before — either **when the game
+  closes**, **when SaveVault closes**, or **only when you press Revert**. Unsaved live progress is
+  snapshotted first and archived under `trials/` (never pruned). While a trial is active, backups
+  and sync for that game pause until you **Revert now** or **Keep this state**. Optionally tick
+  **Track the game's changes** to store local-only checkpoints and file-level diffs (`+`/`~`/`-`)
+  on this PC that you can inspect, put back, or save as a new profile afterwards.
 
 ### Profiles: several characters in a one-slot game
 
@@ -191,8 +198,13 @@ save_game_manager                       open the desktop app
   --wrap <GAME> -- <command...>         newest saves here, run the game, snapshot when it closes
   --import-ludusavi <FOLDER> [...]      list / import backups made by Ludusavi
   --compact-history <DAYS>              fold snapshots older than DAYS into one (labelled ones stay)
+  --trial-start <GAME> <SNAPSHOT> [--revert manual|game|app] [--track]
+                                        use a snapshot temporarily (with auto-revert + change log)
+  --trial-status [GAME]                 show active trials and tracked changes
+  --trial-end <GAME> [--keep] [--force] revert (default) or keep the trial's saves
   --json                                JSON on stdout for --status, --sync*, --history, --restore,
-                                        --wrap, --compact-history, --import-ludusavi
+                                        --wrap, --compact-history, --import-ludusavi,
+                                        --trial-start, --trial-status, --trial-end
 ```
 
 Environment: `SAVEVAULT_DATA_DIR` overrides SaveVault's own data directory (default `~/.local/share/save_game_manager`).
@@ -256,20 +268,23 @@ flowchart TD
     Engine --> Chunker["src/chunker.rs<br/>large-file splitting"]
     Engine --> Registry["src/registry.rs<br/>Wine & Windows registry saves"]
     Profiles["src/profiles.rs"] --> Engine
+    Trial["src/trial.rs<br/>temporary trials, local checkpoints"] --> Engine
+    Trial --> Profiles
     Portability["src/portability.rs + src/ludusavi_import.rs<br/>imports, Ludusavi, reinstate"] --> Engine
     Config["src/config.rs + src/instance.rs<br/>atomic, migrated, secrets apart, job lock"] --> Models["src/models.rs"]
 ```
 
 | Module | Responsibility |
 |---|---|
-| `src/app/` | UI: `mod.rs` (state, job system, top bar, dialogs), `games.rs` (list, Overview / Timeline / Profiles / Folders & Mods / Controls & KBM / More), `kbm_ui.rs`, `settings.rs`, `import.rs`, `editor.rs`, `logs.rs`. Every operation runs as a background job on a copy of the configuration. |
-| `src/cli/` | Command line: `mod.rs` (dispatch, `--help`, job locking), `scan.rs`, `status.rs`, `sync.rs` (`--sync*`, `--wrap`, `--pull`), `history.rs`, `import.rs` (`--reinstate`, `--import-ludusavi`). |
+| `src/app/` | UI: `mod.rs` (state, job system, top bar, dialogs), `games.rs` (list, Overview / Timeline / Profiles / Folders & Mods / Controls & KBM / More), `trial_ui.rs` (temporary trial dialog, active banner, close guard, change log), `kbm_ui.rs`, `settings.rs`, `import.rs`, `editor.rs`, `logs.rs`. Every operation runs as a background job on a copy of the configuration. |
+| `src/cli/` | Command line: `mod.rs` (dispatch, `--help`, job locking), `scan.rs`, `status.rs`, `sync.rs` (`--sync*`, `--wrap`, `--pull`), `history.rs`, `import.rs` (`--reinstate`, `--import-ludusavi`), `trial.rs` (`--trial-*` and `--wrap` trial settlement). |
 | `src/detect/` | Detection: `db.rs` (ETag download + compact gzip index), `title.rs` (fuzzy matching), `template.rs` (prefix-aware, case-insensitive templates), `heuristics.rs` (smart scan + session learning), `mods.rs` (mod fingerprints), `mod.rs` (orchestration). |
 | `src/providers.rs`, `src/launchers/` | Launcher scanning (Steam incl. binary `shortcuts.vdf`, Heroic stores, Legendary, Epic v1/v2, GOG, Lutris, Bottles, Faugus, EA app, Ubisoft Connect, Microsoft Store, Rockstar, Battle.net, Humble; delegates RetroArch to `src/retroarch/`). |
 | `src/retroarch/`, `src/kbm/`, `src/bin/retroarch_mkb_bridge.rs` | RetroArch playlist/ROM discovery, core/override resolution, reversible per-game `.cfg`/`.opt` fencing, KBM profile registry, and the Linux `evdev`/`uinput` mouse-look bridge. |
 | `src/sync_engine.rs` | Fingerprints, the sync decision table, mirroring, restore + preview, conflicts, cloud catalog, history compaction, health states. |
 | `src/git_ops.rs` | Non-interactive git: no hooks / signing / line-ending conversion, credentials via environment and scoped to `github.com`, per-game integration of remote history, history compaction, extraction without touching the working tree. |
 | `src/profiles.rs` | Create / switch / rename / delete profiles. |
+| `src/trial.rs` | Temporary snapshot trials, dedicated `origin.zip` rollback, local-only checkpoint diffs, startup settlement. |
 | `src/safety.rs` | Safety zips with retention; zip / tar extraction that cannot escape its destination. |
 | `src/registry.rs` | Per-game Wine/Proton (`user.reg`/`system.reg`) and native Windows registry export/restore. |
 | `src/ludusavi_import.rs` | Inspect and import Ludusavi backup folders/zips (full + differential) into tracked games. |

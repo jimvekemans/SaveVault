@@ -585,6 +585,12 @@ pub struct GameEntry {
     /// off per account for multi-account Steam partial sync).
     #[serde(default = "default_true")]
     pub primary_root_enabled: bool,
+    /// A snapshot being used temporarily on this PC (never shared through the repository).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<TrialSession>,
+    /// Recently finished temporary trials that kept a change log (this PC only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trial_history: Vec<FinishedTrial>,
 }
 
 impl Default for GameEntry {
@@ -620,8 +626,82 @@ impl Default for GameEntry {
             retroarch: None,
             primary_steam_account_id: None,
             primary_root_enabled: true,
+            trial: None,
+            trial_history: Vec::new(),
         }
     }
+}
+
+/// When a temporary trial of a snapshot goes back to the saves that were live before.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum TrialRevert {
+    /// Only when the player asks for it.
+    #[default]
+    Manual,
+    WhenGameCloses,
+    WhenAppCloses,
+}
+
+impl TrialRevert {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            TrialRevert::Manual => "when you press Revert",
+            TrialRevert::WhenGameCloses => "when the game closes",
+            TrialRevert::WhenAppCloses => "when SaveVault closes",
+        }
+    }
+}
+
+/// One moment where the files changed by the game during a trial were recorded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrialCheckpoint {
+    pub n: u32,
+    pub at: DateTime<Utc>,
+    /// Why it was taken: `game closed`, `reverted`, `kept`.
+    pub reason: String,
+    pub added: u32,
+    pub changed: u32,
+    pub removed: u32,
+}
+
+/// A snapshot that is live in the game's save folder only for a while.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrialSession {
+    /// Also the folder name under `trials/<game>/`.
+    pub id: String,
+    pub started_at: DateTime<Utc>,
+    pub source_commit: String,
+    /// Human readable description of the snapshot in use.
+    pub source_label: String,
+    pub revert: TrialRevert,
+    pub track_changes: bool,
+    /// SaveVault saw the game start during this trial.
+    #[serde(default)]
+    pub game_ran: bool,
+    /// The player closed SaveVault while the game ran and chose to keep the trial active:
+    /// it is reverted as soon as the game is not running at a later launch.
+    #[serde(default)]
+    pub deferred: bool,
+    /// Live fingerprint right after the snapshot was put in place.
+    pub baseline_fingerprint: String,
+    /// Files in the zip of the saves that were live before the trial (0 = there were none).
+    #[serde(default)]
+    pub origin_files: usize,
+    #[serde(default)]
+    pub checkpoints: Vec<TrialCheckpoint>,
+}
+
+/// Summary of a trial that has ended (kept for its change log).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FinishedTrial {
+    pub id: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub source_label: String,
+    /// `reverted` or `kept`.
+    pub outcome: String,
+    #[serde(default)]
+    pub checkpoints: Vec<TrialCheckpoint>,
 }
 
 /// Id of the primary root (backed by `GameEntry::save_dir`).
