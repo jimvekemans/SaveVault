@@ -160,7 +160,7 @@ combine_git() {
 check_git_links() {
     local dir="$1" f foreign
     while IFS= read -r f; do
-        foreign="$(otool -L "${f}" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/)' || true)"
+        foreign="$(otool -L "${f}" | awk '/^[[:space:]]/ {print $1}' | grep -vE '^(/usr/lib/|/System/)' || true)"
         if [[ -n "${foreign}" ]]; then
             echo "Error: ${f} links libraries a stock Mac lacks: ${foreign}" >&2
             exit 1
