@@ -35,7 +35,7 @@ jobs:
           rustup update stable
           rustup default stable
       - name: Build AppImage (validates desktop file and AppStream metadata)
-        run: scripts/build_appimage.sh
+        run: scripts/build_appimage.sh --require-bundled-git
       - name: Smoke test
         run: |
           appimage="$(ls dist/SaveVault-*-x86_64.AppImage)"

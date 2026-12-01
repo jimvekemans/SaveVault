@@ -7,6 +7,7 @@ ARCH="$(uname -m)"
 
 APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${PROJECT_DIR}/Cargo.toml" | head -n1)"
 SKIP_CARGO_BUILD=0
+REQUIRE_BUNDLED_GIT=0
 # GitHub repository the update information points at (releases carry the .zsync file)
 GITHUB_OWNER="jimvekemans"
 GITHUB_REPO="SaveVault"
@@ -21,17 +22,19 @@ Builds the release binaries (target/release/save_game_manager and
 target/release/retroarch-mkb-bridge) and packages them into an executable Linux AppImage.
 
 Options:
-  --skip-cargo-build    Reuse existing target/release/save_game_manager binary
-  --output <PATH>       Custom output AppImage path (default: dist/SaveVault-${APP_VERSION}-${ARCH}.AppImage)
-  -h, --help            Show this help message and exit
+  --skip-cargo-build     Reuse existing target/release/save_game_manager binary
+  --require-bundled-git  Fail if git, patchelf, or git-remote-http cannot be bundled (used in CI)
+  --output <PATH>        Custom output AppImage path (default: dist/SaveVault-${APP_VERSION}-${ARCH}.AppImage)
+  -h, --help             Show this help message and exit
 
 The desktop file and AppStream metadata are checked with desktop-file-validate and
 appstreamcli when they are installed (as AppImageHub does); a failed check stops the build.
 
 The window libraries listed in BUNDLED_LIBS are copied from this system into the AppImage, so
 they must be installed (on Ubuntu: libxkbcommon-x11-0, libxcursor1, libxi6, libwayland-egl1).
-It also bundles this system's git (and its HTTPS helper with the libraries it needs), so users
-need no git of their own; git and patchelf must be installed here.
+It also bundles this system's git (and its HTTPS helper with the libraries it needs) when git
+and patchelf are installed, so users need no git of their own. Without patchelf, bundling git
+is skipped with a note (SaveVault falls back to git on PATH) unless --require-bundled-git is set.
 Build on the oldest system the AppImage should run on: it needs that glibc or newer.
 
 When zsyncmake is installed (package zsync), the AppImage gets update information pointing at
@@ -44,6 +47,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-cargo-build)
             SKIP_CARGO_BUILD=1
+            shift
+            ;;
+        --require-bundled-git)
+            REQUIRE_BUNDLED_GIT=1
             shift
             ;;
         --output)
@@ -168,12 +175,36 @@ copy_needed_libs() {
 }
 
 bundle_git() {
-    local system_git exec_path
-    if ! system_git="$(command -v git)" || ! command -v patchelf >/dev/null 2>&1; then
-        echo "Error: git and patchelf must be installed to bundle git (see --help)." >&2
-        exit 1
+    local system_git="" exec_path=""
+    local missing=()
+    if ! system_git="$(command -v git)"; then
+        missing+=("git")
     fi
-    exec_path="$(git --exec-path)"
+    if ! command -v patchelf >/dev/null 2>&1; then
+        missing+=("patchelf")
+    fi
+    if [[ -n "${system_git}" ]]; then
+        exec_path="$("${system_git}" --exec-path)"
+        if [[ ! -f "${exec_path}/git-remote-http" ]]; then
+            missing+=("git-remote-http (${exec_path}/git-remote-http)")
+        fi
+    fi
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        local missing_str
+        missing_str="$(printf ', %s' "${missing[@]}")"
+        missing_str="${missing_str#, }"
+        local hint=""
+        if ! command -v patchelf >/dev/null 2>&1; then
+            hint=" Install patchelf to bundle git."
+        fi
+        if [[ "${REQUIRE_BUNDLED_GIT}" -eq 1 ]]; then
+            echo "Error: cannot bundle git; missing ${missing_str} (see --help)." >&2
+            exit 1
+        fi
+        echo "Note: missing ${missing_str}; building without bundled git (SaveVault will use git from PATH).${hint}" >&2
+        return 0
+    fi
     local git_dir="${APPDIR}/usr/lib/git"
     local core="${git_dir}/libexec/git-core"
     mkdir -p "${git_dir}/bin" "${core}" "${git_dir}/templates"
