@@ -127,9 +127,10 @@ build_git_for_arch() {
     mkdir -p "${src}"
     tar -xf "${tarball}" -C "${src}" --strip-components 1
     local flags="-O2 -arch ${arch} -mmacosx-version-min=11.0"
+    # Git 2.55+ builds a Rust libgitcore.a for the host arch by default, breaking x86_64 cross-compiles on Apple Silicon.
     make -C "${src}" -j "$(sysctl -n hw.ncpu)" uname_M="${arch}" \
         prefix=/usr/local RUNTIME_PREFIX=YesPlease NO_GETTEXT=YesPlease NO_TCLTK=YesPlease \
-        NO_PERL=YesPlease NO_PYTHON=YesPlease SKIP_DASHED_BUILT_INS=YesPlease \
+        NO_PERL=YesPlease NO_PYTHON=YesPlease NO_RUST=1 SKIP_DASHED_BUILT_INS=YesPlease \
         INSTALL_SYMLINKS=YesPlease CFLAGS="${flags}" LDFLAGS="${flags}" \
         DESTDIR="${dest}.tmp" install >/dev/null
     mv "${dest}.tmp/usr/local" "${dest}"
