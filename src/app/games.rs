@@ -783,7 +783,12 @@ impl SaveVaultApp {
                                         );
                                     },
                                     |ui| {
-                                        render_size_pill(ui, pal, bytes, heavy);
+                                        render_size_pill(ui, pal, bytes, heavy)
+                                            .on_hover_text(format!(
+                                                "Current live saves: {} ({} file(s))",
+                                                human_bytes(bytes),
+                                                row.live_files
+                                            ));
                                     },
                                 );
                             } else {
@@ -834,11 +839,21 @@ impl SaveVaultApp {
                                     ));
                                 }
                                 if let Some(st) = &row.storage {
-                                    tip.push_str(&format!(
-                                        "\nVault history: {} ({} snapshot(s))",
-                                        human_bytes(st.snapshot_bytes),
-                                        st.snapshot_count
-                                    ));
+                                    let history_line = if st.snapshot_raw_bytes > st.snapshot_bytes {
+                                        format!(
+                                            "\nVault history: {} on disk ({} snapshot(s), {} uncompressed)",
+                                            human_bytes(st.snapshot_bytes),
+                                            st.snapshot_count,
+                                            human_bytes(st.snapshot_raw_bytes),
+                                        )
+                                    } else {
+                                        format!(
+                                            "\nVault history: {} on disk ({} snapshot(s))",
+                                            human_bytes(st.snapshot_bytes),
+                                            st.snapshot_count,
+                                        )
+                                    };
+                                    tip.push_str(&history_line);
                                     if st.safety_count > 0 {
                                         tip.push_str(&format!(
                                             "\nSafety zips: {} ({} zip(s))",
@@ -1950,6 +1965,29 @@ impl SaveVaultApp {
                     .desired_width(ui.available_width()),
             );
         }
+        if self.storage_stats_loaded
+            && let Some(st) = self.storage_stats.get(&game.id)
+            && st.snapshot_count > 0
+        {
+            let summary = if st.snapshot_raw_bytes > st.snapshot_bytes {
+                format!(
+                    "{} snapshot(s) · {} on disk ({} unique uncompressed)",
+                    st.snapshot_count,
+                    human_bytes(st.snapshot_bytes),
+                    human_bytes(st.snapshot_raw_bytes),
+                )
+            } else {
+                format!(
+                    "{} snapshot(s) · {} on disk",
+                    st.snapshot_count,
+                    human_bytes(st.snapshot_bytes),
+                )
+            };
+            ui.small(egui::RichText::new(summary).color(pal.text_3))
+                .on_hover_text(
+                    "Each snapshot pill shows the full save size at that point in time. Git deduplicates identical files and compresses history on disk.",
+                );
+        }
         ui.add_space(4.0);
 
         if self.commits.is_empty() {
@@ -2006,88 +2044,33 @@ impl SaveVaultApp {
                 });
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let is_latest = i == 0 && needle.is_empty();
-                let is_busy = self.busy;
-                let can_try = !is_busy && game.trial.is_none() && !self.running.contains(&game.id);
-                let mut toggle_label_edit = false;
-                split_header_row(
-                    ui,
-                    ("snapshot_header", game.id.as_str(), c.commit_hash.as_str()),
-                    28.0,
-                    520.0,
-                    false,
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(relative_time(c.unix_time))
-                                .strong()
-                                .color(if i == 0 { pal.accent_text } else { pal.text_1 }),
-                        );
-                        ui.label(egui::RichText::new(&c.timestamp).small().color(pal.text_3));
-                        if let Some(bytes) = snap_size {
-                            let heavy = bytes >= large_threshold_bytes;
-                            render_size_pill(ui, pal, bytes, heavy)
-                                .on_hover_text(snapshot_size_tooltip(bytes, prev_size));
-                        }
-                        if is_latest {
-                            render_badge(ui, pal, "LATEST", BadgeStyle::Subtle);
-                        }
-                        if let Some(lbl) = &c.label {
-                            render_badge(ui, pal, lbl, BadgeStyle::Accent);
-                        }
-                        if let Some(m) = &c.machine {
-                            render_badge(ui, pal, m, BadgeStyle::Subtle);
-                        }
-                    },
-                    |ui| {
-                        if outline_orange_button(ui, pal, !is_busy && game.trial.is_none(), "Restore...")
-                            .on_disabled_hover_text("End the temporary trial first.")
-                            .clicked()
-                        {
-                            actions.push(GameAction::Restore(c.clone()));
-                        }
-                        if ui
-                            .add_enabled(can_try, egui::Button::new("Use temporarily..."))
-                            .on_hover_text(
-                                "Try this save for a while, then go back to your current saves (when the game closes, when SaveVault closes, or when you choose)",
-                            )
-                            .clicked()
-                        {
-                            actions.push(GameAction::UseTemporarily(c.clone()));
-                        }
-                        if ui
-                            .button("New profile from this")
-                            .on_hover_text("Branch off: keep playing from here as a separate character / run")
-                            .clicked()
-                        {
-                            actions.push(GameAction::BranchProfile(c.clone()));
-                        }
-                        if ui.button("Label").clicked() {
-                            toggle_label_edit = true;
-                        }
-                        let is_actual_latest = self
-                            .commits
-                            .first()
-                            .is_some_and(|first| first.commit_hash == c.commit_hash);
-                        let is_only = self.commits.len() == 1;
-                        if ui
-                            .add_enabled(
-                                !is_busy && game.trial.is_none(),
-                                egui::Button::new(egui::RichText::new("Delete...").color(pal.error_fg)),
-                            )
-                            .on_hover_text("Permanently remove this snapshot from SaveVault history (never deletes live saves)")
-                            .on_disabled_hover_text("End the temporary trial first.")
-                            .clicked()
-                        {
-                            actions.push(GameAction::DeleteSnapshot {
-                                commit: c.clone(),
-                                is_latest: is_actual_latest,
-                                is_only,
-                            });
-                        }
-                    },
-                );
+                let is_actual_latest = self
+                    .commits
+                    .first()
+                    .is_some_and(|first| first.commit_hash == c.commit_hash);
+                let meta = SnapshotRowMeta {
+                    is_first: i == 0,
+                    is_latest: i == 0 && needle.is_empty(),
+                    is_actual_latest,
+                    is_only: self.commits.len() == 1,
+                    is_busy: self.busy,
+                    in_trial: game.trial.is_some(),
+                    can_try: !self.busy
+                        && game.trial.is_none()
+                        && !self.running.contains(&game.id),
+                    snap_size,
+                    prev_size,
+                    large_threshold_bytes,
+                };
+                let (clicked_action, toggle_label_edit) =
+                    render_snapshot_header_row(ui, pal, &game.id, c, &meta);
+                if let Some(action) = clicked_action {
+                    actions.push(action);
+                }
                 if toggle_label_edit {
-                    if self.editing_label_commit.as_deref() == Some(c.commit_hash.as_str()) {
+                    if self.editing_label_commit.as_deref()
+                        == Some(c.commit_hash.as_str())
+                    {
                         self.editing_label_commit = None;
                     } else {
                         self.editing_label_commit = Some(c.commit_hash.clone());
@@ -2103,7 +2086,8 @@ impl SaveVaultApp {
                     ))
                     .color(pal.text_3),
                 );
-                if self.editing_label_commit.as_deref() == Some(c.commit_hash.as_str()) {
+                if self.editing_label_commit.as_deref() == Some(c.commit_hash.as_str())
+                {
                     let mut do_save = false;
                     let mut do_clear = false;
                     let label_buf = &mut self.editing_label_text;
@@ -2125,9 +2109,15 @@ impl SaveVaultApp {
                         },
                     );
                     if do_save {
-                        actions.push(GameAction::SaveLabel(c.commit_hash.clone(), self.editing_label_text.clone()));
+                        actions.push(GameAction::SaveLabel(
+                            c.commit_hash.clone(),
+                            self.editing_label_text.clone(),
+                        ));
                     } else if do_clear {
-                        actions.push(GameAction::SaveLabel(c.commit_hash.clone(), String::new()));
+                        actions.push(GameAction::SaveLabel(
+                            c.commit_hash.clone(),
+                            String::new(),
+                        ));
                     }
                 }
             });
@@ -2962,8 +2952,150 @@ fn render_size_pill(
         .response
 }
 
+struct SnapshotRowMeta {
+    is_first: bool,
+    is_latest: bool,
+    is_actual_latest: bool,
+    is_only: bool,
+    is_busy: bool,
+    in_trial: bool,
+    can_try: bool,
+    snap_size: Option<u64>,
+    prev_size: Option<u64>,
+    large_threshold_bytes: u64,
+}
+
+fn render_snapshot_header_row(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    game_id: &GameId,
+    c: &CommitInfo,
+    meta: &SnapshotRowMeta,
+) -> (Option<GameAction>, bool) {
+    let mut action = None;
+    let mut toggle_label_edit = false;
+    split_header_row(
+        ui,
+        ("snapshot_header", game_id.as_str(), c.commit_hash.as_str()),
+        28.0,
+        260.0,
+        false,
+        |ui| {
+            ui.label(
+                egui::RichText::new(relative_time(c.unix_time))
+                    .strong()
+                    .color(if meta.is_first {
+                        pal.accent_text
+                    } else {
+                        pal.text_1
+                    }),
+            )
+            .on_hover_text(&c.timestamp);
+            if let Some(bytes) = meta.snap_size {
+                let heavy = bytes >= meta.large_threshold_bytes;
+                render_size_pill(ui, pal, bytes, heavy)
+                    .on_hover_text(snapshot_size_tooltip(bytes, meta.prev_size));
+            }
+            if meta.is_latest {
+                render_badge(ui, pal, "LATEST", BadgeStyle::Subtle);
+            }
+            if let Some(lbl) = &c.label {
+                render_badge(ui, pal, lbl, BadgeStyle::Accent);
+            }
+            if let Some(m) = &c.machine {
+                render_badge(ui, pal, m, BadgeStyle::Subtle);
+            }
+        },
+        |ui| {
+            ui.push_id(
+                ("snapshot_actions", game_id.as_str(), c.commit_hash.as_str()),
+                |ui| {
+                    egui::containers::menu::MenuButton::from_button(
+                        egui::Button::new("Actions ▾"),
+                    )
+                    .ui(ui, |ui| {
+                        ui.set_min_width(180.0);
+                        if ui
+                            .add_enabled(
+                                !meta.is_busy && !meta.in_trial,
+                                egui::Button::new(
+                                    egui::RichText::new("Restore...")
+                                        .color(pal.accent_text),
+                                ),
+                            )
+                            .on_disabled_hover_text("End the temporary trial first.")
+                            .clicked()
+                        {
+                            action = Some(GameAction::Restore(c.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                meta.can_try,
+                                egui::Button::new("Use temporarily..."),
+                            )
+                            .on_hover_text(
+                                "Try this save for a while, then go back to your current saves (when the game closes, when SaveVault closes, or when you choose)",
+                            )
+                            .clicked()
+                        {
+                            action = Some(GameAction::UseTemporarily(c.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .button("New profile from this")
+                            .on_hover_text(
+                                "Branch off: keep playing from here as a separate character / run",
+                            )
+                            .clicked()
+                        {
+                            action = Some(GameAction::BranchProfile(c.clone()));
+                            ui.close();
+                        }
+                        let label_text = if c.label.is_some() {
+                            "Edit label"
+                        } else {
+                            "Add label"
+                        };
+                        if ui.button(label_text).clicked() {
+                            toggle_label_edit = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                !meta.is_busy && !meta.in_trial,
+                                egui::Button::new(
+                                    egui::RichText::new("Delete...")
+                                        .color(pal.error_fg),
+                                ),
+                            )
+                            .on_hover_text(
+                                "Permanently remove this snapshot from SaveVault history (never deletes live saves)",
+                            )
+                            .on_disabled_hover_text("End the temporary trial first.")
+                            .clicked()
+                        {
+                            action = Some(GameAction::DeleteSnapshot {
+                                commit: c.clone(),
+                                is_latest: meta.is_actual_latest,
+                                is_only: meta.is_only,
+                            });
+                            ui.close();
+                        }
+                    });
+                },
+            );
+        },
+    );
+    (action, toggle_label_edit)
+}
+
 fn snapshot_size_tooltip(bytes: u64, prev_bytes: Option<u64>) -> String {
-    let mut tip = format!("Total save size at this snapshot: {}", human_bytes(bytes));
+    let mut tip = format!(
+        "Uncompressed save size at this snapshot: {}",
+        human_bytes(bytes)
+    );
     if let Some(prev) = prev_bytes {
         if bytes > prev {
             tip.push_str(&format!(
@@ -2979,6 +3111,7 @@ fn snapshot_size_tooltip(bytes: u64, prev_bytes: Option<u64>) -> String {
             tip.push_str(" (same total size as previous snapshot)");
         }
     }
+    tip.push_str("\nStored compressed and deduplicated in Git history.");
     tip
 }
 
@@ -3013,6 +3146,19 @@ fn compute_storage_segments(values: &[u64; 3], total_w: f32, min_seg: f32) -> [f
     out
 }
 
+fn format_snapshot_storage_detail(
+    snap_count: usize,
+    snap_bytes: u64,
+    snap_raw_bytes: u64,
+    stats_loaded: bool,
+) -> String {
+    if stats_loaded && snap_raw_bytes > snap_bytes {
+        format!("{snap_count} saved · {} raw", human_bytes(snap_raw_bytes))
+    } else {
+        format!("{snap_count} saved")
+    }
+}
+
 fn render_storage_stat(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
@@ -3020,23 +3166,29 @@ fn render_storage_stat(
     label: &str,
     size_text: String,
     detail: String,
+    tooltip: Option<&str>,
 ) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.horizontal(|ui| {
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 2.0, swatch);
-            ui.label(egui::RichText::new(label).small().color(pal.text_3));
-        });
-        ui.label(
-            egui::RichText::new(size_text)
-                .monospace()
-                .strong()
-                .color(pal.text_1),
-        );
-        ui.small(egui::RichText::new(detail).color(pal.text_3));
-    });
+    let resp = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, swatch);
+                ui.label(egui::RichText::new(label).small().color(pal.text_3));
+            });
+            ui.label(
+                egui::RichText::new(size_text)
+                    .monospace()
+                    .strong()
+                    .color(pal.text_1),
+            );
+            ui.small(egui::RichText::new(detail).color(pal.text_3));
+        })
+        .response;
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
 }
 
 fn render_storage_card(
@@ -3049,6 +3201,7 @@ fn render_storage_card(
     let live_bytes = live.map_or(0, |l| l.bytes);
     let live_files = live.map_or(0, |l| l.files);
     let snap_bytes = storage.map_or(0, |s| s.snapshot_bytes);
+    let snap_raw_bytes = storage.map_or(0, |s| s.snapshot_raw_bytes);
     let snap_count = storage.map_or(0, |s| s.snapshot_count);
     let safety_bytes = storage.map_or(0, |s| s.safety_bytes);
     let safety_count = storage.map_or(0, |s| s.safety_count);
@@ -3063,16 +3216,26 @@ fn render_storage_card(
             },
             |ui| {
                 let header_right = if stats_loaded {
-                    format!("Vault total: {}", human_bytes(vault_bytes))
+                    format!("Vault on disk: {}", human_bytes(vault_bytes))
                 } else {
                     "Calculating vault size...".to_string()
                 };
-                ui.label(
+                let label_resp = ui.label(
                     egui::RichText::new(header_right)
                         .monospace()
                         .small()
                         .color(pal.text_2),
                 );
+                if stats_loaded {
+                    label_resp.on_hover_text(format!(
+                        "Compressed Git history ({} on disk vs {} unique uncompressed across {} snapshot(s)) + safety zips ({}). Live saves on disk: {}.",
+                        human_bytes(snap_bytes),
+                        human_bytes(snap_raw_bytes),
+                        snap_count,
+                        human_bytes(safety_bytes),
+                        human_bytes(live_bytes),
+                    ));
+                }
             },
         );
         ui.add_space(4.0);
@@ -3105,6 +3268,19 @@ fn render_storage_card(
         } else {
             "...".to_string()
         };
+        let snap_detail = format_snapshot_storage_detail(
+            snap_count,
+            snap_bytes,
+            snap_raw_bytes,
+            stats_loaded,
+        );
+        let snap_tip = stats_loaded.then(|| {
+            format!(
+                "Actual disk usage inside Git packs/objects ({}) after deduplication and compression.\nUnique uncompressed blobs across all {snap_count} snapshot(s): {}.",
+                human_bytes(snap_bytes),
+                human_bytes(snap_raw_bytes),
+            )
+        });
         let safety_size = if stats_loaded {
             human_bytes(safety_bytes)
         } else {
@@ -3119,6 +3295,7 @@ fn render_storage_card(
                     "Live saves",
                     human_bytes(live_bytes),
                     format!("{live_files} file(s)"),
+                    Some("Current uncompressed files in the game's live save folder."),
                 );
                 render_storage_stat(
                     &mut cols[1],
@@ -3126,7 +3303,8 @@ fn render_storage_card(
                     pal.ok_fg,
                     "Snapshots",
                     snap_size.clone(),
-                    format!("{snap_count} saved"),
+                    snap_detail.clone(),
+                    snap_tip.as_deref(),
                 );
                 render_storage_stat(
                     &mut cols[2],
@@ -3135,6 +3313,7 @@ fn render_storage_card(
                     "Safety zips",
                     safety_size.clone(),
                     format!("{safety_count} zip(s)"),
+                    None,
                 );
             });
         } else {
@@ -3146,6 +3325,7 @@ fn render_storage_card(
                     "Live saves",
                     human_bytes(live_bytes),
                     format!("{live_files} file(s)"),
+                    Some("Current uncompressed files in the game's live save folder."),
                 );
                 render_storage_stat(
                     ui,
@@ -3153,7 +3333,8 @@ fn render_storage_card(
                     pal.ok_fg,
                     "Snapshots",
                     snap_size,
-                    format!("{snap_count} saved"),
+                    snap_detail,
+                    snap_tip.as_deref(),
                 );
                 render_storage_stat(
                     ui,
@@ -3162,6 +3343,7 @@ fn render_storage_card(
                     "Safety zips",
                     safety_size,
                     format!("{safety_count} zip(s)"),
+                    None,
                 );
             });
         }
@@ -3300,5 +3482,95 @@ mod tests {
         assert_eq!(two[1], 0.0);
         assert!(two[0] > two[2] && two[2] >= 4.0);
         assert!(((two[0] + two[2]) - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn format_snapshot_storage_detail_shows_raw_size_when_compressed() {
+        assert_eq!(
+            format_snapshot_storage_detail(
+                24,
+                25 * 1024 * 1024,
+                524 * 1024 * 1024,
+                true
+            ),
+            "24 saved · 524.0 MB raw"
+        );
+        assert_eq!(
+            format_snapshot_storage_detail(3, 1024, 1024, true),
+            "3 saved"
+        );
+        assert_eq!(
+            format_snapshot_storage_detail(
+                24,
+                25 * 1024 * 1024,
+                524 * 1024 * 1024,
+                false
+            ),
+            "24 saved"
+        );
+    }
+
+    #[test]
+    fn timeline_snapshot_row_with_actions_dropdown_fits_narrow_widths() {
+        let pal = theme::palette(ThemeMode::Dark);
+        let commit = CommitInfo {
+            commit_hash: "0123456789abcdef".into(),
+            short_hash: "0123456".into(),
+            message: "Sync steam/elden_ring".into(),
+            timestamp: "2026-12-04 09:52:48 +0100".into(),
+            unix_time: chrono::Utc::now().timestamp() - 7200,
+            machine: Some("rog".into()),
+            label: Some("After Malenia".into()),
+            changed_files: vec!["ER0000.sl2".into()],
+            size_bytes: Some(138 * 1024 * 1024),
+        };
+        let meta = SnapshotRowMeta {
+            is_first: true,
+            is_latest: true,
+            is_actual_latest: true,
+            is_only: false,
+            is_busy: false,
+            in_trial: false,
+            can_try: true,
+            snap_size: commit.size_bytes,
+            prev_size: Some(110 * 1024 * 1024),
+            large_threshold_bytes: 95 * 1024 * 1024,
+        };
+        let game_id = GameId::new("steam:elden_ring");
+
+        for panel_width in [340.0_f32, 520.0, 760.0] {
+            let ctx = egui::Context::default();
+            let mut panel_rect = egui::Rect::NOTHING;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(panel_width + 64.0, 260.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_width(panel_width);
+                        ui.set_max_width(panel_width);
+                        let resp = ui.vertical(|ui| {
+                            ui.set_width(panel_width);
+                            let (act, toggle) = render_snapshot_header_row(
+                                ui, &pal, &game_id, &commit, &meta,
+                            );
+                            assert!(act.is_none());
+                            assert!(!toggle);
+                        });
+                        panel_rect = resp.response.rect;
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!(
+                panel_rect.width() <= panel_width + 1.0,
+                "panel_width={panel_width}: got width {}",
+                panel_rect.width()
+            );
+        }
     }
 }

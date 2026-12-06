@@ -4022,6 +4022,7 @@ pub fn human_bytes(bytes: u64) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameStorageStats {
     pub snapshot_bytes: u64,
+    pub snapshot_raw_bytes: u64,
     pub snapshot_count: usize,
     pub safety_bytes: u64,
     pub safety_count: usize,
@@ -4063,6 +4064,7 @@ pub fn compute_game_storage_stats(
             game.id.clone(),
             GameStorageStats {
                 snapshot_bytes: hist.disk_bytes,
+                snapshot_raw_bytes: hist.raw_bytes,
                 snapshot_count: hist.commit_count,
                 safety_bytes,
                 safety_count,

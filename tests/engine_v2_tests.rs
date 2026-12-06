@@ -3156,9 +3156,11 @@ fn storage_stats_report_snapshots_and_safety_backups_per_game() {
     let after_sync = compute_game_storage_stats(&cfg);
     assert_eq!(after_sync[&id_a].snapshot_count, 2);
     assert!(after_sync[&id_a].snapshot_bytes > 0);
+    assert!(after_sync[&id_a].snapshot_raw_bytes > 0);
     assert_eq!(after_sync[&id_a].safety_count, 0);
     assert_eq!(after_sync[&id_b].snapshot_count, 1);
     assert!(after_sync[&id_b].snapshot_bytes > 0);
+    assert!(after_sync[&id_b].snapshot_raw_bytes > 0);
 
     // Rollback Alpha creates a safety backup zip only for Alpha.
     let oldest = list_snapshots(&cfg, &id_a, "", 50)
@@ -3195,6 +3197,7 @@ fn storage_stats_report_snapshots_and_safety_backups_per_game() {
     let after_purge = compute_game_storage_stats(&cfg);
     assert_eq!(after_purge[&id_a].snapshot_count, 0);
     assert_eq!(after_purge[&id_a].snapshot_bytes, 0);
+    assert_eq!(after_purge[&id_a].snapshot_raw_bytes, 0);
     assert_eq!(after_purge[&id_a].safety_count, 0);
     assert_eq!(after_purge[&id_a].safety_bytes, 0);
     assert_eq!(after_purge[&id_b].snapshot_count, 1);

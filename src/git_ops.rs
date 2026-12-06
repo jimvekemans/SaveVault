@@ -1116,11 +1116,12 @@ pub fn list_commits_for_path(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PathHistoryStats {
     pub disk_bytes: u64,
+    pub raw_bytes: u64,
     pub commit_count: usize,
 }
 
-/// Computes compressed git blob disk usage (`objectsize:disk` across reachable objects in
-/// `HEAD`) and distinct commit counts for each normalized repository subpath prefix.
+/// Computes compressed git blob disk usage (`objectsize:disk`), unique uncompressed save
+/// bytes (`objectsize`), and distinct commit counts for each normalized repository subpath prefix.
 pub fn history_stats_by_prefix(
     repo_path: &Path,
     prefixes: &[String],
@@ -1158,26 +1159,39 @@ pub fn history_stats_by_prefix(
 
     let mut stats = vec![PathHistoryStats::default(); unique.len()];
 
-    // Pass 1: unique reachable blob objects -> batched `objectsize:disk`.
+    // Pass 1: unique reachable blob objects -> batched `objectsize` + `objectsize:disk`.
     let mut rev_list = git_base(repo_path);
-    rev_list.args(["rev-list", "--objects", "HEAD"]);
+    rev_list.args([
+        "-c",
+        "core.quotepath=false",
+        "rev-list",
+        "--objects",
+        "HEAD",
+    ]);
     let rev_raw = run_git_checked(rev_list, "rev-list --objects")?;
-    let mut object_refs: Vec<(&str, usize)> = Vec::new();
+    let mut object_refs: Vec<(&str, usize, bool)> = Vec::new();
     for line in rev_raw.lines() {
-        if let Some((oid, path)) = line.split_once(' ')
-            && let Some(idx) = match_prefix(path.trim())
-        {
-            object_refs.push((oid, idx));
+        if let Some((oid, path)) = line.split_once(' ') {
+            let trimmed = path.trim();
+            if let Some(idx) = match_prefix(trimmed) {
+                let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+                let is_meta = file_name == SNAPSHOT_META_FILE
+                    || crate::chunker::is_manifest_file_name(file_name);
+                object_refs.push((oid, idx, is_meta));
+            }
         }
     }
 
     if !object_refs.is_empty() {
         use std::io::{BufRead, BufReader, BufWriter};
         let mut cmd = git_base(repo_path);
-        cmd.args(["cat-file", "--batch-check=%(objecttype) %(objectsize:disk)"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args([
+            "cat-file",
+            "--batch-check=%(objecttype) %(objectsize) %(objectsize:disk)",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
             .context("Failed to run git cat-file --batch-check")?;
@@ -1189,7 +1203,7 @@ pub fn history_stats_by_prefix(
         let pipe_res: Result<()> = std::thread::scope(|s| {
             let writer = s.spawn(move || -> std::io::Result<()> {
                 let mut buf = BufWriter::new(&mut stdin);
-                for (oid, _) in object_slice {
+                for &(oid, _, _) in object_slice {
                     writeln!(buf, "{oid}")?;
                 }
                 buf.flush()?;
@@ -1200,12 +1214,18 @@ pub fn history_stats_by_prefix(
 
             for (row, line) in reader.lines().enumerate() {
                 let line = line?;
-                if let Some(&(_, prefix_idx)) = object_refs.get(row)
+                if let Some(&(_, prefix_idx, is_meta)) = object_refs.get(row)
                     && let Some(rest) = line.strip_prefix("blob ")
-                    && let Ok(bytes) = rest.trim().parse::<u64>()
+                    && let Some((raw_str, disk_str)) = rest.trim().split_once(' ')
+                    && let (Ok(raw_bytes), Ok(disk_bytes)) =
+                        (raw_str.parse::<u64>(), disk_str.parse::<u64>())
                 {
                     stats[prefix_idx].disk_bytes =
-                        stats[prefix_idx].disk_bytes.saturating_add(bytes);
+                        stats[prefix_idx].disk_bytes.saturating_add(disk_bytes);
+                    if !is_meta {
+                        stats[prefix_idx].raw_bytes =
+                            stats[prefix_idx].raw_bytes.saturating_add(raw_bytes);
+                    }
                 }
             }
             writer
@@ -1224,6 +1244,8 @@ pub fn history_stats_by_prefix(
     // Pass 2: count distinct commits touching each prefix.
     let mut log_cmd = git_base(repo_path);
     log_cmd.args([
+        "-c",
+        "core.quotepath=false",
         "log",
         "--format=%x1e%H",
         "--name-only",
@@ -1285,7 +1307,14 @@ pub fn tree_size_bytes_at(
     let profiles_prefix = format!("{profiles_exact}/");
 
     let mut cmd = git_base(repo_path);
-    cmd.args(["ls-tree", "-r", "-l", commit_hash]);
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "ls-tree",
+        "-r",
+        "-l",
+        commit_hash,
+    ]);
     if !norm_subpath.is_empty() {
         cmd.args(["--", &norm_subpath]);
     }
@@ -1918,6 +1947,37 @@ mod tests {
                 &format!("authorization: basic {expected_b64}").to_ascii_lowercase()
             ),
             "expected Authorization header in HTTP request, got:\n{received}"
+        );
+    }
+
+    #[test]
+    fn history_stats_by_prefix_reports_both_raw_and_compressed_disk_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        let game = repo.join("steam/compressible");
+        fs::create_dir_all(&game).unwrap();
+
+        let payload_one = vec![b'A'; 256 * 1024];
+        fs::write(game.join("slot1.sav"), &payload_one).unwrap();
+        fs::write(game.join(SNAPSHOT_META_FILE), b"{}").unwrap();
+        commit_all_if_changed(&repo, "snap 1").unwrap();
+
+        let payload_two = vec![b'B'; 256 * 1024];
+        fs::write(game.join("slot1.sav"), &payload_two).unwrap();
+        commit_all_if_changed(&repo, "snap 2").unwrap();
+
+        let stats = history_stats_by_prefix(&repo, &["steam/compressible".to_string()])
+            .unwrap();
+        let entry = &stats["steam/compressible"];
+        assert_eq!(entry.commit_count, 2);
+        assert_eq!(entry.raw_bytes, 512 * 1024);
+        assert!(entry.disk_bytes > 0);
+        assert!(
+            entry.raw_bytes > entry.disk_bytes,
+            "expected raw {} > compressed disk {}",
+            entry.raw_bytes,
+            entry.disk_bytes
         );
     }
 }
