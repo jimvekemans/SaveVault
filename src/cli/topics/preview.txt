@@ -1,0 +1,13 @@
+DRY-RUN AND PREVIEW MODE
+========================
+
+Inspect game detection changes without modifying config.json or secrets.json:
+  save_game_manager --detect
+  save_game_manager --detect --preview-file /tmp/scan-plan.json
+
+You can also pass --preview-file <FILE> to `--scan` to write the planned
+configuration state to <FILE> instead of writing live config.json/secrets.json:
+  save_game_manager --scan --preview-file /tmp/scan-plan.json
+
+When `--detect` runs without `--preview-file`, the plan is written under:
+  <log_dir>/preview/detect.plan.json

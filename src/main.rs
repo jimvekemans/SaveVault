@@ -1,18 +1,38 @@
 // Double-clicking SaveVault.exe must not open a console window behind the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use anyhow::Result;
-use save_game_manager::cli::{self, Next};
+use save_game_manager::cli::{self, CliError, Next};
+use std::process::ExitCode;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         attach_to_parent_console();
         exit_quietly_on_broken_pipe();
     }
-    match cli::run(args)? {
-        Next::OpenDesktopApp(start_window) => save_game_manager::app::run(start_window),
-        Next::Exit(exit) => std::process::exit(exit.code()),
+    let plain_diag = cli::should_use_plain_diagnostics(&args);
+    match cli::run(args) {
+        Ok(Next::OpenDesktopApp(start_window)) => {
+            if let Err(err) = save_game_manager::app::run(start_window) {
+                render_cli_error(CliError::Runtime(err), plain_diag);
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Next::Exit(exit)) => ExitCode::from(exit.code_u8()),
+        Err(err) => {
+            let code = err.exit_code();
+            render_cli_error(err, plain_diag);
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn render_cli_error(err: CliError, plain: bool) {
+    if plain {
+        eprintln!("error: {err}");
+    } else {
+        eprintln!("{:?}", miette::Report::new(err));
     }
 }
 
@@ -32,10 +52,13 @@ fn exit_quietly_on_broken_pipe() {
 #[cfg(windows)]
 fn attach_to_parent_console() {
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[allow(unsafe_code)]
+    // SAFETY: Standard Windows kernel32 FFI signature for AttachConsole.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(process_id: u32) -> i32;
     }
+    #[allow(unsafe_code)]
     // SAFETY: AttachConsole takes a plain process id and only changes this process's console.
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);

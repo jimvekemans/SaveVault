@@ -4,8 +4,12 @@ use super::*;
 const COMPACT_EDITOR_WIDTH: f32 = 820.0;
 const EDITOR_SIDE_BY_SIDE_MIN_WIDTH: f32 = 640.0;
 
-impl SaveGameManagerApp {
-    pub(super) fn render_save_editor_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+impl SaveVaultApp {
+    pub(super) fn render_save_editor_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         let mut open_path: Option<PathBuf> = None;
 
         glass_frame_1(pal).show(ui, |ui| {
@@ -259,7 +263,11 @@ impl SaveGameManagerApp {
                     let bak_note = bak_opt
                         .map(|p| format!(" (backup: {})", p.display()))
                         .unwrap_or_default();
-                    let msg = format!("Saved changes to {}{}", loaded.path.display(), bak_note);
+                    let msg = format!(
+                        "Saved changes to {}{}",
+                        loaded.path.display(),
+                        bak_note
+                    );
                     self.save_editor.last_message = Some((msg.clone(), false));
                     self.set_status(msg, false);
                     self.open_file_in_editor(&loaded.path);
@@ -299,7 +307,12 @@ impl SaveGameManagerApp {
                         ui,
                         |ui| {
                             ui.strong("Files in Save Folder");
-                            render_badge(ui, pal, &format!("{files_count}"), BadgeStyle::Subtle);
+                            render_badge(
+                                ui,
+                                pal,
+                                &format!("{files_count}"),
+                                BadgeStyle::Subtle,
+                            );
                         },
                         |ui| {
                             if ui
@@ -330,8 +343,10 @@ impl SaveGameManagerApp {
                             };
                             if self.available_files_cache.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("No files found in save folder.")
-                                        .color(pal.text_3),
+                                    egui::RichText::new(
+                                        "No files found in save folder.",
+                                    )
+                                    .color(pal.text_3),
                                 );
                                 return;
                             }

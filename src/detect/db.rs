@@ -20,8 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Upstream location of the manifest.
-pub const MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml";
+pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/refs/heads/data/data/manifest.yaml";
 const USER_AGENT: &str = concat!("savevault/", env!("CARGO_PKG_VERSION"));
 const MAX_MANIFEST_BYTES: u64 = 96 * 1024 * 1024;
 
@@ -278,10 +277,12 @@ impl SaveDb {
                 db.by_lutris.insert(slug.to_lowercase(), idx);
             }
             db.by_name.entry(title_key(&g.title)).or_insert(idx);
-            db.normalized.push((super::title::normalize_title(&g.title), idx));
+            db.normalized
+                .push((super::title::normalize_title(&g.title), idx));
             for alias in &g.aliases {
                 db.by_name.entry(title_key(alias)).or_insert(idx);
-                db.normalized.push((super::title::normalize_title(alias), idx));
+                db.normalized
+                    .push((super::title::normalize_title(alias), idx));
             }
             for dir in &g.install_dirs {
                 db.by_install_dir
@@ -304,8 +305,8 @@ impl SaveDb {
 
     /// Parses the upstream manifest YAML, keeping only games that list file locations.
     pub fn from_manifest_yaml(yaml: &[u8]) -> Result<Self> {
-        let raw: BTreeMap<String, RawGame> =
-            serde_norway::from_slice(yaml).context("Could not parse the save location manifest")?;
+        let raw: BTreeMap<String, RawGame> = serde_norway::from_slice(yaml)
+            .context("Could not parse the save location manifest")?;
 
         // An alias may point at another alias; follow the chain to the entry that has files.
         let resolve = |start: &str| -> String {
@@ -321,7 +322,10 @@ impl SaveDb {
         let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
         for (title, game) in &raw {
             if let Some(target) = &game.alias {
-                aliases.entry(resolve(target)).or_default().push(title.clone());
+                aliases
+                    .entry(resolve(target))
+                    .or_default()
+                    .push(title.clone());
             }
         }
 
@@ -392,7 +396,9 @@ impl SaveDb {
     }
 
     pub fn by_lutris_slug(&self, slug: &str) -> Option<&DbGame> {
-        self.by_lutris.get(&slug.to_lowercase()).map(|&i| &self.games[i])
+        self.by_lutris
+            .get(&slug.to_lowercase())
+            .map(|&i| &self.games[i])
     }
 
     /// Looks a game up by title, tolerating edition / remaster suffixes.
@@ -423,13 +429,16 @@ impl SaveDb {
                     }
                     best = Some((score, *idx));
                 }
-                Some((_, top_idx)) if top_idx != *idx && score > runner_up => runner_up = score,
+                Some((_, top_idx)) if top_idx != *idx && score > runner_up => {
+                    runner_up = score
+                }
                 None => best = Some((score, *idx)),
                 _ => {}
             }
         }
         let (score, idx) = best?;
-        (score >= FUZZY_THRESHOLD && score - runner_up >= FUZZY_MARGIN).then(|| &self.games[idx])
+        (score >= FUZZY_THRESHOLD && score - runner_up >= FUZZY_MARGIN)
+            .then(|| &self.games[idx])
     }
 
     /// The entry for `name` in a small manifest shipped with one game (a "secondary manifest"):
@@ -462,7 +471,10 @@ impl SaveDb {
             enc.finish()?.flush()?;
         }
         fs::rename(&tmp, dir.join(INDEX_FILE))?;
-        fs::write(dir.join(META_FILE), serde_json::to_string_pretty(&self.meta)?)?;
+        fs::write(
+            dir.join(META_FILE),
+            serde_json::to_string_pretty(&self.meta)?,
+        )?;
         Ok(())
     }
 
@@ -474,8 +486,11 @@ impl SaveDb {
         }
         let file = File::open(&index)
             .with_context(|| format!("Failed to open {}", index.display()))?;
-        let games: Vec<DbGame> = serde_json::from_reader(BufReader::new(GzDecoder::new(file)))
-            .with_context(|| format!("Corrupt save location index {}", index.display()))?;
+        let games: Vec<DbGame> =
+            serde_json::from_reader(BufReader::new(GzDecoder::new(file)))
+                .with_context(|| {
+                    format!("Corrupt save location index {}", index.display())
+                })?;
         let meta = read_meta(dir);
         Ok(Some(Self::from_games(games, meta)))
     }
@@ -488,12 +503,9 @@ fn read_meta(dir: &Path) -> DbMeta {
         .unwrap_or_default()
 }
 
-/// Default cache folder for the database.
+/// Default cache folder for the database (inside `SAVEVAULT_DATA_DIR` when set).
 pub fn default_db_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("save_game_manager")
-        .join("detection")
+    crate::config::default_data_dir().join("detection")
 }
 
 /// When the cached database is checked against the published one.
@@ -511,7 +523,11 @@ pub fn update_database(dir: &Path, refresh: Refresh) -> Result<UpdateOutcome> {
 }
 
 /// Same as [`update_database`] with an explicit source URL.
-pub fn update_database_from(dir: &Path, url: &str, refresh: Refresh) -> Result<UpdateOutcome> {
+pub fn update_database_from(
+    dir: &Path,
+    url: &str,
+    refresh: Refresh,
+) -> Result<UpdateOutcome> {
     let mut meta = read_meta(dir);
     // An index written by an older build lacks newer fields: fetch it afresh once.
     let outdated = meta.index_version < INDEX_VERSION;
@@ -530,9 +546,9 @@ pub fn update_database_from(dir: &Path, url: &str, refresh: Refresh) -> Result<U
     if have_index && let Some(etag) = &meta.etag {
         req = req.header("If-None-Match", etag);
     }
-    let mut resp = req
-        .call()
-        .map_err(|e| anyhow::anyhow!("Could not download the save location database: {e}"))?;
+    let mut resp = req.call().map_err(|e| {
+        anyhow::anyhow!("Could not download the save location database: {e}")
+    })?;
 
     if resp.status().as_u16() == 304 {
         meta.checked_at = Some(Utc::now());
@@ -618,12 +634,19 @@ mod tests {
         let er = db.by_steam_id(1245620).unwrap();
         assert_eq!(er.title, "Elden Ring");
         assert_eq!(er.files.len(), 2);
-        assert!(er.files.iter().any(|f| f.save && f.path.ends_with("<storeUserId>")));
+        assert!(
+            er.files
+                .iter()
+                .any(|f| f.save && f.path.ends_with("<storeUserId>"))
+        );
         assert!(er.files.iter().any(|f| f.config && !f.save));
         assert_eq!(er.files[0].when[0].os.as_deref(), Some("windows"));
 
         assert_eq!(db.by_title("ELDEN RING").unwrap().title, "Elden Ring");
-        assert_eq!(db.by_install_dir_name("elden ring").unwrap().title, "Elden Ring");
+        assert_eq!(
+            db.by_install_dir_name("elden ring").unwrap().title,
+            "Elden Ring"
+        );
         assert_eq!(db.by_steam_id(78).unwrap().title, "Klaus");
         assert_eq!(db.by_lutris_slug("Klaus-Game").unwrap().title, "Klaus");
         assert_eq!(db.by_title("-KLAUS-").unwrap().title, "Klaus");
@@ -649,7 +672,11 @@ mod tests {
         assert_eq!(loaded.games, db.games);
         assert_eq!(loaded.meta.etag.as_deref(), Some("\"abc\""));
         assert!(loaded.by_steam_id(1245620).is_some());
-        assert!(SaveDb::load_from_dir(&tmp.path().join("nope")).unwrap().is_none());
+        assert!(
+            SaveDb::load_from_dir(&tmp.path().join("nope"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

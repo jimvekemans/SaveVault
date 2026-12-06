@@ -1,11 +1,12 @@
-use crate::models::GameId;
 use crate::chunker::{normalize_rel_path, reassemble_or_copy_dir};
 use crate::git_ops::{
-    checkout_path_at_commit, git_command, init_or_open_local_repo, list_commits_for_path, pull_from_remote,
+    checkout_path_at_commit, git_command, init_or_open_local_repo,
+    list_commits_for_path, pull_from_remote_with_url,
 };
-use crate::models::{RemoteMode, 
-    AppConfig, AuthMethod, GameEntry, Provider, RepoGameCatalogEntry, RepoMetadataManifest, SaveStateLabel,
-    SyncSelectionMode,
+use crate::models::GameId;
+use crate::models::{
+    AppConfig, AuthMethod, GameEntry, Provider, RemoteMode, RepoGameCatalogEntry,
+    RepoMetadataManifest, SaveStateLabel, SyncSelectionMode,
 };
 use crate::providers::{scan_provider_libraries, slugify_game_name};
 use crate::safety::{create_safety_backup, extract_archive, is_supported_archive};
@@ -66,7 +67,9 @@ fn title_from_slug(slug: &str) -> String {
             let mut chars = w.chars();
             match chars.next() {
                 None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                Some(first) => {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                }
             }
         })
         .collect::<Vec<_>>()
@@ -102,7 +105,8 @@ pub fn inspect_repository(repo_path: &Path) -> Result<RepoInspection> {
         .unwrap_or_default();
 
     // Also scan disk directories in case folders were added without updating metadata.
-    let detected_provider_layout = gather_disk_games(repo_path, manifest.as_ref(), &mut catalog);
+    let detected_provider_layout =
+        gather_disk_games(repo_path, manifest.as_ref(), &mut catalog);
 
     if manifest.is_none() {
         separate_folder_per_provider = detected_provider_layout;
@@ -111,7 +115,11 @@ pub fn inspect_repository(repo_path: &Path) -> Result<RepoInspection> {
     let mut games = catalog.games;
     gather_commit_labels(repo_path, &mut games, &mut labels);
 
-    games.sort_by(|a, b| a.game_slug.cmp(&b.game_slug).then(a.provider.cmp(&b.provider)));
+    games.sort_by(|a, b| {
+        a.game_slug
+            .cmp(&b.game_slug)
+            .then(a.provider.cmp(&b.provider))
+    });
 
     Ok(RepoInspection {
         repo_path: repo_path.to_path_buf(),
@@ -130,7 +138,10 @@ struct RepoCatalog {
 impl RepoCatalog {
     fn from_games(games: Vec<RepoGameCatalogEntry>) -> Self {
         let seen_subpaths = games.iter().map(|g| g.repo_subpath.clone()).collect();
-        Self { games, seen_subpaths }
+        Self {
+            games,
+            seen_subpaths,
+        }
     }
 
     fn insert_game(&mut self, provider: Provider, slug: String, subpath: String) {
@@ -180,7 +191,11 @@ fn gather_disk_games(
     detected_provider_layout
 }
 
-fn gather_provider_folder_games(provider_dir: &Path, provider: Provider, catalog: &mut RepoCatalog) {
+fn gather_provider_folder_games(
+    provider_dir: &Path,
+    provider: Provider,
+    catalog: &mut RepoCatalog,
+) {
     if let Ok(sub_entries) = fs::read_dir(provider_dir) {
         for game_entry in sub_entries.flatten() {
             let gpath = game_entry.path();
@@ -213,7 +228,9 @@ fn gather_commit_labels(
         .collect();
 
     for g in games {
-        if let Ok(commits) = list_commits_for_path(repo_path, Path::new(&g.repo_subpath)) {
+        if let Ok(commits) =
+            list_commits_for_path(repo_path, Path::new(&g.repo_subpath))
+        {
             if g.active_save_label.is_none()
                 && let Some(first) = commits.first()
                 && let Some(lbl) = &first.label
@@ -271,7 +288,7 @@ fn clone_or_sync_source_into_local(
                 }
             } else {
                 init_or_open_local_repo(local_repo_path, Some(src))?;
-                pull_from_remote(local_repo_path, auth)?;
+                pull_from_remote_with_url(local_repo_path, auth, Some(src))?;
             }
         } else {
             copy_dir_all(src_path, local_repo_path)?;
@@ -280,7 +297,7 @@ fn clone_or_sync_source_into_local(
     } else {
         // Remote URL (https://, git@, ssh://)
         init_or_open_local_repo(local_repo_path, Some(src))?;
-        pull_from_remote(local_repo_path, auth)?;
+        pull_from_remote_with_url(local_repo_path, auth, Some(src))?;
     }
 
     Ok(())
@@ -315,15 +332,18 @@ pub fn reinstate_full_structure(
             continue;
         }
 
-        let target_save_dir = if let Some(existing) = config.games.iter().find(|g| g.id == entry.id) {
-            existing.save_dir.clone()
-        } else if let Some(found) = discovered_save_map.get(&(entry.provider, entry.game_slug.clone())) {
-            found.clone()
-        } else {
-            fallback_saves_root
-                .join(entry.provider.slug())
-                .join(&entry.game_slug)
-        };
+        let target_save_dir =
+            if let Some(existing) = config.games.iter().find(|g| g.id == entry.id) {
+                existing.save_dir.clone()
+            } else if let Some(found) =
+                discovered_save_map.get(&(entry.provider, entry.game_slug.clone()))
+            {
+                found.clone()
+            } else {
+                fallback_saves_root
+                    .join(entry.provider.slug())
+                    .join(&entry.game_slug)
+            };
 
         let restored = reassemble_or_copy_dir(
             &repo_game_dir,
@@ -396,7 +416,7 @@ pub fn prepare_external_repo(
         return Ok(as_path.to_path_buf());
     }
     init_or_open_local_repo(cache_dir, Some(src))?;
-    pull_from_remote(cache_dir, auth)?;
+    pull_from_remote_with_url(cache_dir, auth, Some(src))?;
     Ok(cache_dir.to_path_buf())
 }
 
@@ -418,14 +438,20 @@ pub fn import_game_from_external_repo(
                 .arg(external_repo_path)
                 .arg(tmp.path())
                 .output()
-                .context("Failed to clone external repository for historical checkout")?;
+                .context(
+                    "Failed to clone external repository for historical checkout",
+                )?;
             if !clone_out.status.success() {
                 bail!(
                     "Failed to stage external repository: {}",
                     String::from_utf8_lossy(&clone_out.stderr).trim()
                 );
             }
-            checkout_path_at_commit(tmp.path(), commit_hash, Path::new(&req.source_game.repo_subpath))?;
+            checkout_path_at_commit(
+                tmp.path(),
+                commit_hash,
+                Path::new(&req.source_game.repo_subpath),
+            )?;
         } else {
             copy_dir_all(external_repo_path, tmp.path())?;
         }
@@ -535,7 +561,12 @@ pub fn import_online_save(
 
     // Create a safety backup commit of any existing local saves before overwriting.
     if req.backup_existing_before_import && dir_has_any_file(&req.target_save_dir) {
-        sync_game_with_label(config, &game_id, Some("Pre-import backup"), RemoteMode::LocalOnly)?;
+        sync_game_with_label(
+            config,
+            &game_id,
+            Some("Pre-import backup"),
+            RemoteMode::LocalOnly,
+        )?;
     }
     if let Some(game) = config.games.iter().find(|g| g.id == game_id) {
         create_safety_backup(config, game, "before import")?;

@@ -33,15 +33,18 @@ pub fn delete_staging_dir(game: &GameEntry) -> Result<bool> {
     if !dir.exists() {
         return Ok(false);
     }
-    fs::remove_dir_all(&dir)
-        .with_context(|| format!("Failed to remove registry staging {}", dir.display()))?;
+    fs::remove_dir_all(&dir).with_context(|| {
+        format!("Failed to remove registry staging {}", dir.display())
+    })?;
     Ok(true)
 }
 
 fn staging_dir_in(data_dir: &Path, game: &GameEntry) -> PathBuf {
-    data_dir
-        .join("registry")
-        .join(format!("{}_{}", game.provider.slug(), game.game_slug))
+    data_dir.join("registry").join(format!(
+        "{}_{}",
+        game.provider.slug(),
+        game.game_slug
+    ))
 }
 
 /// The Wine prefix folder (the one containing `user.reg`) for `game`, if it runs in one.
@@ -54,7 +57,8 @@ fn wine_prefix(game: &GameEntry) -> Option<PathBuf> {
 
 /// True when this PC has a registry SaveVault can read for `game`.
 pub fn supported(game: &GameEntry) -> bool {
-    wine_prefix(game).is_some() || (Platform::current() == Platform::Windows && game.prefix_dir.is_none())
+    wine_prefix(game).is_some()
+        || (Platform::current() == Platform::Windows && game.prefix_dir.is_none())
 }
 
 /// True when `game` has registry keys to look after and somewhere to read them from.
@@ -76,7 +80,11 @@ pub fn ensure_registry_root(game: &mut GameEntry) {
     if game.save_dir == staging {
         return;
     }
-    match game.extra_roots.iter_mut().find(|r| r.id == REGISTRY_ROOT_ID) {
+    match game
+        .extra_roots
+        .iter_mut()
+        .find(|r| r.id == REGISTRY_ROOT_ID)
+    {
         Some(root) => root.path = staging,
         None => game.extra_roots.push(SaveRoot {
             id: REGISTRY_ROOT_ID.to_string(),
@@ -119,14 +127,16 @@ fn parse_wine_reg(text: &str) -> WineRegFile {
             if let Some(done) = current.take() {
                 file.sections.push(done);
             }
-            let key = line[1..line.rfind(']').unwrap_or(line.len())].replace("\\\\", "\\");
+            let key =
+                line[1..line.rfind(']').unwrap_or(line.len())].replace("\\\\", "\\");
             current = Some(Section {
                 key,
                 lines: vec![line.to_string()],
             });
         } else if let Some(section) = current.as_mut() {
             if line.trim().is_empty() {
-                file.sections.push(current.take().expect("section in progress"));
+                file.sections
+                    .push(current.take().expect("section in progress"));
             } else {
                 section.lines.push(line.to_string());
             }
@@ -263,16 +273,22 @@ fn import_into_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<u
         let before = file.sections.clone();
         // Replace the game's keys as a whole so values removed in the snapshot go away too,
         // and never touch anything outside them.
-        file.sections.retain(|s| !wanted.iter().any(|w| under_key(&s.key, w)));
         file.sections
-            .extend(exported.into_iter().filter(|s| wanted.iter().any(|w| under_key(&s.key, w))));
+            .retain(|s| !wanted.iter().any(|w| under_key(&s.key, w)));
+        file.sections.extend(
+            exported
+                .into_iter()
+                .filter(|s| wanted.iter().any(|w| under_key(&s.key, w))),
+        );
         if file.sections == before {
             continue;
         }
         let rendered = render_wine_reg(&file);
         let tmp = hive_path.with_extension("reg.sgm_tmp");
-        fs::write(&tmp, rendered).with_context(|| format!("Failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &hive_path).with_context(|| format!("Failed to update {}", hive_path.display()))?;
+        fs::write(&tmp, rendered)
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &hive_path)
+            .with_context(|| format!("Failed to update {}", hive_path.display()))?;
         written += 1;
     }
     Ok(written)
@@ -303,7 +319,11 @@ fn windows_file_name(key: &str) -> String {
 fn export_from_windows(game: &GameEntry, staging: &Path) -> Result<bool> {
     fs::create_dir_all(staging)?;
     let mut changed = false;
-    for key in game.registry_keys.iter().flat_map(|k| windows_key_variants(k)) {
+    for key in game
+        .registry_keys
+        .iter()
+        .flat_map(|k| windows_key_variants(k))
+    {
         let target = staging.join(windows_file_name(&key));
         let tmp = target.with_extension("reg.sgm_tmp");
         let exported = Command::new("reg")
@@ -336,7 +356,11 @@ fn export_from_windows(game: &GameEntry, staging: &Path) -> Result<bool> {
 
 fn import_into_windows(game: &GameEntry, staging: &Path) -> Result<usize> {
     let mut written = 0usize;
-    for key in game.registry_keys.iter().flat_map(|k| windows_key_variants(k)) {
+    for key in game
+        .registry_keys
+        .iter()
+        .flat_map(|k| windows_key_variants(k))
+    {
         let file = staging.join(windows_file_name(&key));
         if !file.is_file() {
             continue;
@@ -392,11 +416,19 @@ pub fn refresh_export(game: &GameEntry, effort: ExportEffort) -> Result<bool> {
     refresh_export_in(game, &staging_dir(game), effort)
 }
 
-fn refresh_export_in(game: &GameEntry, staging: &Path, effort: ExportEffort) -> Result<bool> {
+fn refresh_export_in(
+    game: &GameEntry,
+    staging: &Path,
+    effort: ExportEffort,
+) -> Result<bool> {
     if let Some(prefix) = wine_prefix(game) {
         // Kept outside the staging folder so it never becomes part of a snapshot.
         let stamp_file = staging.with_extension("stamp");
-        let stamp = format!("{}|{}", wine_source_stamp(&prefix), game.registry_keys.join(";"));
+        let stamp = format!(
+            "{}|{}",
+            wine_source_stamp(&prefix),
+            game.registry_keys.join(";")
+        );
         if fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str()) {
             return Ok(false);
         }
@@ -426,7 +458,11 @@ fn apply_to_registry_from(game: &GameEntry, staging: &Path) -> Result<usize> {
     if let Some(prefix) = wine_prefix(game) {
         let written = import_into_wine(game, &prefix, staging)?;
         // The prefix now matches the staging folder; do not re-export it as a "change".
-        let stamp = format!("{}|{}", wine_source_stamp(&prefix), game.registry_keys.join(";"));
+        let stamp = format!(
+            "{}|{}",
+            wine_source_stamp(&prefix),
+            game.registry_keys.join(";")
+        );
         let _ = fs::write(staging.with_extension("stamp"), stamp);
         return Ok(written);
     }
@@ -480,7 +516,11 @@ mod tests {
         let parsed = parse_wine_reg(USER_REG);
         assert_eq!(parsed.sections.len(), 4);
         assert_eq!(parsed.sections[1].key, "Software\\Vendor\\Game");
-        assert_eq!(parsed.sections[2].lines.len(), 4, "continuation lines stay with their value");
+        assert_eq!(
+            parsed.sections[2].lines.len(),
+            4,
+            "continuation lines stay with their value"
+        );
         assert_eq!(render_wine_reg(&parsed), USER_REG);
     }
 
@@ -497,10 +537,15 @@ mod tests {
         assert!(refresh_export_in(&game, &staging, ExportEffort::Full).unwrap());
         let exported = fs::read_to_string(staging.join("user.reg.sections")).unwrap();
         assert!(exported.contains("\"Progress\"=dword:00000007"));
-        assert!(exported.contains("[Software\\\\Vendor\\\\Game\\\\Slots]"), "sub-keys are included");
+        assert!(
+            exported.contains("[Software\\\\Vendor\\\\Game\\\\Slots]"),
+            "sub-keys are included"
+        );
         assert!(!exported.contains("OtherVendor") && !exported.contains("GameTwo"));
         // Nothing changed in the prefix: the next look costs no work and reports no change.
-        assert!(!refresh_export_in(&game, &staging, ExportEffort::OnlyIfCheap).unwrap());
+        assert!(
+            !refresh_export_in(&game, &staging, ExportEffort::OnlyIfCheap).unwrap()
+        );
 
         // The game then overwrites its progress and drops a slot, and some other program
         // changes its own key.
@@ -515,8 +560,14 @@ mod tests {
         let restored = fs::read_to_string(prefix.join("user.reg")).unwrap();
         assert!(restored.contains("\"Progress\"=dword:00000007"));
         assert!(restored.contains("\"Slot1\"=hex:01,02,\\\n  03,04"));
-        assert!(restored.contains("changed by the other program"), "other keys are not rolled back");
-        assert!(restored.contains("\"Unrelated\"=\"stays\""), "a key that only shares a name prefix is untouched");
+        assert!(
+            restored.contains("changed by the other program"),
+            "other keys are not rolled back"
+        );
+        assert!(
+            restored.contains("\"Unrelated\"=\"stays\""),
+            "a key that only shares a name prefix is untouched"
+        );
         assert!(restored.starts_with("WINE REGISTRY Version 2\n"));
         // Restoring again changes nothing.
         assert_eq!(apply_to_registry_from(&game, &staging).unwrap(), 0);
@@ -528,13 +579,25 @@ mod tests {
             wine_targets("HKEY_LOCAL_MACHINE/SOFTWARE/Vendor/Game"),
             Some((
                 "system.reg",
-                vec!["SOFTWARE\\Vendor\\Game".to_string(), "Software\\Wow6432Node\\Vendor\\Game".to_string()]
+                vec![
+                    "SOFTWARE\\Vendor\\Game".to_string(),
+                    "Software\\Wow6432Node\\Vendor\\Game".to_string()
+                ]
             ))
         );
-        assert_eq!(wine_targets("HKEY_CURRENT_USER/Software/A").unwrap().0, "user.reg");
+        assert_eq!(
+            wine_targets("HKEY_CURRENT_USER/Software/A").unwrap().0,
+            "user.reg"
+        );
         assert_eq!(wine_targets("HKEY_USERS/x"), None);
-        assert!(under_key("software\\vendor\\game\\slots", "Software\\Vendor\\Game"));
-        assert!(!under_key("Software\\Vendor\\GameTwo", "Software\\Vendor\\Game"));
+        assert!(under_key(
+            "software\\vendor\\game\\slots",
+            "Software\\Vendor\\Game"
+        ));
+        assert!(!under_key(
+            "Software\\Vendor\\GameTwo",
+            "Software\\Vendor\\Game"
+        ));
     }
 
     #[test]

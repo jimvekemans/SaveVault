@@ -10,10 +10,10 @@
 //! Importing never deletes anything: files from the backup are laid over the game's current
 //! save folders after a safety zip of what is there now.
 
+use crate::files::{FileAccess, resolve_symlink_target, write_file_atomically};
 use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
 use crate::safety::create_safety_backup;
-use crate::files::{FileAccess, resolve_symlink_target, write_file_atomically};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -81,8 +81,10 @@ struct LatestFile {
 
 fn load_mapping(game_dir: &Path) -> Result<Mapping> {
     let path = game_dir.join("mapping.yaml");
-    let raw = fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    serde_norway::from_slice(&raw).with_context(|| format!("{} is not a Ludusavi mapping", path.display()))
+    let raw = fs::read(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    serde_norway::from_slice(&raw)
+        .with_context(|| format!("{} is not a Ludusavi mapping", path.display()))
 }
 
 /// The newest state: the last full backup with its last differential applied.
@@ -157,14 +159,20 @@ pub fn list_games(backup_root: &Path) -> Result<Vec<LudusaviGame>> {
 fn split_original(original: &str) -> Option<(String, Vec<String>)> {
     let unified = original.replace('\\', "/");
     let (drive, rest) = match unified.split_once(":/") {
-        Some((letter, rest)) if letter.len() == 1 && letter.chars().all(|c| c.is_ascii_alphabetic()) => {
+        Some((letter, rest))
+            if letter.len() == 1 && letter.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
             (format!("{letter}:"), rest.to_string())
         }
         _ if unified.starts_with("//") => return None,
         _ if unified.starts_with('/') => (String::new(), unified[1..].to_string()),
         _ => return None,
     };
-    let parts: Vec<String> = rest.split('/').filter(|p| !p.is_empty()).map(str::to_string).collect();
+    let parts: Vec<String> = rest
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
     if parts.is_empty() || parts.iter().any(|p| p == ".." || p == ".") {
         return None;
     }
@@ -192,17 +200,23 @@ fn validate_backup_name(name: &str) -> Result<()> {
     if name == "." {
         return Ok(());
     }
-    crate::files::validate_file_name(name)
-        .with_context(|| format!("Unsupported backup name in Ludusavi mapping: '{name}'"))
+    crate::files::validate_file_name(name).with_context(|| {
+        format!("Unsupported backup name in Ludusavi mapping: '{name}'")
+    })
 }
 
 /// Validates a drive sub-folder name from `mapping.yaml`: a single normal component.
 fn validate_drive_folder(name: &str) -> Result<()> {
-    crate::files::validate_file_name(name)
-        .with_context(|| format!("Unsupported drive folder in Ludusavi mapping: '{name}'"))
+    crate::files::validate_file_name(name).with_context(|| {
+        format!("Unsupported drive folder in Ludusavi mapping: '{name}'")
+    })
 }
 
-fn read_backed_up_file(game_dir: &Path, mapping: &Mapping, file: &LatestFile) -> Result<Vec<u8>> {
+fn read_backed_up_file(
+    game_dir: &Path,
+    mapping: &Mapping,
+    file: &LatestFile,
+) -> Result<Vec<u8>> {
     validate_backup_name(&file.backup_name)?;
     let (drive, parts) = split_original(&file.original)
         .with_context(|| format!("Unsupported path in backup: {}", file.original))?;
@@ -273,13 +287,19 @@ fn dir_components(path: &Path) -> Vec<String> {
 /// trailing folders appear in that path: `.../AppData/Roaming/Game` matches
 /// `C:/Users/someone/AppData/Roaming/Game/slot1.sav`, giving `slot1.sav`.
 fn place_in_roots(parts: &[String], roots: &[SaveRoot]) -> Option<(String, PathBuf)> {
-    let dirs: Vec<String> = parts[..parts.len() - 1].iter().map(|p| p.to_lowercase()).collect();
+    let dirs: Vec<String> = parts[..parts.len() - 1]
+        .iter()
+        .map(|p| p.to_lowercase())
+        .collect();
     let mut best: Option<(usize, &SaveRoot, usize)> = None;
     for root in roots {
         let root_dirs = dir_components(&root.path);
         for end in (1..=dirs.len()).rev() {
             let mut k = 0;
-            while k < end && k < root_dirs.len() && dirs[end - 1 - k] == root_dirs[root_dirs.len() - 1 - k] {
+            while k < end
+                && k < root_dirs.len()
+                && dirs[end - 1 - k] == root_dirs[root_dirs.len() - 1 - k]
+            {
                 k += 1;
             }
             if k > 0 && best.is_none_or(|(len, _, _)| k > len) {
@@ -303,7 +323,8 @@ pub fn plan_import(game_dir: &Path, target: &GameEntry) -> Result<ImportPlan> {
         ..Default::default()
     };
     for file in files {
-        let placed = split_original(&file.original).and_then(|(_, parts)| place_in_roots(&parts, &roots));
+        let placed = split_original(&file.original)
+            .and_then(|(_, parts)| place_in_roots(&parts, &roots));
         match placed {
             Some((root_id, relative)) => plan.matched.push(PlannedFile {
                 original: file.original,
@@ -328,7 +349,11 @@ pub struct ImportOutcome {
 
 /// Lays the newest state of a Ludusavi backup over the save folders of tracked game `game_id`.
 /// Existing files are zipped first; nothing is deleted. Take a snapshot afterwards to record it.
-pub fn import_into_game(config: &AppConfig, game_dir: &Path, game_id: &GameId) -> Result<ImportOutcome> {
+pub fn import_into_game(
+    config: &AppConfig,
+    game_dir: &Path,
+    game_id: &GameId,
+) -> Result<ImportOutcome> {
     let target = config
         .games
         .iter()
@@ -361,7 +386,10 @@ pub fn import_into_game(config: &AppConfig, game_dir: &Path, game_id: &GameId) -
             .iter()
             .find(|r| r.id == planned.root_id)
             .context("save folder vanished")?;
-        staged.push((root.path.join(&planned.relative), read_backed_up_file(game_dir, &mapping, file)?));
+        staged.push((
+            root.path.join(&planned.relative),
+            read_backed_up_file(game_dir, &mapping, file)?,
+        ));
     }
 
     let safety_backup = create_safety_backup(config, target, "before Ludusavi import")?;
@@ -409,7 +437,12 @@ mod tests {
         let names: Vec<&str> = games.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["game1", "game1-zipped"]);
         for game in &games {
-            assert_eq!((game.files, game.bytes, game.backups), (2, 3, 1), "{}", game.name);
+            assert_eq!(
+                (game.files, game.bytes, game.backups),
+                (2, 3, 1),
+                "{}",
+                game.name
+            );
             assert!(game.latest.is_some());
         }
     }
@@ -426,8 +459,15 @@ mod tests {
             cfg.games.push(game_with_saves(&saves));
 
             // "X:/file1.txt" has no folder in common with the save dir: nothing is guessed.
-            let none = import_into_game(&cfg, &fixtures().join(fixture), &GameId::new("other:game1"));
-            assert!(none.is_err(), "{fixture}: files outside every tracked folder are not imported");
+            let none = import_into_game(
+                &cfg,
+                &fixtures().join(fixture),
+                &GameId::new("other:game1"),
+            );
+            assert!(
+                none.is_err(),
+                "{fixture}: files outside every tracked folder are not imported"
+            );
             assert!(!saves.join("file1.txt").exists());
         }
     }
@@ -449,8 +489,11 @@ mod tests {
     /// Builds a backup with a full and a differential, as Ludusavi writes them.
     fn write_backup_with_differential(root: &Path) -> PathBuf {
         let game = root.join("My Game");
-        let full = game.join("backup-20240101T000000Z/drive-C/Users/alice/AppData/Roaming/MyGame");
-        let diff = game.join("backup-20240102T000000Z-diff/drive-C/Users/alice/AppData/Roaming/MyGame");
+        let full = game
+            .join("backup-20240101T000000Z/drive-C/Users/alice/AppData/Roaming/MyGame");
+        let diff = game.join(
+            "backup-20240102T000000Z-diff/drive-C/Users/alice/AppData/Roaming/MyGame",
+        );
         fs::create_dir_all(&full).unwrap();
         fs::create_dir_all(&diff).unwrap();
         fs::write(full.join("slot1.sav"), b"old").unwrap();
@@ -495,7 +538,9 @@ backups:
         let tmp = TempDir::new().unwrap();
         let backup = write_backup_with_differential(&tmp.path().join("ludusavi"));
         // Same game under Proton on this machine, with another user name.
-        let saves = tmp.path().join("pfx/drive_c/users/steamuser/AppData/Roaming/MyGame");
+        let saves = tmp
+            .path()
+            .join("pfx/drive_c/users/steamuser/AppData/Roaming/MyGame");
         fs::create_dir_all(&saves).unwrap();
         fs::write(saves.join("slot1.sav"), b"local").unwrap();
         fs::write(saves.join("local-only.sav"), b"mine").unwrap();
@@ -504,19 +549,41 @@ backups:
 
         let listed = list_games(&tmp.path().join("ludusavi")).unwrap();
         assert_eq!((listed[0].files, listed[0].bytes), (4, 6 + 3 + 3 + 1));
-        assert_eq!(listed[0].latest.unwrap().to_rfc3339(), "2024-01-02T00:00:00+00:00");
+        assert_eq!(
+            listed[0].latest.unwrap().to_rfc3339(),
+            "2024-01-02T00:00:00+00:00"
+        );
 
         let plan = plan_import(&backup, &cfg.games[0]).unwrap();
         assert_eq!(plan.matched.len(), 3);
-        assert_eq!(plan.unmatched, ["C:/Users/alice/Documents/Elsewhere/notes.txt"]);
+        assert_eq!(
+            plan.unmatched,
+            ["C:/Users/alice/Documents/Elsewhere/notes.txt"]
+        );
 
-        let outcome = import_into_game(&cfg, &backup, &GameId::new("other:game1")).unwrap();
+        let outcome =
+            import_into_game(&cfg, &backup, &GameId::new("other:game1")).unwrap();
         assert_eq!(outcome.restored, 3);
-        assert_eq!(fs::read(saves.join("slot1.sav")).unwrap(), b"newer!", "differential wins");
-        assert_eq!(fs::read(saves.join("slot2.sav")).unwrap(), b"two", "inherited from the full backup");
+        assert_eq!(
+            fs::read(saves.join("slot1.sav")).unwrap(),
+            b"newer!",
+            "differential wins"
+        );
+        assert_eq!(
+            fs::read(saves.join("slot2.sav")).unwrap(),
+            b"two",
+            "inherited from the full backup"
+        );
         assert_eq!(fs::read(saves.join("sub/added.sav")).unwrap(), b"add");
-        assert!(!saves.join("deleted.sav").exists(), "removed in the differential");
-        assert_eq!(fs::read(saves.join("local-only.sav")).unwrap(), b"mine", "nothing local is deleted");
+        assert!(
+            !saves.join("deleted.sav").exists(),
+            "removed in the differential"
+        );
+        assert_eq!(
+            fs::read(saves.join("local-only.sav")).unwrap(),
+            b"mine",
+            "nothing local is deleted"
+        );
         let zip = outcome.safety_backup.expect("previous files are kept");
         assert!(zip.is_file());
     }
@@ -547,7 +614,12 @@ backups:
         assert_eq!(split_original("relative/x"), None);
         assert_eq!(
             split_original("/home/u/.local/share/Game/s.sav"),
-            Some((String::new(), ["home", "u", ".local", "share", "Game", "s.sav"].map(String::from).to_vec()))
+            Some((
+                String::new(),
+                ["home", "u", ".local", "share", "Game", "s.sav"]
+                    .map(String::from)
+                    .to_vec()
+            ))
         );
     }
 
@@ -556,7 +628,8 @@ backups:
         let tmp = TempDir::new().unwrap();
         let outside = tmp.path().join("outside");
         fs::create_dir_all(outside.join("drive-C/Users/alice/Saves")).unwrap();
-        fs::write(outside.join("drive-C/Users/alice/Saves/slot1.sav"), b"loot").unwrap();
+        fs::write(outside.join("drive-C/Users/alice/Saves/slot1.sav"), b"loot")
+            .unwrap();
 
         let game_dir = tmp.path().join("ludusavi/BadGame");
         fs::create_dir_all(&game_dir).unwrap();
@@ -570,7 +643,10 @@ backups:
             backup_name: "../outside".into(),
             size: 4,
         };
-        assert!(read_backed_up_file(&game_dir, &mapping_bad_backup, &bad_backup_file).is_err());
+        assert!(
+            read_backed_up_file(&game_dir, &mapping_bad_backup, &bad_backup_file)
+                .is_err()
+        );
 
         let mapping_bad_drive = Mapping {
             name: "BadGame".into(),
@@ -582,6 +658,9 @@ backups:
             backup_name: ".".into(),
             size: 4,
         };
-        assert!(read_backed_up_file(&game_dir, &mapping_bad_drive, &ok_backup_file).is_err());
+        assert!(
+            read_backed_up_file(&game_dir, &mapping_bad_drive, &ok_backup_file)
+                .is_err()
+        );
     }
 }

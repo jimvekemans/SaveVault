@@ -70,7 +70,11 @@ pub fn jaro_winkler(a: &str, b: &str) -> f64 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.is_empty() || b.is_empty() {
-        return if a.is_empty() && b.is_empty() { 1.0 } else { 0.0 };
+        return if a.is_empty() && b.is_empty() {
+            1.0
+        } else {
+            0.0
+        };
     }
     let window = (a.len().max(b.len()) / 2).saturating_sub(1);
     let mut b_used = vec![false; b.len()];
@@ -90,10 +94,22 @@ pub fn jaro_winkler(a: &str, b: &str) -> f64 {
     if m == 0 {
         return 0.0;
     }
-    let b_matches: Vec<char> = b.iter().zip(&b_used).filter(|(_, used)| **used).map(|(c, _)| *c).collect();
-    let transpositions = a_matches.iter().zip(&b_matches).filter(|(x, y)| x != y).count() / 2;
+    let b_matches: Vec<char> = b
+        .iter()
+        .zip(&b_used)
+        .filter(|(_, used)| **used)
+        .map(|(c, _)| *c)
+        .collect();
+    let transpositions = a_matches
+        .iter()
+        .zip(&b_matches)
+        .filter(|(x, y)| x != y)
+        .count()
+        / 2;
     let m = m as f64;
-    let jaro = (m / a.len() as f64 + m / b.len() as f64 + (m - transpositions as f64) / m) / 3.0;
+    let jaro =
+        (m / a.len() as f64 + m / b.len() as f64 + (m - transpositions as f64) / m)
+            / 3.0;
     let prefix = a.iter().zip(&b).take(4).take_while(|(x, y)| x == y).count() as f64;
     jaro + prefix * 0.1 * (1.0 - jaro)
 }
@@ -138,9 +154,18 @@ mod tests {
     #[test]
     fn keeps_titles_that_only_look_like_editions() {
         // More than one word before "edition" may be the real title.
-        assert_eq!(normalize_title("Deus Ex Human Revolution"), "deus ex human revolution");
+        assert_eq!(
+            normalize_title("Deus Ex Human Revolution"),
+            "deus ex human revolution"
+        );
         assert_eq!(normalize_title("Edition"), "edition");
-        assert_eq!(normalize_title("Sid Meier's Civilization® VI"), "sid meiers civilization vi");
-        assert_eq!(normalize_title("Yakuza 0 (Director)"), "yakuza 0 (director)");
+        assert_eq!(
+            normalize_title("Sid Meier's Civilization® VI"),
+            "sid meiers civilization vi"
+        );
+        assert_eq!(
+            normalize_title("Yakuza 0 (Director)"),
+            "yakuza 0 (director)"
+        );
     }
 }

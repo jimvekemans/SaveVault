@@ -22,6 +22,51 @@ fn sign_in_field_frame(
     }
 }
 
+/// Renders a collapsible Settings section card whose header remains clickable to toggle
+/// collapse/expansion. Setting `force_open` expands the section (e.g. when scrolled to).
+#[allow(clippy::too_many_arguments)]
+fn settings_section(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    frame: egui::Frame,
+    id_salt: &str,
+    title: &str,
+    force_open: bool,
+    header_extra: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.make_persistent_id(id_salt),
+        true,
+    );
+    if force_open {
+        state.set_open(true);
+    }
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            let title_resp = ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(title).strong().color(pal.text_1),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if title_resp.clicked() {
+                state.toggle(ui);
+            }
+            header_extra(ui);
+        });
+        state.show_body_unindented(ui, |ui| {
+            ui.add_space(4.0);
+            body(ui);
+        });
+    })
+}
+
 fn render_github_username_row(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
@@ -38,8 +83,11 @@ fn render_github_username_row(
             let reserve = if username_missing { 95.0 } else { 0.0 };
             if ui
                 .add(
-                    egui::TextEdit::singleline(github_username)
-                        .desired_width((ui.available_width() - reserve).max(180.0).min(ui.available_width())),
+                    egui::TextEdit::singleline(github_username).desired_width(
+                        (ui.available_width() - reserve)
+                            .max(180.0)
+                            .min(ui.available_width()),
+                    ),
                 )
                 .changed()
             {
@@ -52,7 +100,7 @@ fn render_github_username_row(
     });
 }
 
-impl SaveGameManagerApp {
+impl SaveVaultApp {
     /// "Show SaveVault in the app menu": adds or removes the menu entry and icons (Linux).
     fn render_app_menu_switch(&mut self, ui: &mut egui::Ui) {
         let mut shown = crate::autostart::app_menu_entry() == MenuEntry::Present;
@@ -62,131 +110,298 @@ impl SaveGameManagerApp {
         if !response.changed() {
             return;
         }
-        let entry = if shown { MenuEntry::Present } else { MenuEntry::Absent };
+        let entry = if shown {
+            MenuEntry::Present
+        } else {
+            MenuEntry::Absent
+        };
         match crate::autostart::set_app_menu_entry(entry) {
-            Ok(path) if shown => self.set_status(format!("Added SaveVault to the app menu ({}).", path.display()), false),
+            Ok(path) if shown => self.set_status(
+                format!("Added SaveVault to the app menu ({}).", path.display()),
+                false,
+            ),
             Ok(_) => self.set_status("Removed SaveVault from the app menu.", false),
-            Err(err) => self.set_status(format!("Could not change the app-menu entry: {err:#}"), true),
+            Err(err) => self.set_status(
+                format!("Could not change the app-menu entry: {err:#}"),
+                true,
+            ),
         }
     }
 
     /// One switch per game store. Off stops finding its games and pauses the tracked ones.
-    pub(super) fn render_game_stores(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    pub(super) fn render_game_stores(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         let platform = Platform::current();
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong("Game stores");
-                if outline_orange_button(ui, pal, !self.busy, "Find games now").clicked() {
-                    self.scan_libraries_into_config();
-                }
-            });
-            ui.label(
-                egui::RichText::new(
-                    "Turn a store off to stop looking for its games. Games already tracked from it are paused: \
-                     kept, but not backed up automatically until you turn it back on.",
+        let provider_stats = self.gather_provider_stats();
+        let (grand_tracked, grand_live, grand_vault, grand_has_vault) = provider_stats
+            .values()
+            .fold((0usize, 0u64, 0u64, false), |(t, l, v, has), s| {
+                (
+                    t + s.active_tracked,
+                    l.saturating_add(s.live_bytes),
+                    v.saturating_add(s.vault_bytes),
+                    has || s.has_vault_stats,
                 )
-                .color(pal.text_2),
-            );
-            ui.separator();
-            let tracked = self.gather_tracked_counts();
-            let mut toggled: Option<(Provider, bool)> = None;
-            let mut folders_changed = false;
-            egui::Grid::new("game_store_switches").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                for library in &mut self.config.provider_libraries {
-                    let tracked_here = tracked.get(&library.provider).copied().unwrap_or(0);
-                    if ui.checkbox(&mut library.enabled, library.provider.display_name()).changed() {
-                        toggled = Some((library.provider, library.enabled));
-                    }
-                    let summary = store_summary(library, tracked_here, platform);
-                    ui.small(egui::RichText::new(summary).color(pal.text_3));
-                    ui.end_row();
-                }
             });
-            egui::CollapsingHeader::new("Folders for each store")
-                .id_salt("store_folders")
-                .show(ui, |ui| {
-                    for library in &mut self.config.provider_libraries {
-                        ui.strong(library.provider.display_name());
-                        folders_changed |= render_library_folders(ui, pal, library, platform);
-                        ui.add_space(6.0);
-                    }
-                });
-            if let Some((provider, enabled)) = toggled {
-                self.announce_store_toggle(provider, enabled, tracked.get(&provider).copied().unwrap_or(0));
-            }
-            if toggled.is_some() || folders_changed {
-                self.discovered_steam_accounts = gather_steam_accounts(&self.config.provider_libraries);
-                self.persist_config();
-            }
-        });
+        let grand_summary_text = format_grand_provider_summary(
+            grand_tracked,
+            grand_live,
+            grand_vault,
+            grand_has_vault,
+        );
+        let is_busy = self.busy;
+        let mut find_clicked = false;
+        let mut toggled: Option<(Provider, bool)> = None;
+        let mut folders_changed = false;
+
+        settings_section(
+            ui,
+            pal,
+            glass_frame_1(pal),
+            "settings_game_stores",
+            "Game stores",
+            false,
+            |ui| {
+                if outline_orange_button(ui, pal, !is_busy, "Find games now").clicked()
+                {
+                    find_clicked = true;
+                }
+                if let Some(summary) = &grand_summary_text {
+                    ui.label(
+                        egui::RichText::new(summary)
+                            .monospace()
+                            .small()
+                            .color(pal.text_3),
+                    );
+                }
+            },
+            |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Turn a store off to stop looking for its games. Games already tracked from it are paused: \
+                         kept, but not backed up automatically until you turn it back on.",
+                    )
+                    .color(pal.text_2),
+                );
+                ui.separator();
+                egui::Grid::new("game_store_switches")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        for library in &mut self.config.provider_libraries {
+                            let stats = provider_stats
+                                .get(&library.provider)
+                                .copied()
+                                .unwrap_or_default();
+                            if ui
+                                .checkbox(
+                                    &mut library.enabled,
+                                    library.provider.display_name(),
+                                )
+                                .changed()
+                            {
+                                toggled = Some((library.provider, library.enabled));
+                            }
+                            let (prefix_part, size_part, folders_part) =
+                                store_summary_parts(library, &stats, platform);
+                            let small_font = egui::TextStyle::Small.resolve(ui.style());
+                            let mono_small = egui::FontId::monospace(small_font.size);
+                            let mut job = egui::text::LayoutJob::default();
+                            let mut has_prev = false;
+                            if let Some(p) = prefix_part {
+                                job.append(
+                                    &p,
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        small_font.clone(),
+                                        pal.text_3,
+                                    ),
+                                );
+                                has_prev = true;
+                            }
+                            if let Some(s) = size_part {
+                                if has_prev {
+                                    job.append(
+                                        " · ",
+                                        0.0,
+                                        egui::TextFormat::simple(
+                                            small_font.clone(),
+                                            pal.text_3,
+                                        ),
+                                    );
+                                }
+                                job.append(
+                                    &s,
+                                    0.0,
+                                    egui::TextFormat::simple(mono_small, pal.text_2),
+                                );
+                                has_prev = true;
+                            }
+                            if has_prev {
+                                job.append(
+                                    " · ",
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        small_font.clone(),
+                                        pal.text_3,
+                                    ),
+                                );
+                            }
+                            job.append(
+                                &folders_part,
+                                0.0,
+                                egui::TextFormat::simple(small_font, pal.text_3),
+                            );
+                            ui.label(job);
+                            ui.end_row();
+                        }
+                    });
+                if let Some(total) = &grand_summary_text {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("Tracked total: {total}"))
+                            .monospace()
+                            .small()
+                            .color(pal.text_2),
+                    );
+                }
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Folders for each store")
+                    .id_salt("store_folders")
+                    .show(ui, |ui| {
+                        for library in &mut self.config.provider_libraries {
+                            ui.strong(library.provider.display_name());
+                            folders_changed |=
+                                render_library_folders(ui, pal, library, platform);
+                            ui.add_space(6.0);
+                        }
+                    });
+            },
+        );
+        if find_clicked {
+            self.scan_libraries_into_config();
+        }
+        if let Some((provider, enabled)) = toggled {
+            let total_here = provider_stats.get(&provider).map_or(0, |s| s.total_games);
+            self.announce_store_toggle(provider, enabled, total_here);
+        }
+        if toggled.is_some() || folders_changed {
+            self.discovered_steam_accounts =
+                gather_steam_accounts(&self.config.provider_libraries);
+            self.persist_config();
+        }
     }
 
     /// Labels for Steam accounts, used by every multi-account game.
-    pub(super) fn render_steam_accounts(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    pub(super) fn render_steam_accounts(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         let accounts = self.gather_known_accounts();
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("Steam accounts");
-            ui.label(
-                egui::RichText::new(
-                    "Label Steam account IDs globally (accepts 32-bit Account IDs or 17-digit SteamID64s). \
-                     Labels apply across every multi-account or family-shared Steam game.",
-                )
-                .color(pal.text_2),
-            );
-            ui.separator();
-            let mut changed = false;
-            if accounts.is_empty() {
-                ui.small(
-                    egui::RichText::new("No Steam accounts discovered yet. Add an ID below or run Find games now.")
-                        .color(pal.text_3),
+        let mut changed = false;
+        settings_section(
+            ui,
+            pal,
+            glass_frame_1(pal),
+            "settings_steam_accounts",
+            "Steam accounts",
+            false,
+            |ui| {
+                if !accounts.is_empty() {
+                    ui.small(
+                        egui::RichText::new(format!("{} account(s)", accounts.len()))
+                            .color(pal.text_3),
+                    );
+                }
+            },
+            |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Label Steam account IDs globally (accepts 32-bit Account IDs or 17-digit SteamID64s). \
+                         Labels apply across every multi-account or family-shared Steam game.",
+                    )
+                    .color(pal.text_2),
                 );
-            } else {
-                changed |= self.render_account_label_rows(ui, pal, &accounts);
-            }
-            ui.add_space(6.0);
-            changed |= self.render_add_account_label(ui, pal);
-            if changed {
-                self.persist_config();
-            }
-        });
+                ui.separator();
+                if accounts.is_empty() {
+                    ui.small(
+                        egui::RichText::new("No Steam accounts discovered yet. Add an ID below or run Find games now.")
+                            .color(pal.text_3),
+                    );
+                } else {
+                    changed |= self.render_account_label_rows(ui, pal, &accounts);
+                }
+                ui.add_space(6.0);
+                changed |= self.render_add_account_label(ui, pal);
+            },
+        );
+        if changed {
+            self.persist_config();
+        }
     }
 
     /// Accounts found on this PC, labelled by the user, or owning a game's save folder.
     fn gather_known_accounts(&self) -> BTreeSet<SteamAccountId> {
-        let discovered = self.discovered_steam_accounts.iter().map(|a| a.account.clone());
+        let discovered = self
+            .discovered_steam_accounts
+            .iter()
+            .map(|a| a.account.clone());
         let labelled = self.config.steam_account_labels.keys().cloned();
-        let in_games = self.config.games.iter().flat_map(|g| g.steam_account_roots()).map(|r| r.account);
+        let in_games = self
+            .config
+            .games
+            .iter()
+            .flat_map(|g| g.steam_account_roots())
+            .map(|r| r.account);
         discovered.chain(labelled).chain(in_games).collect()
     }
 
     /// One row per account: id (SteamID64 on hover), Steam name, label editor. Returns whether
     /// a label changed.
-    fn render_account_label_rows(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, accounts: &BTreeSet<SteamAccountId>) -> bool {
+    fn render_account_label_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        accounts: &BTreeSet<SteamAccountId>,
+    ) -> bool {
         let mut changed = false;
-        egui::Grid::new("steam_account_labels_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-            for account in accounts {
-                match self.render_account_label_row(ui, pal, account) {
-                    LabelEdit::Unchanged => {}
-                    LabelEdit::Saved(label) => {
-                        self.config.set_steam_account_label(account, &label);
-                        changed = true;
+        let label_w = steam_label_input_width(ui.available_width());
+        egui::Grid::new("steam_account_labels_grid")
+            .num_columns(3)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                for account in accounts {
+                    match self.render_account_label_row(ui, pal, account, label_w) {
+                        LabelEdit::Unchanged => {}
+                        LabelEdit::Saved(label) => {
+                            self.config.set_steam_account_label(account, &label);
+                            changed = true;
+                        }
+                        LabelEdit::Cleared => {
+                            self.config.set_steam_account_label(account, "");
+                            self.steam_account_drafts.remove(account);
+                            changed = true;
+                        }
                     }
-                    LabelEdit::Cleared => {
-                        self.config.set_steam_account_label(account, "");
-                        self.steam_account_drafts.remove(account);
-                        changed = true;
-                    }
+                    ui.end_row();
                 }
-                ui.end_row();
-            }
-        });
+            });
         changed
     }
 
-    fn render_account_label_row(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, account: &SteamAccountId) -> LabelEdit {
-        let persona = display_name_of(&self.discovered_steam_accounts, account).map(str::to_string);
+    fn render_account_label_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        account: &SteamAccountId,
+        label_w: f32,
+    ) -> LabelEdit {
+        let persona = display_name_of(&self.discovered_steam_accounts, account)
+            .map(str::to_string);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(account.as_str()).monospace())
                 .on_hover_text(format!("SteamID64: {}", account.steam_id64()));
@@ -194,14 +409,25 @@ impl SaveGameManagerApp {
                 render_badge(ui, pal, persona, BadgeStyle::Subtle);
             }
         });
-        let saved_label = self.config.steam_account_label(account).unwrap_or_default().to_string();
-        let draft = self.steam_account_drafts.entry(account.clone()).or_insert(saved_label);
-        let response = ui.add(
+        let saved_label = self
+            .config
+            .steam_account_label(account)
+            .unwrap_or_default()
+            .to_string();
+        let draft = self
+            .steam_account_drafts
+            .entry(account.clone())
+            .or_insert(saved_label);
+        let row_h = ui.spacing().interact_size.y;
+        let response = ui.add_sized(
+            egui::vec2(label_w, row_h),
             egui::TextEdit::singleline(draft)
                 .hint_text("e.g. Alice, Kids, My Main")
-                .desired_width(220.0),
+                .desired_width(label_w),
         );
-        let edit = if (response.changed() && !draft.trim().is_empty()) || response.lost_focus() {
+        let edit = if (response.changed() && !draft.trim().is_empty())
+            || response.lost_focus()
+        {
             LabelEdit::Saved(draft.clone())
         } else {
             LabelEdit::Unchanged
@@ -214,23 +440,37 @@ impl SaveGameManagerApp {
     }
 
     /// "Add account ID: [id] [label] Save label". Returns whether a label was saved.
-    fn render_add_account_label(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) -> bool {
+    fn render_add_account_label(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) -> bool {
         let mut saved = false;
         let account = SteamAccountId::parse(&self.new_steam_account_id);
+        let row_h = ui.spacing().interact_size.y;
+        let add_id_w = 200.0_f32.min(ui.available_width());
+        let add_label_w = steam_label_input_width(ui.available_width())
+            .min(260.0)
+            .min(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label("Add account ID:");
-            ui.add(
+            ui.add_sized(
+                egui::vec2(add_id_w, row_h),
                 egui::TextEdit::singleline(&mut self.new_steam_account_id)
                     .hint_text("Account ID or SteamID64")
-                    .desired_width(170.0),
+                    .desired_width(add_id_w),
             );
-            ui.add(
+            ui.add_sized(
+                egui::vec2(add_label_w, row_h),
                 egui::TextEdit::singleline(&mut self.new_steam_account_label)
                     .hint_text("Label")
-                    .desired_width(160.0),
+                    .desired_width(add_label_w),
             );
-            let can_add = account.is_some() && !self.new_steam_account_label.trim().is_empty();
-            if ui.add_enabled(can_add, egui::Button::new("Save label")).clicked()
+            let can_add =
+                account.is_some() && !self.new_steam_account_label.trim().is_empty();
+            if ui
+                .add_enabled(can_add, egui::Button::new("Save label"))
+                .clicked()
                 && let Some(account) = &account
             {
                 let label = self.new_steam_account_label.trim().to_string();
@@ -242,32 +482,66 @@ impl SaveGameManagerApp {
             }
         });
         if !self.new_steam_account_id.trim().is_empty() && account.is_none() {
-            ui.small(egui::RichText::new("Enter a positive Steam3 Account ID or 17-digit SteamID64.").color(pal.warn_fg));
+            ui.small(
+                egui::RichText::new(
+                    "Enter a positive Steam3 Account ID or 17-digit SteamID64.",
+                )
+                .color(pal.warn_fg),
+            );
         }
         saved
     }
 
-    fn gather_tracked_counts(&self) -> HashMap<Provider, usize> {
-        let mut counts = HashMap::new();
+    fn gather_provider_stats(&self) -> HashMap<Provider, ProviderStorageSummary> {
+        let mut stats: HashMap<Provider, ProviderStorageSummary> = HashMap::new();
         for game in &self.config.games {
-            *counts.entry(game.provider).or_insert(0) += 1;
+            let entry = stats.entry(game.provider).or_default();
+            entry.total_games += 1;
+            if self.is_tracking_enabled(game) {
+                entry.active_tracked += 1;
+                if let Some(live) = self.live_states.get(&game.id) {
+                    entry.live_bytes = entry.live_bytes.saturating_add(live.bytes);
+                }
+            }
+            if let Some(st) = self.storage_stats.get(&game.id) {
+                entry.vault_bytes = entry.vault_bytes.saturating_add(st.vault_bytes());
+            }
+            if self.storage_stats_loaded {
+                entry.has_vault_stats = true;
+            }
         }
-        counts
+        stats
     }
 
-    fn announce_store_toggle(&mut self, provider: Provider, enabled: bool, tracked: usize) {
+    fn announce_store_toggle(
+        &mut self,
+        provider: Provider,
+        enabled: bool,
+        tracked: usize,
+    ) {
         let name = provider.display_name();
         let message = match (enabled, tracked) {
-            (true, 0) => format!("{name} turned on. Use Find games now to look for its games."),
-            (true, _) => format!("{name} turned on: its {tracked} game(s) are backed up again."),
+            (true, 0) => {
+                format!("{name} turned on. Use Find games now to look for its games.")
+            }
+            (true, _) => {
+                format!("{name} turned on: its {tracked} game(s) are backed up again.")
+            }
             (false, 0) => format!("{name} turned off."),
-            (false, _) => format!("{name} turned off: {tracked} tracked game(s) paused (kept, not deleted)."),
+            (false, _) => format!(
+                "{name} turned off: {tracked} tracked game(s) paused (kept, not deleted)."
+            ),
         };
         self.set_status(message, false);
     }
 
-    pub(super) fn render_settings_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    pub(super) fn render_settings_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         let mut changed = false;
+        let mut refresh_storage = false;
         let mut refresh_ssh = false;
         let mut toggle_autostart: Option<Autostart> = None;
         let mut pending_status: Option<(String, bool)> = None;
@@ -280,171 +554,179 @@ impl SaveGameManagerApp {
                 ui.add_space(8.0);
                 self.render_steam_accounts(ui, pal);
                 ui.add_space(8.0);
-                glass_frame_1(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.strong("General");
-                    ui.add_space(4.0);
+                settings_section(
+                    ui,
+                    pal,
+                    glass_frame_1(pal),
+                    "settings_general",
+                    "General",
+                    false,
+                    |_| {},
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Theme:");
+                            for (mode, label) in [
+                                (None, "System"),
+                                (Some(ThemeMode::Light), "Light"),
+                                (Some(ThemeMode::Dark), "Dark"),
+                            ] {
+                                let active = self.config.theme_mode == mode;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .small()
+                                        .strong()
+                                        .color(if active { pal.accent_contrast } else { pal.text_2 }),
+                                )
+                                .fill(if active { pal.accent } else { pal.glass_2 })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if active {
+                                        pal.accent
+                                    } else {
+                                        pal.border_strong
+                                    },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(4));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_text("System follows your desktop's light or dark setting")
+                                    .clicked()
+                                {
+                                    self.config.theme_mode = mode;
+                                    changed = true;
+                                }
+                            }
+                        });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Theme:");
-                        for (mode, label) in [
-                            (None, "System"),
-                            (Some(ThemeMode::Light), "Light"),
-                            (Some(ThemeMode::Dark), "Dark"),
-                        ] {
-                            let active = self.config.theme_mode == mode;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label)
-                                    .small()
-                                    .strong()
-                                    .color(if active { pal.accent_contrast } else { pal.text_2 }),
+                        if ui
+                            .checkbox(
+                                &mut self.config.sync_enabled,
+                                "Keep a cloud copy (sync snapshots with GitHub or your own remote)",
                             )
-                            .fill(if active { pal.accent } else { pal.glass_2 })
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                if active {
-                                    pal.accent
+                            .on_hover_text("Snapshots are always kept on this PC. With this on, they are also uploaded, and saves from your other PCs are brought here.")
+                            .changed()
+                        {
+                            changed = true;
+                            pending_status = Some((
+                                if self.config.sync_enabled {
+                                    if self.config.remote_configured() {
+                                        "Cloud sync is on.".to_string()
+                                    } else {
+                                        "Cloud sync is on. Connect GitHub (or a custom remote) below to start uploading.".to_string()
+                                    }
                                 } else {
-                                    pal.border_strong
+                                    "Cloud sync is off. Snapshots stay on this PC.".to_string()
                                 },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(4));
+                                false,
+                            ));
+                        }
+
+                        if ui
+                            .checkbox(
+                                &mut self.config.run_on_system_startup,
+                                "Start SaveVault when I log in (minimized)",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                            toggle_autostart = Some(if self.config.run_on_system_startup {
+                                Autostart::Enabled
+                            } else {
+                                Autostart::Disabled
+                            });
+                        }
+                        if Platform::current() == Platform::Linux {
+                            self.render_app_menu_switch(ui);
+                        }
+
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("GitHub private repository name:");
                             if ui
-                                .add(btn)
-                                .on_hover_text("System follows your desktop's light or dark setting")
-                                .clicked()
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.repo_name)
+                                        .desired_width((ui.available_width() - 380.0).max(220.0).min(ui.available_width())),
+                                )
+                                .changed()
                             {
-                                self.config.theme_mode = mode;
                                 changed = true;
                             }
-                        }
-                    });
-
-                    if ui
-                        .checkbox(
-                            &mut self.config.sync_enabled,
-                            "Keep a cloud copy (sync snapshots with GitHub or your own remote)",
-                        )
-                        .on_hover_text("Snapshots are always kept on this PC. With this on, they are also uploaded, and saves from your other PCs are brought here.")
-                        .changed()
-                    {
-                        changed = true;
-                        pending_status = Some((
-                            if self.config.sync_enabled {
-                                if self.config.remote_configured() {
-                                    "Cloud sync is on.".to_string()
-                                } else {
-                                    "Cloud sync is on. Connect GitHub (or a custom remote) below to start uploading.".to_string()
-                                }
-                            } else {
-                                "Cloud sync is off. Snapshots stay on this PC.".to_string()
-                            },
-                            false,
-                        ));
-                    }
-
-                    if ui
-                        .checkbox(
-                            &mut self.config.run_on_system_startup,
-                            "Start SaveVault when I log in (minimized)",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                        toggle_autostart = Some(if self.config.run_on_system_startup {
-                            Autostart::Enabled
-                        } else {
-                            Autostart::Disabled
+                            render_external_link(
+                                ui,
+                                pal,
+                                "Create a new repository on GitHub (https://github.com/new)",
+                                "https://github.com/new",
+                            );
                         });
-                    }
-                    if Platform::current() == Platform::Linux {
-                        self.render_app_menu_switch(ui);
-                    }
-
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("GitHub private repository name:");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.config.repo_name)
-                                    .desired_width((ui.available_width() - 380.0).max(220.0).min(ui.available_width())),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        render_external_link(
-                            ui,
-                            pal,
-                            "Create a new repository on GitHub (https://github.com/new)",
-                            "https://github.com/new",
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Local repository clone path:");
-                        let mut repo_str = self.config.local_repo_path.display().to_string();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut repo_str)
-                                    .desired_width((ui.available_width() - 95.0).max(200.0).min(ui.available_width())),
-                            )
-                            .changed()
-                        {
-                            self.config.local_repo_path = PathBuf::from(repo_str);
-                            changed = true;
-                        }
-                        if ui.button("Browse...").clicked()
-                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                        {
-                            self.config.local_repo_path = dir;
-                            changed = true;
-                        }
-                    });
-                    if ui
-                        .checkbox(
-                            &mut self.config.separate_folder_per_provider,
-                            "Make a separate folder in the repo per provider, per game (e.g. epic_games/metro_exodus and steam/metro_exodus)",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Check all games for changes:");
-                        egui::ComboBox::from_id_salt("global_sync_rate_combo")
-                            .selected_text(self.config.global_sync_rate.display_label())
-                            .show_ui(ui, |ui| {
-                                for (rate, label) in [
-                                    (SyncRate::OnStartup, "When SaveVault starts"),
-                                    (SyncRate::Manual, "Only when I click"),
-                                    (
-                                        SyncRate::EveryMinutes(self.custom_minutes_buffer),
-                                        "Every N Minutes",
-                                    ),
-                                ] {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.config.global_sync_rate,
-                                            rate,
-                                            label,
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        if let SyncRate::EveryMinutes(mins) = &mut self.config.global_sync_rate
-                            && ui
-                                .add(egui::DragValue::new(mins).range(1..=1440).suffix(" min"))
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Local repository clone path:");
+                            let mut repo_str = self.config.local_repo_path.display().to_string();
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut repo_str)
+                                        .desired_width((ui.available_width() - 95.0).max(200.0).min(ui.available_width())),
+                                )
                                 .changed()
+                            {
+                                self.config.local_repo_path = PathBuf::from(repo_str);
+                                changed = true;
+                                refresh_storage = true;
+                            }
+                            if ui.button("Browse...").clicked()
+                                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.config.local_repo_path = dir;
+                                changed = true;
+                                refresh_storage = true;
+                            }
+                        });
+                        if ui
+                            .checkbox(
+                                &mut self.config.separate_folder_per_provider,
+                                "Make a separate folder in the repo per provider, per game (e.g. epic_games/metro_exodus and steam/metro_exodus)",
+                            )
+                            .changed()
                         {
-                            self.custom_minutes_buffer = *mins;
                             changed = true;
+                            refresh_storage = true;
                         }
-                    });
-                });
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Check all games for changes:");
+                            egui::ComboBox::from_id_salt("global_sync_rate_combo")
+                                .selected_text(self.config.global_sync_rate.display_label())
+                                .show_ui(ui, |ui| {
+                                    for (rate, label) in [
+                                        (SyncRate::OnStartup, "When SaveVault starts"),
+                                        (SyncRate::Manual, "Only when I click"),
+                                        (
+                                            SyncRate::EveryMinutes(self.custom_minutes_buffer),
+                                            "Every N Minutes",
+                                        ),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.global_sync_rate,
+                                                rate,
+                                                label,
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            if let SyncRate::EveryMinutes(mins) = &mut self.config.global_sync_rate
+                                && ui
+                                    .add(egui::DragValue::new(mins).range(1..=1440).suffix(" min"))
+                                    .changed()
+                            {
+                                self.custom_minutes_buffer = *mins;
+                                changed = true;
+                            }
+                        });
+                    },
+                );
 
                 ui.add_space(8.0);
                 self.render_retroarch_default_kbm_settings(ui, pal, &mut changed);
@@ -456,49 +738,56 @@ impl SaveGameManagerApp {
                 self.render_history_settings(ui, pal);
 
                 ui.add_space(8.0);
-                glass_frame_1(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.strong("Large Save Splitting (GitHub & LFS Limit Protection)");
-                    if ui
-                        .checkbox(
-                            &mut self.config.split_large_saves,
-                            "Split saves that may be too big for GitHub / GitHub LFS (with user warning)",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Warning & split threshold (MB):");
+                settings_section(
+                    ui,
+                    pal,
+                    glass_frame_1(pal),
+                    "settings_large_saves",
+                    "Large Save Splitting (GitHub & LFS Limit Protection)",
+                    false,
+                    |_| {},
+                    |ui| {
                         if ui
-                            .add(
-                                egui::DragValue::new(&mut self.config.lfs_warning_threshold_mb)
-                                    .range(1..=2048)
-                                    .suffix(" MB"),
+                            .checkbox(
+                                &mut self.config.split_large_saves,
+                                "Split saves that may be too big for GitHub / GitHub LFS (with user warning)",
                             )
                             .changed()
                         {
                             changed = true;
                         }
-                        ui.label("Chunk size (MB):");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut self.config.chunk_size_mb)
-                                    .range(1..=95)
-                                    .suffix(" MB"),
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Warning & split threshold (MB):");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.lfs_warning_threshold_mb)
+                                        .range(1..=2048)
+                                        .suffix(" MB"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label("Chunk size (MB):");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.chunk_size_mb)
+                                        .range(1..=95)
+                                        .suffix(" MB"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.small(
+                            egui::RichText::new(
+                                "GitHub blocks single files >100 MB (and GitHub LFS limits files to 2 GB). Splitting breaks oversized saves into verifiable SHA-256 chunks that reassemble transparently on rollback.",
                             )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                    ui.small(
-                        egui::RichText::new(
-                            "GitHub blocks single files >100 MB (and GitHub LFS limits files to 2 GB). Splitting breaks oversized saves into verifiable SHA-256 chunks that reassemble transparently on rollback.",
-                        )
-                        .color(pal.text_3),
-                    );
-                });
+                            .color(pal.text_3),
+                        );
+                    },
+                );
 
                 ui.add_space(8.0);
                 let highlight_cloud = self.settings_highlight == Some(SettingsHighlight::CloudSignIn)
@@ -514,10 +803,15 @@ impl SaveGameManagerApp {
                     };
                     cloud_frame = cloud_frame.stroke(egui::Stroke::new(2.0, stroke_color));
                 }
-                let cloud_frame_resp = cloud_frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong("Cloud copy");
+                let force_cloud_open = self.scroll_to_settings_highlight;
+                let cloud_frame_resp = settings_section(
+                    ui,
+                    pal,
+                    cloud_frame,
+                    "settings_cloud",
+                    "Cloud copy",
+                    force_cloud_open,
+                    |ui| {
                         if highlight_cloud {
                             render_badge(
                                 ui,
@@ -526,9 +820,12 @@ impl SaveGameManagerApp {
                                     "SIGN-IN NEEDED"
                                 } else {
                                     "READY TO CONNECT"
-                                }, BadgeStyle::Accent);
+                                },
+                                BadgeStyle::Accent,
+                            );
                         }
-                    });
+                    },
+                    |ui| {
                     if highlight_cloud {
                         ui.add_space(4.0);
                         egui::Frame::new()
@@ -565,7 +862,12 @@ impl SaveGameManagerApp {
                         )
                         .color(pal.text_3),
                     );
-                    let mut custom = self.config.custom_remote_url.clone().unwrap_or_default();
+                    let mut custom = self
+                        .config
+                        .custom_remote_url
+                        .as_ref()
+                        .map(|u| u.expose().to_string())
+                        .unwrap_or_default();
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Custom remote (instead of GitHub):");
                         if ui
@@ -576,8 +878,11 @@ impl SaveGameManagerApp {
                             )
                             .changed()
                         {
-                            self.config.custom_remote_url =
-                                if custom.trim().is_empty() { None } else { Some(custom.trim().to_string()) };
+                            self.config.custom_remote_url = if custom.trim().is_empty() {
+                                None
+                            } else {
+                                Some(RemoteUrl::new(custom.trim()))
+                            };
                             changed = true;
                         }
                     });
@@ -1045,7 +1350,8 @@ impl SaveGameManagerApp {
                             self.start_pull_from_remote();
                         }
                     });
-                });
+                    },
+                );
                 if self.scroll_to_settings_highlight {
                     cloud_frame_resp
                         .response
@@ -1056,6 +1362,9 @@ impl SaveGameManagerApp {
 
         if changed {
             self.persist_config();
+        }
+        if refresh_storage {
+            self.request_storage_refresh();
         }
         if refresh_ssh {
             self.refresh_ssh_preview();
@@ -1071,9 +1380,13 @@ impl SaveGameManagerApp {
                     self.set_status(msg, false);
                 }
                 Err(err) => {
-                    self.config.run_on_system_startup = autostart == Autostart::Disabled;
+                    self.config.run_on_system_startup =
+                        autostart == Autostart::Disabled;
                     self.persist_config();
-                    self.set_status(format!("Failed to update system startup setting: {err}"), true);
+                    self.set_status(
+                        format!("Failed to update system startup setting: {err}"),
+                        true,
+                    );
                 }
             }
         }
@@ -1088,43 +1401,58 @@ impl SaveGameManagerApp {
         pal: &JizihubPalette,
         changed: &mut bool,
     ) {
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("RetroArch Launcher & Default KBM Override Template");
+        settings_section(
+            ui,
+            pal,
+            glass_frame_1(pal),
+            "settings_retroarch",
+            "RetroArch Launcher & Default KBM Override Template",
+            false,
+            |ui| {
                 render_badge(ui, pal, "NEW GAMES", BadgeStyle::Subtle);
-            });
-            ui.small(
-                egui::RichText::new(
-                    "Default Mouse & Keyboard settings applied automatically when you enable KBM overrides on a new RetroArch game.",
-                )
-                .color(pal.text_3),
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("RetroArch binary / command:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.config.retroarch_binary)
-                            .desired_width((ui.available_width() - 120.0).max(180.0).min(ui.available_width())),
+            },
+            |ui| {
+                ui.small(
+                    egui::RichText::new(
+                        "Default Mouse & Keyboard settings applied automatically when you enable KBM overrides on a new RetroArch game.",
                     )
-                    .changed()
-                {
-                    *changed = true;
-                }
-                if ui.button("Reset").clicked() {
-                    self.config.retroarch_binary = crate::models::default_retroarch_binary();
-                    *changed = true;
-                }
-            });
+                    .color(pal.text_3),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("RetroArch binary / command:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(
+                                &mut self.config.retroarch_binary,
+                            )
+                            .desired_width(
+                                (ui.available_width() - 120.0)
+                                    .max(180.0)
+                                    .min(ui.available_width()),
+                            ),
+                        )
+                        .changed()
+                    {
+                        *changed = true;
+                    }
+                    if ui.button("Reset").clicked() {
+                        self.config.retroarch_binary =
+                            crate::models::default_retroarch_binary();
+                        *changed = true;
+                    }
+                });
 
-            ui.add_space(4.0);
-            egui::CollapsingHeader::new("Default KBM Override Settings (Sensitivity & Keybindings)")
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    "Default KBM Override Settings (Sensitivity & Keybindings)",
+                )
                 .id_salt("default_kbm_template_header")
                 .default_open(false)
                 .show(ui, |ui| {
                     if ui.button("Reset Template to FPS Defaults").clicked() {
-                        self.config.default_kbm_profile = crate::models::KbmProfile::default();
+                        self.config.default_kbm_profile =
+                            crate::models::KbmProfile::default();
                         *changed = true;
                     }
                     let kbm_outcome = render_kbm_profile_editor(
@@ -1143,211 +1471,306 @@ impl SaveGameManagerApp {
                         self.kbm_dirty_default = true;
                     }
                 });
-        });
+            },
+        );
     }
 
     /// History size: fold old snapshots into one so the repository stops growing.
-    pub(super) fn render_history_settings(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    pub(super) fn render_history_settings(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         let mut compact = false;
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("History size");
-            ui.small(
-                egui::RichText::new(
-                    "Every snapshot is kept forever unless you compact. Compacting folds snapshots older than the age below into a single starting point. Snapshots you gave a label are always kept, and a complete copy of the old history is saved first.",
-                )
-                .color(pal.text_3),
-            );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Keep individual snapshots for");
-                let mut days = self.compact_keep_days as i32;
-                if ui
-                    .add(egui::DragValue::new(&mut days).range(1..=3650).suffix(" days"))
-                    .changed()
-                {
-                    self.compact_keep_days = days.clamp(1, 3650) as u32;
-                    self.compact_confirming = false;
-                }
-                if !self.compact_confirming {
+        let is_busy = self.busy;
+        settings_section(
+            ui,
+            pal,
+            glass_frame_1(pal),
+            "settings_history",
+            "History size",
+            false,
+            |_| {},
+            |ui| {
+                ui.small(
+                    egui::RichText::new(
+                        "Every snapshot is kept forever unless you compact. Compacting folds snapshots older than the age below into a single starting point. Snapshots you gave a label are always kept, and a complete copy of the old history is saved first.",
+                    )
+                    .color(pal.text_3),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Keep individual snapshots for");
+                    let mut days = self.compact_keep_days as i32;
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("Compact older snapshots..."))
-                        .clicked()
+                        .add(
+                            egui::DragValue::new(&mut days)
+                                .range(1..=3650)
+                                .suffix(" days"),
+                        )
+                        .changed()
                     {
-                        self.compact_confirming = true;
-                    }
-                } else {
-                    if accent_button(ui, pal, !self.busy, "Yes, compact now").clicked() {
-                        compact = true;
-                    }
-                    if ui.button("Cancel").clicked() {
+                        self.compact_keep_days = days.clamp(1, 3650) as u32;
                         self.compact_confirming = false;
                     }
+                    if !self.compact_confirming {
+                        if ui
+                            .add_enabled(
+                                !is_busy,
+                                egui::Button::new("Compact older snapshots..."),
+                            )
+                            .clicked()
+                        {
+                            self.compact_confirming = true;
+                        }
+                    } else {
+                        if accent_button(ui, pal, !is_busy, "Yes, compact now")
+                            .clicked()
+                        {
+                            compact = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.compact_confirming = false;
+                        }
+                    }
+                });
+                if self.compact_confirming {
+                    ui.small(
+                        egui::RichText::new(format!(
+                            "Unlabelled snapshots older than {} days can no longer be restored one by one afterwards. Your other PCs switch to the shorter history on their next sync; update SaveVault on them first.",
+                            self.compact_keep_days
+                        ))
+                        .color(pal.warn_fg),
+                    );
                 }
-            });
-            if self.compact_confirming {
-                ui.small(
-                    egui::RichText::new(format!(
-                        "Unlabelled snapshots older than {} days can no longer be restored one by one afterwards. Your other PCs switch to the shorter history on their next sync; update SaveVault on them first.",
-                        self.compact_keep_days
-                    ))
-                    .color(pal.warn_fg),
-                );
-            }
-        });
+            },
+        );
         if compact {
             self.compact_confirming = false;
             self.start_compact_history(self.compact_keep_days);
         }
     }
 
-    pub(super) fn render_protection_settings(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, changed: &mut bool) {
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("Automatic protection");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("This PC is called:");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.config.machine_name)
-                            .desired_width((ui.available_width() * 0.45).max(220.0).min(ui.available_width())),
-                    )
-                    .on_hover_text("Shown next to snapshots so you can tell your computers apart")
-                    .changed()
-                {
-                    *changed = true;
-                }
-            });
-            if ui
-                .checkbox(
-                    &mut self.config.backup_on_game_exit,
-                    "Take a snapshot when I close a game",
-                )
-                .changed()
-            {
-                *changed = true;
-            }
-            ui.horizontal_wrapped(|ui| {
+    pub(super) fn render_protection_settings(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        changed: &mut bool,
+    ) {
+        settings_section(
+            ui,
+            pal,
+            glass_frame_1(pal),
+            "settings_protection",
+            "Automatic protection",
+            false,
+            |_| {},
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("This PC is called:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.machine_name)
+                                .desired_width((ui.available_width() * 0.45).max(220.0).min(ui.available_width())),
+                        )
+                        .on_hover_text("Shown next to snapshots so you can tell your computers apart")
+                        .changed()
+                    {
+                        *changed = true;
+                    }
+                });
                 if ui
                     .checkbox(
-                        &mut self.config.safety_backups,
-                        "Keep a safety zip before replacing files in a save folder",
+                        &mut self.config.backup_on_game_exit,
+                        "Take a snapshot when I close a game",
                     )
                     .changed()
                 {
                     *changed = true;
                 }
-                ui.label("keep the last");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.config.safety_backups,
+                            "Keep a safety zip before replacing files in a save folder",
+                        )
+                        .changed()
+                    {
+                        *changed = true;
+                    }
+                    ui.label("keep the last");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.safety_backup_keep)
+                                .range(1..=100),
+                        )
+                        .changed()
+                    {
+                        *changed = true;
+                    }
+                    ui.label("per game");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("If two PCs both have new saves for a game:");
+                    egui::ComboBox::from_id_salt("conflict_policy")
+                        .selected_text(self.config.conflict_policy.display_name())
+                        .show_ui(ui, |ui| {
+                            for p in [
+                                ConflictPolicy::Ask,
+                                ConflictPolicy::PreferLocal,
+                                ConflictPolicy::PreferCloud,
+                            ] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.conflict_policy,
+                                        p,
+                                        p.display_name(),
+                                    )
+                                    .changed()
+                                {
+                                    *changed = true;
+                                }
+                            }
+                        });
+                });
+                ui.small(
+                    egui::RichText::new("Either way the other version is kept (in the timeline or as a safety zip).")
+                        .color(pal.text_3),
+                );
+            },
+        );
+
+        ui.add_space(8.0);
+        let is_busy = self.busy;
+        let mut update_db_clicked = false;
+        let db_ref = &self.db;
+        settings_section(
+            ui,
+            pal,
+            glass_frame_1(pal),
+            "settings_finding_games",
+            "Finding games and saves",
+            false,
+            |_| {},
+            |ui| {
                 if ui
-                    .add(egui::DragValue::new(&mut self.config.safety_backup_keep).range(1..=100))
+                    .checkbox(
+                        &mut self.config.auto_track_new_games,
+                        "Protect newly installed games automatically",
+                    )
                     .changed()
                 {
                     *changed = true;
                 }
-                ui.label("per game");
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("If two PCs both have new saves for a game:");
-                egui::ComboBox::from_id_salt("conflict_policy")
-                    .selected_text(self.config.conflict_policy.display_name())
-                    .show_ui(ui, |ui| {
-                        for p in [ConflictPolicy::Ask, ConflictPolicy::PreferLocal, ConflictPolicy::PreferCloud] {
-                            if ui
-                                .selectable_value(&mut self.config.conflict_policy, p, p.display_name())
-                                .changed()
-                            {
-                                *changed = true;
+                if ui
+                    .checkbox(
+                        &mut self.config.include_config_roots,
+                        "Also back up game settings (graphics, key bindings) for new games",
+                    )
+                    .changed()
+                {
+                    *changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.auto_update_detection_db,
+                        "Keep the save location database up to date (weekly download from github.com/mtkennerly/ludusavi-manifest)",
+                    )
+                    .changed()
+                {
+                    *changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    match db_ref {
+                        Some(db) => {
+                            render_badge(ui, pal, &format!("{} GAMES KNOWN", db.len()), BadgeStyle::Accent);
+                            if let Some(t) = db.meta.fetched_at {
+                                ui.small(
+                                    egui::RichText::new(format!("database from {}", t.format("%Y-%m-%d")))
+                                        .color(pal.text_3),
+                                );
                             }
                         }
-                    });
-            });
-            ui.small(
-                egui::RichText::new("Either way the other version is kept (in the timeline or as a safety zip).")
-                    .color(pal.text_3),
-            );
-        });
-
-
-        ui.add_space(8.0);
-        glass_frame_1(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("Finding games and saves");
-            if ui
-                .checkbox(
-                    &mut self.config.auto_track_new_games,
-                    "Protect newly installed games automatically",
-                )
-                .changed()
-            {
-                *changed = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.config.include_config_roots,
-                    "Also back up game settings (graphics, key bindings) for new games",
-                )
-                .changed()
-            {
-                *changed = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.config.auto_update_detection_db,
-                    "Keep the save location database up to date (weekly download from github.com/mtkennerly/ludusavi-manifest)",
-                )
-                .changed()
-            {
-                *changed = true;
-            }
-            ui.horizontal_wrapped(|ui| {
-                match &self.db {
-                    Some(db) => {
-                        render_badge(ui, pal, &format!("{} GAMES KNOWN", db.len()), BadgeStyle::Accent);
-                        if let Some(t) = db.meta.fetched_at {
+                        None => {
+                            render_badge(ui, pal, "DATABASE NOT LOADED", BadgeStyle::Subtle);
                             ui.small(
-                                egui::RichText::new(format!("database from {}", t.format("%Y-%m-%d")))
+                                egui::RichText::new("Steam Cloud folders, smart scan and learn-while-playing still work.")
                                     .color(pal.text_3),
                             );
                         }
                     }
-                    None => {
-                        render_badge(ui, pal, "DATABASE NOT LOADED", BadgeStyle::Subtle);
-                        ui.small(
-                            egui::RichText::new("Steam Cloud folders, smart scan and learn-while-playing still work.")
-                                .color(pal.text_3),
-                        );
+                    if ui.add_enabled(!is_busy, egui::Button::new("Update now")).clicked() {
+                        update_db_clicked = true;
                     }
+                });
+                ui.add_space(4.0);
+                ui.label("Never back up, for any game (one pattern per line):");
+                let mut text = self.config.global_exclude_globs.join("\n");
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut text)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("e.g. *.log\nScreenshots"),
+                    )
+                    .changed()
+                {
+                    self.config.global_exclude_globs = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    *changed = true;
                 }
-                if ui.add_enabled(!self.busy, egui::Button::new("Update now")).clicked() {
-                    self.start_db_update();
-                }
-            });
-            ui.add_space(4.0);
-            ui.label("Never back up, for any game (one pattern per line):");
-            let mut text = self.config.global_exclude_globs.join("\n");
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut text)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("e.g. *.log\nScreenshots"),
-                )
-                .changed()
-            {
-                self.config.global_exclude_globs = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                *changed = true;
-            }
-        });
+            },
+        );
+        if update_db_clicked {
+            self.start_db_update();
+        }
     }
 }
 
-/// "3 tracked · 2 of 3 folders found", or why there is nothing to show.
-fn store_summary(library: &ProviderLibraryConfig, tracked: usize, platform: Platform) -> String {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProviderStorageSummary {
+    total_games: usize,
+    active_tracked: usize,
+    live_bytes: u64,
+    vault_bytes: u64,
+    has_vault_stats: bool,
+}
+
+/// Computes a comfortable width for Steam account label inputs outside `egui::Grid`'s cell shrinking.
+fn steam_label_input_width(avail_width: f32) -> f32 {
+    let max_fit = (avail_width - 180.0).max(160.0);
+    (avail_width * 0.42).clamp(220.0, 380.0).min(max_fit)
+}
+
+fn format_grand_provider_summary(
+    active_tracked: usize,
+    live_bytes: u64,
+    vault_bytes: u64,
+    has_vault_stats: bool,
+) -> Option<String> {
+    if active_tracked == 0 && vault_bytes == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if active_tracked > 0 {
+        parts.push(format!("{active_tracked} tracked"));
+        parts.push(format!("{} live", human_bytes(live_bytes)));
+    }
+    if has_vault_stats && (vault_bytes > 0 || active_tracked > 0) {
+        parts.push(format!("{} vault", human_bytes(vault_bytes)));
+    }
+    Some(parts.join(" · "))
+}
+
+fn store_summary_parts(
+    library: &ProviderLibraryConfig,
+    stats: &ProviderStorageSummary,
+    platform: Platform,
+) -> (Option<String>, Option<String>, String) {
     let found = library.library_paths.iter().filter(|p| p.exists()).count();
     let folders = if library.library_paths.is_empty() {
         match library.provider {
@@ -1361,11 +1784,52 @@ fn store_summary(library: &ProviderLibraryConfig, tracked: usize, platform: Plat
     } else {
         format!("{found} of {} folders found", library.library_paths.len())
     };
-    match (library.enabled, tracked) {
-        (_, 0) => folders,
-        (true, _) => format!("{tracked} tracked · {folders}"),
-        (false, _) => format!("{tracked} paused · {folders}"),
+    if stats.total_games == 0 {
+        return (None, None, folders);
     }
+    let count_part = if library.enabled && stats.active_tracked > 0 {
+        if stats.active_tracked == stats.total_games {
+            format!("{} tracked", stats.active_tracked)
+        } else {
+            format!(
+                "{} tracked ({} paused)",
+                stats.active_tracked,
+                stats.total_games - stats.active_tracked
+            )
+        }
+    } else {
+        format!("{} paused", stats.total_games)
+    };
+    let mut size_parts = Vec::new();
+    if library.enabled && stats.active_tracked > 0 {
+        size_parts.push(format!("{} live", human_bytes(stats.live_bytes)));
+    }
+    if stats.has_vault_stats
+        && (stats.vault_bytes > 0 || (library.enabled && stats.active_tracked > 0))
+    {
+        size_parts.push(format!("{} vault", human_bytes(stats.vault_bytes)));
+    }
+    let size_part = (!size_parts.is_empty()).then(|| size_parts.join(" · "));
+    (Some(count_part), size_part, folders)
+}
+
+#[cfg(test)]
+fn store_summary(
+    library: &ProviderLibraryConfig,
+    stats: &ProviderStorageSummary,
+    platform: Platform,
+) -> String {
+    let (count_part, size_part, folders) =
+        store_summary_parts(library, stats, platform);
+    let mut parts = Vec::new();
+    if let Some(c) = count_part {
+        parts.push(c);
+    }
+    if let Some(s) = size_part {
+        parts.push(s);
+    }
+    parts.push(folders);
+    parts.join(" · ")
 }
 
 /// The folders one store is looked for in. Returns whether the user changed them.
@@ -1386,7 +1850,8 @@ fn render_library_folders(
         }
         if ui.button("Reset to Platform Defaults").clicked() {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            library.library_paths = default_library_paths(library.provider, platform, &home);
+            library.library_paths =
+                default_library_paths(library.provider, platform, &home);
             changed = true;
         }
     });
@@ -1398,13 +1863,20 @@ fn render_library_folders(
                 ui,
                 pal,
                 if exists { "FOUND" } else { "MISSING" },
-                if exists { BadgeStyle::Accent } else { BadgeStyle::Subtle },
+                if exists {
+                    BadgeStyle::Accent
+                } else {
+                    BadgeStyle::Subtle
+                },
             );
             let mut path_str = path.display().to_string();
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut path_str)
-                        .desired_width((ui.available_width() - 90.0).max(180.0).min(ui.available_width())),
+                    egui::TextEdit::singleline(&mut path_str).desired_width(
+                        (ui.available_width() - 90.0)
+                            .max(180.0)
+                            .min(ui.available_width()),
+                    ),
                 )
                 .changed()
             {
@@ -1428,4 +1900,74 @@ enum LabelEdit {
     Unchanged,
     Saved(String),
     Cleared,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_summary_includes_totals_when_tracked_and_hides_size_when_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let existing_dir = tmp.path().join("steam");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let mut library = ProviderLibraryConfig {
+            provider: Provider::Steam,
+            enabled: true,
+            library_paths: vec![existing_dir],
+        };
+
+        let empty = ProviderStorageSummary::default();
+        assert_eq!(
+            store_summary(&library, &empty, Platform::Linux),
+            "1 of 1 folders found"
+        );
+
+        let with_live_and_vault = ProviderStorageSummary {
+            total_games: 3,
+            active_tracked: 3,
+            live_bytes: 2 * 1024 * 1024,
+            vault_bytes: 5 * 1024 * 1024,
+            has_vault_stats: true,
+        };
+        assert_eq!(
+            store_summary(&library, &with_live_and_vault, Platform::Linux),
+            "3 tracked · 2.0 MB live · 5.0 MB vault · 1 of 1 folders found"
+        );
+
+        let live_only_pending = ProviderStorageSummary {
+            total_games: 2,
+            active_tracked: 2,
+            live_bytes: 1024,
+            vault_bytes: 0,
+            has_vault_stats: false,
+        };
+        assert_eq!(
+            store_summary(&library, &live_only_pending, Platform::Linux),
+            "2 tracked · 1.0 KB live · 1 of 1 folders found"
+        );
+
+        library.enabled = false;
+        let paused_with_vault = ProviderStorageSummary {
+            total_games: 2,
+            active_tracked: 0,
+            live_bytes: 0,
+            vault_bytes: 3 * 1024 * 1024,
+            has_vault_stats: true,
+        };
+        assert_eq!(
+            store_summary(&library, &paused_with_vault, Platform::Linux),
+            "2 paused · 3.0 MB vault · 1 of 1 folders found"
+        );
+    }
+
+    #[test]
+    fn steam_label_input_width_stays_wide_across_screen_sizes() {
+        let narrow = steam_label_input_width(360.0);
+        let medium = steam_label_input_width(800.0);
+        let wide = steam_label_input_width(1400.0);
+        assert!(narrow >= 160.0, "narrow={narrow}");
+        assert!((220.0..=380.0).contains(&medium), "medium={medium}");
+        assert!((220.0..=380.0).contains(&wide), "wide={wide}");
+    }
 }

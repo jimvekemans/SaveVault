@@ -1,26 +1,27 @@
 //! `--status`: settings and every tracked game with its state.
 
-use crate::git_program::git_program;
-use crate::steam_accounts::{display_name_of, gather_steam_accounts};
-use super::{Exit, Output, load, load_db, print_json, running_game_ids};
+use super::{CliResult, Exit, Output, load_db, print_json, running_game_ids};
 use crate::config::redact_url_credentials;
+use crate::context::AppContext;
+use crate::git_program::git_program;
 use crate::models::{AppConfig, GameEntry, GameId, Platform};
 use crate::providers::find_multi_provider_groups;
+use crate::steam_accounts::{display_name_of, gather_steam_accounts};
 use crate::sync_engine::{
-    HealthInputs, LiveState, ProcessState, game_health, live_state, repo_subpath_for_game,
-    shared_save_folders,
+    HealthInputs, LiveState, ProcessState, game_health, live_state,
+    repo_subpath_for_game, shared_save_folders,
 };
-use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(super) fn print_status(output: Output) -> Result<Exit> {
-    let (config_path, config) = load()?;
+pub(super) fn print_status(ctx: &AppContext, output: Output) -> CliResult<Exit> {
+    let config_path = ctx.paths().config_path.clone();
+    let config = ctx.config_store().load_read_only(&config_path)?;
     let running = running_game_ids(&config);
     match output {
         Output::Json => print_json(&status_as_json(&config, &config_path, &running))?,
         Output::Text => {
-            print_settings(&config, &config_path);
+            print_settings(ctx, &config, &config_path);
             print_launchers(&config);
             print_games(&config, &running);
             print_store_warnings(&config);
@@ -42,7 +43,11 @@ fn health_inputs<'a>(
     }
 }
 
-fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<GameId>) -> serde_json::Value {
+fn status_as_json(
+    config: &AppConfig,
+    config_path: &Path,
+    running: &BTreeSet<GameId>,
+) -> serde_json::Value {
     let games: Vec<serde_json::Value> = config
         .games
         .iter()
@@ -96,15 +101,23 @@ fn status_as_json(config: &AppConfig, config_path: &Path, running: &BTreeSet<Gam
     })
 }
 
-fn print_settings(config: &AppConfig, config_path: &Path) {
-    println!("SaveVault {} on {}", env!("CARGO_PKG_VERSION"), Platform::current().display_name());
+fn print_settings(ctx: &AppContext, config: &AppConfig, config_path: &Path) {
+    println!(
+        "SaveVault {} on {}",
+        env!("CARGO_PKG_VERSION"),
+        Platform::current().display_name()
+    );
     println!("This PC: {}", config.machine_name);
     println!("Git: {}", git_program().describe());
     println!("Config: {}", config_path.display());
     println!("Local repository: {}", config.local_repo_path.display());
     let cloud = match (config.custom_remote(), config.auth.has_remote_credentials()) {
         (Some(url), _) => format!("custom remote {}", redact_url_credentials(url)),
-        (None, true) => format!("GitHub {}/{}", config.auth.github_username(), config.repo_name),
+        (None, true) => format!(
+            "GitHub {}/{}",
+            config.auth.github_username(),
+            config.repo_name
+        ),
         (None, false) => "not connected (snapshots stay on this PC)".to_string(),
     };
     let automatic = if config.sync_enabled { "on" } else { "off" };
@@ -114,7 +127,7 @@ fn print_settings(config: &AppConfig, config_path: &Path) {
         "Snapshot when a game closes: {} | safety backups: {} (keep {})",
         config.backup_on_game_exit, config.safety_backups, config.safety_backup_keep
     );
-    match load_db() {
+    match load_db(ctx) {
         Some(db) => println!(
             "Save location database: {} games{}",
             db.len(),
@@ -123,7 +136,9 @@ fn print_settings(config: &AppConfig, config_path: &Path) {
                 .map(|t| format!(", fetched {}", t.format("%Y-%m-%d")))
                 .unwrap_or_default()
         ),
-        None => println!("Save location database: not downloaded yet (run --update-db)"),
+        None => {
+            println!("Save location database: not downloaded yet (run --update-db)")
+        }
     }
     if !config.steam_account_labels.is_empty() {
         let labels: Vec<String> = config
@@ -139,7 +154,11 @@ fn print_launchers(config: &AppConfig) {
     println!("\nLaunchers:");
     for library in &config.provider_libraries {
         let found = library.library_paths.iter().filter(|p| p.exists()).count();
-        let tracked = config.games.iter().filter(|g| g.provider == library.provider).count();
+        let tracked = config
+            .games
+            .iter()
+            .filter(|g| g.provider == library.provider)
+            .count();
         let paused = if !library.enabled && tracked > 0 {
             format!(", {tracked} tracked game(s) paused")
         } else {
@@ -179,7 +198,12 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
         };
         println!("      saves: {saves}");
         if let Some(d) = &g.detection {
-            println!("      found by: {} ({}%) - {}", d.source.display_name(), d.confidence, d.reason);
+            println!(
+                "      found by: {} ({}%) - {}",
+                d.source.display_name(),
+                d.confidence,
+                d.reason
+            );
         }
         let steam_accounts = g.steam_account_roots();
         if steam_accounts.len() >= 2 {
@@ -188,22 +212,32 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
                 .map(|a| {
                     format!(
                         "{} [{}]",
-                        config.format_steam_account(&a.account, display_name_of(&discovered_accounts, &a.account)),
+                        config.format_steam_account(
+                            &a.account,
+                            display_name_of(&discovered_accounts, &a.account)
+                        ),
                         if a.enabled { "on" } else { "off" }
                     )
                 })
                 .collect();
             println!("      steam accounts: {}", formatted.join(", "));
         }
-        println!("      repository folder: {}", repo_subpath_for_game(g, config.repo_layout()).display());
+        println!(
+            "      repository folder: {}",
+            repo_subpath_for_game(g, config.repo_layout()).display()
+        );
     }
 }
 
 fn print_store_warnings(config: &AppConfig) {
     let shared = shared_save_folders(config);
     if !shared.is_empty() {
-        println!("\nWARNING: these folders are tracked as a whole by more than one game;");
-        println!("restoring one of the games would roll the others back too. Limit each game to its own files:");
+        println!(
+            "\nWARNING: these folders are tracked as a whole by more than one game;"
+        );
+        println!(
+            "restoring one of the games would roll the others back too. Limit each game to its own files:"
+        );
         for s in &shared {
             println!("  - {}: {}", s.folder.display(), s.games.join(", "));
         }

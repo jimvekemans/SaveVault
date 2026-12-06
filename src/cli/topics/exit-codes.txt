@@ -1,0 +1,15 @@
+EXIT CODES
+==========
+
+0   Success
+1   Runtime error (config parse error, missing path, git/network failure)
+2   Usage error (unknown option, invalid flag value, or missing argument)
+3   Needs attention:
+      - --sync* found a conflict, failed cloud upload, skipped game, or
+        stopped early due to --on-error
+      - --wrap finished a game with exit code 0, but sync needs attention
+      - --doctor found actionable environment or permission warnings
+130 Interrupted by SIGINT (Ctrl-C)
+
+Note: `--wrap <GAME> -- <command...>` returns the wrapped game's own exit code,
+unless the game exited 0 and SaveVault's pre/post sync needs attention (exit 3).

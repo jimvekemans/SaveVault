@@ -1,14 +1,16 @@
 //! Temporary trials: `--trial-start`, `--trial-status`, `--trial-end`, plus what `--wrap` and the
 //! sync commands do about a trial.
 
-use super::{Exit, Output, arg, find_game_id, load, print_json, running_game_ids};
-use crate::config::save_config;
+use super::{
+    CliError, CliResult, Exit, Output, arg, find_game_id, load, print_json,
+    running_game_ids,
+};
+use crate::context::AppContext;
 use crate::git_ops::Revision;
 use crate::models::{AppConfig, GameEntry, RemoteMode, TrialRevert};
 use crate::sync_engine::list_snapshots;
-use crate::trial::{self, TrialEnd, TrialOptions};
-use anyhow::{Context, Result, bail};
-use std::path::Path;
+use crate::trial::{self, RunningGuard, SettleScope, TrialEnd, TrialOptions};
+use anyhow::Context;
 
 const SNAPSHOT_SEARCH_LIMIT: usize = 1000;
 
@@ -18,12 +20,14 @@ fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.get(at + 1).map(String::as_str)
 }
 
-fn parse_revert(value: Option<&str>) -> Result<TrialRevert> {
+fn parse_revert(value: Option<&str>) -> CliResult<TrialRevert> {
     match value {
         None | Some("manual") => Ok(TrialRevert::Manual),
         Some("game") => Ok(TrialRevert::WhenGameCloses),
         Some("app") => Ok(TrialRevert::WhenAppCloses),
-        Some(other) => bail!("--revert takes manual, game or app (not '{other}')."),
+        Some(other) => Err(CliError::Usage(format!(
+            "--revert takes manual, game or app (not '{other}')."
+        ))),
     }
 }
 
@@ -52,27 +56,42 @@ fn trial_json(game: &GameEntry) -> serde_json::Value {
     }
 }
 
-pub(super) fn run_trial_start(args: &[String], output: Output) -> Result<Exit> {
-    let (config_path, mut config) = load()?;
+pub(super) fn run_trial_start(
+    ctx: &AppContext,
+    args: &[String],
+    output: Output,
+) -> CliResult<Exit> {
+    let (config_path, mut config) = load(ctx)?;
     let id = find_game_id(&config, arg(args, 1, "game")?)?;
     let wanted = arg(args, 2, "snapshot id")?;
     let revert = parse_revert(option_value(args, "--revert"))?;
     let track_changes = args.iter().any(|a| a == "--track");
     if running_game_ids(&config).contains(&id) {
-        bail!("That game is running. Close it first, then start the trial.");
+        return Err(anyhow::anyhow!(
+            "That game is running. Close it first, then start the trial."
+        )
+        .into());
     }
-    let game = config.games.iter().find(|g| g.id == id).context("game vanished")?;
-    let commit = list_snapshots(&config, &id, &game.active_profile, SNAPSHOT_SEARCH_LIMIT)?
-        .into_iter()
-        .find(|c| c.commit_hash.starts_with(wanted) || c.short_hash == wanted)
-        .with_context(|| format!("No snapshot '{wanted}' in the active profile. See --history."))?;
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == id)
+        .context("game vanished")?;
+    let commit =
+        list_snapshots(&config, &id, &game.active_profile, SNAPSHOT_SEARCH_LIMIT)?
+            .into_iter()
+            .find(|c| c.commit_hash.starts_with(wanted) || c.short_hash == wanted)
+            .with_context(|| {
+                format!("No snapshot '{wanted}' in the active profile. See --history.")
+            })?;
     let opts = TrialOptions {
         revert,
         track_changes,
         source_label: trial::describe_commit(&commit),
     };
-    let result = trial::start_trial(&mut config, &id, &Revision::new(&commit.commit_hash), opts);
-    save_config(&config_path, &config)?;
+    let result =
+        trial::start_trial(&mut config, &id, &Revision::new(&commit.commit_hash), opts);
+    ctx.config_store().save(&config_path, &config)?;
     let files = result?;
     match output {
         Output::Json => print_json(&serde_json::json!({
@@ -88,8 +107,12 @@ pub(super) fn run_trial_start(args: &[String], output: Output) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-pub(super) fn print_trial_status(args: &[String], output: Output) -> Result<Exit> {
-    let (_, config) = load()?;
+pub(super) fn print_trial_status(
+    ctx: &AppContext,
+    args: &[String],
+    output: Output,
+) -> CliResult<Exit> {
+    let (_, config) = load(ctx)?;
     let running = running_game_ids(&config);
     let games: Vec<&GameEntry> = match args.get(1) {
         Some(needle) => {
@@ -117,8 +140,16 @@ pub(super) fn print_trial_status(args: &[String], output: Output) -> Result<Exit
             "  started {} · goes back {}{}{}",
             t.started_at.format("%Y-%m-%d %H:%M UTC"),
             t.revert.display_name(),
-            if t.deferred { " · at the next launch" } else { "" },
-            if running.contains(&game.id) { " · game running" } else { "" }
+            if t.deferred {
+                " · at the next launch"
+            } else {
+                ""
+            },
+            if running.contains(&game.id) {
+                " · game running"
+            } else {
+                ""
+            }
         );
         if t.track_changes {
             for cp in &t.checkpoints {
@@ -126,7 +157,10 @@ pub(super) fn print_trial_status(args: &[String], output: Output) -> Result<Exit
                     "  checkpoint {} ({}): {} added, {} changed, {} removed",
                     cp.n, cp.reason, cp.added, cp.changed, cp.removed
                 );
-                for change in trial::trial_changes(&config, game, &t.id, cp.n).iter().take(50) {
+                for change in trial::trial_changes(&config, game, &t.id, cp.n)
+                    .iter()
+                    .take(50)
+                {
                     println!("    {:?} {}", change.kind, change.path);
                 }
             }
@@ -135,18 +169,30 @@ pub(super) fn print_trial_status(args: &[String], output: Output) -> Result<Exit
     Ok(Exit::Success)
 }
 
-pub(super) fn run_trial_end(args: &[String], output: Output) -> Result<Exit> {
-    let (config_path, mut config) = load()?;
+pub(super) fn run_trial_end(
+    ctx: &AppContext,
+    args: &[String],
+    output: Output,
+) -> CliResult<Exit> {
+    let (config_path, mut config) = load(ctx)?;
     let id = find_game_id(&config, arg(args, 1, "game")?)?;
     let keep = args.iter().any(|a| a == "--keep");
     let force = args.iter().any(|a| a == "--force");
     if !force && running_game_ids(&config).contains(&id) {
-        bail!("That game is running. Close it first (the game would overwrite the files), or pass --force.");
+        return Err(anyhow::anyhow!(
+            "That game is running. Close it first (the game would overwrite the files), or pass --force."
+        )
+        .into());
     }
     let remote = config.remote_mode();
-    let end = if keep { TrialEnd::Keep } else { TrialEnd::Revert };
-    let result = trial::end_trial(&mut config, &id, end, true, remote);
-    save_config(&config_path, &config)?;
+    let end = if keep {
+        TrialEnd::Keep
+    } else {
+        TrialEnd::Revert
+    };
+    let result =
+        trial::end_trial(&mut config, &id, end, RunningGuard::IgnoreRunning, remote);
+    ctx.config_store().save(&config_path, &config)?;
     let report = result?;
     match output {
         Output::Json => print_json(&serde_json::json!({
@@ -154,8 +200,13 @@ pub(super) fn run_trial_end(args: &[String], output: Output) -> Result<Exit> {
             "files_put_back": report.files,
             "notes": report.notes,
         }))?,
-        Output::Text if keep => println!("Kept the saves from the trial; they were backed up as a new snapshot."),
-        Output::Text => println!("Reverted: {} file(s) from before the trial are back.", report.files),
+        Output::Text if keep => println!(
+            "Kept the saves from the trial; they were backed up as a new snapshot."
+        ),
+        Output::Text => println!(
+            "Reverted: {} file(s) from before the trial are back.",
+            report.files
+        ),
     }
     if output == Output::Text {
         for note in &report.notes {
@@ -167,36 +218,61 @@ pub(super) fn run_trial_end(args: &[String], output: Output) -> Result<Exit> {
 
 /// Finishes trials that should already be over (SaveVault was off while they ended).
 /// Used at the start of the sync commands.
-pub(super) fn settle(config_path: &Path, config: &mut AppConfig) {
+pub(super) fn settle(ctx: &AppContext, config: &mut AppConfig) {
     if config.games.iter().all(|g| g.trial.is_none()) {
         return;
     }
     let running = running_game_ids(config);
-    // A window that is open may still be the one a "when SaveVault closes" trial belongs to.
-    let include_app_mode = !crate::instance::is_locked(crate::instance::BACKGROUND_OWNER);
-    let results = trial::settle_on_startup(config, &running, include_app_mode);
+    let scope = if crate::instance::is_locked(crate::instance::BACKGROUND_OWNER) {
+        SettleScope::GameCloseOnly
+    } else {
+        SettleScope::IncludeAppClose
+    };
+    let results = trial::settle_on_startup(config, &running, scope);
     for (id, result) in &results {
         match result {
             Ok(_) => eprintln!("SaveVault: reverted the temporary save of {id}."),
-            Err(err) => eprintln!("SaveVault: could not revert the temporary save of {id}: {err:#}"),
+            Err(err) => eprintln!(
+                "SaveVault: could not revert the temporary save of {id}: {err:#}"
+            ),
         }
     }
     if !results.is_empty() {
-        let _ = save_config(config_path, config);
+        let _ = ctx.config_store().save(&ctx.paths().config_path, config);
     }
 }
 
 /// After a `--wrap`ped game exited: record what it changed and, if asked, revert.
-pub(super) fn after_wrapped_game(needle: &str) {
+pub(super) fn after_wrapped_game(ctx: &AppContext, needle: &str) {
     let report = |err: anyhow::Error| eprintln!("SaveVault (trial): {err:#}");
-    let Ok(_lock) = super::job_lock().map_err(report) else { return };
-    let Ok((config_path, mut config)) = load().map_err(report) else { return };
-    let Ok(id) = find_game_id(&config, needle).map_err(report) else { return };
-    let Some(session) = config.games.iter().find(|g| g.id == id).and_then(|g| g.trial.clone()) else {
+    let Ok(_lock) = super::job_lock().map_err(|e| report(anyhow::anyhow!("{e}")))
+    else {
+        return;
+    };
+    let Ok((config_path, mut config)) =
+        load(ctx).map_err(|e| report(anyhow::anyhow!("{e}")))
+    else {
+        return;
+    };
+    let Ok(id) = find_game_id(&config, needle).map_err(report) else {
+        return;
+    };
+    let Some(session) = config
+        .games
+        .iter()
+        .find(|g| g.id == id)
+        .and_then(|g| g.trial.clone())
+    else {
         return;
     };
     if session.revert == TrialRevert::WhenGameCloses || session.deferred {
-        match trial::end_trial(&mut config, &id, TrialEnd::Revert, true, RemoteMode::LocalOnly) {
+        match trial::end_trial(
+            &mut config,
+            &id,
+            TrialEnd::Revert,
+            RunningGuard::IgnoreRunning,
+            RemoteMode::LocalOnly,
+        ) {
             Ok(done) => eprintln!(
                 "SaveVault: the game closed; your saves from before the trial are back ({} file(s)).",
                 done.files
@@ -207,9 +283,14 @@ pub(super) fn after_wrapped_game(needle: &str) {
         if let Err(err) = trial::checkpoint_trial(&mut config, &id, "game closed") {
             report(err);
         }
-        if let Some(t) = config.games.iter_mut().find(|g| g.id == id).and_then(|g| g.trial.as_mut()) {
+        if let Some(t) = config
+            .games
+            .iter_mut()
+            .find(|g| g.id == id)
+            .and_then(|g| g.trial.as_mut())
+        {
             t.game_ran = true;
         }
     }
-    let _ = save_config(&config_path, &config);
+    let _ = ctx.config_store().save(&config_path, &config);
 }

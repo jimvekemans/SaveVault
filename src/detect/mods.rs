@@ -64,7 +64,11 @@ pub fn suggest_mod_sources(game: &GameEntry, ctx: &PathContext) -> Vec<ModSource
     if let Some(install) = &ctx.install_dir {
         for (rel, label) in KNOWN_MOD_DIRS {
             let p = install.join(rel);
-            if p.is_dir() && fs::read_dir(&p).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            if p.is_dir()
+                && fs::read_dir(&p)
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(false)
+            {
                 push_unique(
                     &mut out,
                     ModSource {
@@ -106,7 +110,12 @@ pub fn suggest_mod_sources(game: &GameEntry, ctx: &PathContext) -> Vec<ModSource
                 if !dir.is_dir() {
                     continue;
                 }
-                for file in ["Plugins.txt", "plugins.txt", "loadorder.txt", "LoadOrder.txt"] {
+                for file in [
+                    "Plugins.txt",
+                    "plugins.txt",
+                    "loadorder.txt",
+                    "LoadOrder.txt",
+                ] {
                     let p = dir.join(file);
                     if p.is_file() {
                         push_unique(
@@ -137,13 +146,18 @@ pub fn suggest_mod_sources(game: &GameEntry, ctx: &PathContext) -> Vec<ModSource
                     .ok()
                     .and_then(|ini| {
                         ini.lines().find_map(|l| {
-                            l.trim()
-                                .strip_prefix("selected_profile=")
-                                .map(|v| v.trim_start_matches("@ByteArray(").trim_end_matches(')').to_string())
+                            l.trim().strip_prefix("selected_profile=").map(|v| {
+                                v.trim_start_matches("@ByteArray(")
+                                    .trim_end_matches(')')
+                                    .to_string()
+                            })
                         })
                     })
                     .unwrap_or_else(|| "Default".to_string());
-                let modlist = inst_path.join("profiles").join(&selected).join("modlist.txt");
+                let modlist = inst_path
+                    .join("profiles")
+                    .join(&selected)
+                    .join("modlist.txt");
                 if modlist.is_file() {
                     push_unique(
                         &mut out,
@@ -241,19 +255,36 @@ impl ModDiff {
         }
         let mut parts = Vec::new();
         if !self.missing_now.is_empty() {
-            parts.push(format!("{} mod(s) it used are not installed now", self.missing_now.len()));
+            parts.push(format!(
+                "{} mod(s) it used are not installed now",
+                self.missing_now.len()
+            ));
         }
         if !self.added_since.is_empty() {
-            parts.push(format!("{} mod(s) were added since", self.added_since.len()));
+            parts.push(format!(
+                "{} mod(s) were added since",
+                self.added_since.len()
+            ));
         }
         parts.join("; ")
     }
 }
 
-pub fn diff_fingerprints(snapshot: Option<&ModFingerprint>, current: Option<&ModFingerprint>) -> ModDiff {
+pub fn diff_fingerprints(
+    snapshot: Option<&ModFingerprint>,
+    current: Option<&ModFingerprint>,
+) -> ModDiff {
     let empty = Vec::new();
-    let old: BTreeSet<&String> = snapshot.map(|f| &f.entries).unwrap_or(&empty).iter().collect();
-    let new: BTreeSet<&String> = current.map(|f| &f.entries).unwrap_or(&empty).iter().collect();
+    let old: BTreeSet<&String> = snapshot
+        .map(|f| &f.entries)
+        .unwrap_or(&empty)
+        .iter()
+        .collect();
+    let new: BTreeSet<&String> = current
+        .map(|f| &f.entries)
+        .unwrap_or(&empty)
+        .iter()
+        .collect();
     ModDiff {
         missing_now: old.difference(&new).map(|s| (*s).clone()).collect(),
         added_since: new.difference(&old).map(|s| (*s).clone()).collect(),
@@ -271,12 +302,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let install = tmp.path().join("common/Skyrim Special Edition");
         let prefix = tmp.path().join("compatdata/489830/pfx");
-        let local = prefix.join("drive_c/users/steamuser/AppData/Local/Skyrim Special Edition");
+        let local =
+            prefix.join("drive_c/users/steamuser/AppData/Local/Skyrim Special Edition");
         fs::create_dir_all(install.join("BepInEx/plugins/CoolMod")).unwrap();
         fs::create_dir_all(install.join("Mods")).unwrap(); // empty -> ignored
         fs::create_dir_all(install.join("Game/Content/Paks/~mods")).unwrap();
         fs::create_dir_all(&local).unwrap();
-        fs::write(local.join("Plugins.txt"), "# header\n*Unofficial Patch.esp\nDisabled.esp\n").unwrap();
+        fs::write(
+            local.join("Plugins.txt"),
+            "# header\n*Unofficial Patch.esp\nDisabled.esp\n",
+        )
+        .unwrap();
 
         let game = GameEntry {
             name: "The Elder Scrolls V: Skyrim Special Edition".into(),
@@ -296,15 +332,25 @@ mod tests {
             app_id: None,
         };
         let sources = suggest_mod_sources(&game, &ctx);
-        assert!(sources.iter().any(|s| s.path == install.join("BepInEx/plugins")));
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.path == install.join("BepInEx/plugins"))
+        );
         assert!(sources.iter().any(|s| s.path.ends_with("~mods")));
         assert!(!sources.iter().any(|s| s.path == install.join("Mods")));
-        let lo = sources.iter().find(|s| s.kind == ModSourceKind::ListFile).unwrap();
+        let lo = sources
+            .iter()
+            .find(|s| s.kind == ModSourceKind::ListFile)
+            .unwrap();
         assert_eq!(lo.path, local.join("Plugins.txt"));
 
         let fp = scan_mod_fingerprint(&sources).unwrap();
         assert!(fp.entries.contains(&"BepInEx plugins: CoolMod".to_string()));
-        assert!(fp.entries.contains(&"Load order: Unofficial Patch.esp".to_string()));
+        assert!(
+            fp.entries
+                .contains(&"Load order: Unofficial Patch.esp".to_string())
+        );
         assert!(fp.entries.contains(&"Load order: Disabled.esp".to_string()));
     }
 

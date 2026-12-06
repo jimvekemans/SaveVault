@@ -1,14 +1,17 @@
 //! Snapshots and cloud sync: `--sync*`, `--wrap`, `--pull`.
 
-use super::{Exit, Output, find_game_id, job_lock, load, print_json, running_game_ids};
-use crate::config::save_config;
-use crate::models::{AppConfig, GameId};
-use crate::models::StoreState;
+use super::{
+    CliError, CliResult, Exit, Output, find_game_id, job_lock, load, print_json,
+    running_game_ids,
+};
+use crate::context::AppContext;
+use crate::models::{AppConfig, GameId, StoreState};
 use crate::sync_engine::{
-    StorePause, SyncOptions, SyncOutcome, games_due_on_startup, pull_cloud_catalog, sync_games,
+    OnError, StorePause, SyncOptions, SyncOutcome, games_due_on_startup,
+    pull_cloud_catalog, sync_games,
 };
 use crate::watcher::{ProcessLister, probes_for, running_games};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -21,14 +24,23 @@ pub(super) enum Selection<'a> {
     Matching(&'a str),
 }
 
-fn gather_game_ids(config: &AppConfig, selection: Selection<'_>, output: Output) -> Result<Vec<GameId>> {
+fn gather_game_ids(
+    config: &AppConfig,
+    selection: Selection<'_>,
+    output: Output,
+) -> Result<Vec<GameId>> {
     match selection {
         Selection::DueOnStartup if !config.sync_enabled => {
             output.progress("Automatic sync is off. Turn it on in Settings first.");
             Ok(Vec::new())
         }
         Selection::DueOnStartup => Ok(games_due_on_startup(config)),
-        Selection::AllEnabled => Ok(config.games.iter().filter(|g| g.enabled).map(|g| g.id.clone()).collect()),
+        Selection::AllEnabled => Ok(config
+            .games
+            .iter()
+            .filter(|g| g.enabled)
+            .map(|g| g.id.clone())
+            .collect()),
         Selection::Matching(needle) => Ok(vec![find_game_id(config, needle)?]),
     }
 }
@@ -59,13 +71,19 @@ fn note_paused_store(config: &AppConfig, ids: &[GameId]) {
 fn needs_attention(outcome: &SyncOutcome) -> bool {
     !outcome.conflicts.is_empty()
         || outcome.push_error.is_some()
+        || !outcome.not_attempted.is_empty()
         || outcome.skipped.iter().any(|(_, why)| why.needs_attention())
 }
 
-pub(super) fn run_sync(selection: Selection<'_>, output: Output) -> Result<Exit> {
+pub(super) fn run_sync(
+    ctx: &AppContext,
+    selection: Selection<'_>,
+    output: Output,
+    on_error: OnError,
+) -> CliResult<Exit> {
     let _lock = job_lock()?;
-    let (config_path, mut config) = load()?;
-    super::trial::settle(&config_path, &mut config);
+    let (config_path, mut config) = load(ctx)?;
+    super::trial::settle(ctx, &mut config);
     let ids = gather_game_ids(&config, selection, output)?;
     if ids.is_empty() {
         match output {
@@ -86,17 +104,26 @@ pub(super) fn run_sync(selection: Selection<'_>, output: Output) -> Result<Exit>
         progress: Some(&progress),
         running: running_game_ids(&config),
         store_pause: selection.store_pause(),
+        on_error,
         ..Default::default()
     };
     let result = sync_games(&mut config, &ids, options);
     // State changed by the pass is kept even when a later step failed.
-    save_config(&config_path, &config)?;
+    ctx.config_store().save(&config_path, &config)?;
     let outcome = result?;
     print_outcome(&outcome, &config, output)?;
-    Ok(if needs_attention(&outcome) { Exit::NeedsAttention } else { Exit::Success })
+    Ok(if needs_attention(&outcome) {
+        Exit::NeedsAttention
+    } else {
+        Exit::Success
+    })
 }
 
-fn print_outcome(outcome: &SyncOutcome, config: &AppConfig, output: Output) -> Result<()> {
+fn print_outcome(
+    outcome: &SyncOutcome,
+    config: &AppConfig,
+    output: Output,
+) -> Result<()> {
     if output == Output::Json {
         return print_json(&serde_json::json!({
             "needs_attention": needs_attention(outcome),
@@ -126,10 +153,19 @@ fn print_outcome(outcome: &SyncOutcome, config: &AppConfig, output: Output) -> R
         println!("  restored   {}", name(id));
     }
     for id in &outcome.conflicts {
-        println!("  CONFLICT   {} (open SaveVault to choose which saves to keep)", name(id));
+        println!(
+            "  CONFLICT   {} (open SaveVault to choose which saves to keep)",
+            name(id)
+        );
     }
     for (id, why) in &outcome.skipped {
         println!("  skipped    {} ({why})", name(id));
+    }
+    for id in &outcome.not_attempted {
+        println!(
+            "  not run    {} (stopped early due to --on-error)",
+            name(id)
+        );
     }
     for id in &outcome.adopted_from_cloud {
         println!("  new from cloud: {}", name(id));
@@ -137,7 +173,11 @@ fn print_outcome(outcome: &SyncOutcome, config: &AppConfig, output: Output) -> R
     for warning in &outcome.warnings {
         println!("WARNING: {}", warning.message);
     }
-    match (&outcome.committed_sha, outcome.pushed_to_remote, &outcome.push_error) {
+    match (
+        &outcome.committed_sha,
+        outcome.pushed_to_remote,
+        &outcome.push_error,
+    ) {
         (_, _, Some(err)) => println!("Cloud: {err}"),
         (_, true, None) => println!("Cloud copy is up to date."),
         (Some(_), false, None) => println!("Snapshot kept on this PC."),
@@ -146,11 +186,14 @@ fn print_outcome(outcome: &SyncOutcome, config: &AppConfig, output: Output) -> R
     Ok(())
 }
 
-pub(super) fn run_pull() -> Result<Exit> {
-    let (config_path, mut config) = load()?;
+pub(super) fn run_pull(ctx: &AppContext) -> CliResult<Exit> {
+    let (config_path, mut config) = load(ctx)?;
     let added = pull_cloud_catalog(&mut config)?;
-    save_config(&config_path, &config)?;
-    println!("{} game(s) found in the cloud that are not set up on this PC:", added.len());
+    ctx.config_store().save(&config_path, &config)?;
+    println!(
+        "{} game(s) found in the cloud that are not set up on this PC:",
+        added.len()
+    );
     for id in added {
         println!("  {id}");
     }
@@ -179,10 +222,14 @@ type WrapSync = (AppConfig, GameId, SyncOutcome);
 /// %command%`), so saves are current before play and protected after, without the desktop app
 /// running. Nothing here may stop the game from starting: sync problems are reported and the
 /// game is launched anyway.
-pub(super) fn run_wrap(args: &[String], output: Output) -> Result<Exit> {
+pub(super) fn run_wrap(
+    ctx: &AppContext,
+    args: &[String],
+    output: Output,
+) -> CliResult<Exit> {
     let (needle, command) = parse_wrap_args(args)?;
 
-    let before = sync_for_wrap(needle, "before launch", RunningGames::LeaveOut);
+    let before = sync_for_wrap(ctx, needle, "before launch", RunningGames::LeaveOut);
     if let Some((_, _, outcome)) = &before
         && !outcome.conflicts.is_empty()
     {
@@ -200,8 +247,8 @@ pub(super) fn run_wrap(args: &[String], output: Output) -> Result<Exit> {
         wait_for_game_exit(config, id, Duration::from_secs(20));
     }
 
-    super::trial::after_wrapped_game(needle);
-    let after = sync_for_wrap(needle, "after play", RunningGames::Include);
+    super::trial::after_wrapped_game(ctx, needle);
+    let after = sync_for_wrap(ctx, needle, "after play", RunningGames::Include);
     let attention = before.is_none()
         || after.is_none()
         || [&before, &after]
@@ -223,21 +270,35 @@ pub(super) fn run_wrap(args: &[String], output: Output) -> Result<Exit> {
     })
 }
 
-fn parse_wrap_args(args: &[String]) -> Result<(&str, &[String])> {
-    let separator = args.iter().position(|a| a == "--").context(WRAP_USAGE)?;
-    let needle = args.get(1).filter(|_| separator == 2).context(WRAP_USAGE)?;
+fn parse_wrap_args(args: &[String]) -> CliResult<(&str, &[String])> {
+    let separator = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or_else(|| CliError::Usage(WRAP_USAGE.into()))?;
+    let needle = args
+        .get(1)
+        .filter(|_| separator == 2)
+        .ok_or_else(|| CliError::Usage(WRAP_USAGE.into()))?;
     let command = &args[separator + 1..];
     if command.is_empty() {
-        bail!(WRAP_USAGE);
+        return Err(CliError::Usage(WRAP_USAGE.into()));
     }
     Ok((needle, command))
 }
 
 /// One sync around play. Problems are printed, never returned: the game starts regardless.
-fn sync_for_wrap(needle: &str, phase: &str, running_games: RunningGames) -> Option<WrapSync> {
+fn sync_for_wrap(
+    ctx: &AppContext,
+    needle: &str,
+    phase: &str,
+    running_games: RunningGames,
+) -> Option<WrapSync> {
     let report = |err: anyhow::Error| eprintln!("SaveVault ({phase}): {err:#}");
-    let lock = job_lock().map_err(report).ok()?;
-    let (config_path, mut config) = load().map_err(report).ok()?;
+    let lock = job_lock()
+        .map_err(|e| report(anyhow::anyhow!("{e}")))
+        .ok()?;
+    let (config_path, mut config) =
+        load(ctx).map_err(|e| report(anyhow::anyhow!("{e}"))).ok()?;
     let id = find_game_id(&config, needle).map_err(report).ok()?;
     let running: BTreeSet<GameId> = match running_games {
         RunningGames::LeaveOut => running_game_ids(&config),
@@ -252,7 +313,7 @@ fn sync_for_wrap(needle: &str, phase: &str, running_games: RunningGames) -> Opti
         ..Default::default()
     };
     let result = sync_games(&mut config, std::slice::from_ref(&id), options);
-    let _ = save_config(&config_path, &config);
+    let _ = ctx.config_store().save(&config_path, &config);
     drop(lock);
     let outcome = result.map_err(report).ok()?;
     Some((config, id, outcome))
@@ -287,7 +348,10 @@ mod tests {
 
     #[test]
     fn named_game_ignores_store_pause_and_bulk_runs_respect_it() {
-        assert_eq!(Selection::Matching("hades").store_pause(), StorePause::Ignore);
+        assert_eq!(
+            Selection::Matching("hades").store_pause(),
+            StorePause::Ignore
+        );
         assert_eq!(Selection::AllEnabled.store_pause(), StorePause::Respect);
         assert_eq!(Selection::DueOnStartup.store_pause(), StorePause::Respect);
     }

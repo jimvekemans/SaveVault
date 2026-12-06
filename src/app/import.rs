@@ -1,7 +1,11 @@
 use super::*;
 
-impl SaveGameManagerApp {
-    pub(super) fn render_import_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+impl SaveVaultApp {
+    pub(super) fn render_import_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         let avail = ui.available_size();
         if avail.x >= 920.0 {
             let gap = ui.spacing().item_spacing.x;
@@ -25,8 +29,13 @@ impl SaveGameManagerApp {
                                 self.render_import_ludusavi_card(ui, pal);
                                 ui.add_space(8.0);
                                 let used_h = (ui.cursor().top() - start_y).max(0.0);
-                                let online_min_inner_h = (panel_h - used_h - 34.0).max(220.0);
-                                self.render_import_online_save_card(ui, pal, Some(online_min_inner_h));
+                                let online_min_inner_h =
+                                    (panel_h - used_h - 34.0).max(220.0);
+                                self.render_import_online_save_card(
+                                    ui,
+                                    pal,
+                                    Some(online_min_inner_h),
+                                );
                             });
                     },
                 );
@@ -35,7 +44,11 @@ impl SaveGameManagerApp {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         let shared_min_inner_h = (panel_h - 34.0).max(360.0);
-                        self.render_import_shared_repo_card(ui, pal, shared_min_inner_h);
+                        self.render_import_shared_repo_card(
+                            ui,
+                            pal,
+                            shared_min_inner_h,
+                        );
                     },
                 );
             });
@@ -133,7 +146,11 @@ impl SaveGameManagerApp {
         }
     }
 
-    fn render_import_reinstate_card(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    fn render_import_reinstate_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) {
         glass_frame_1(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {

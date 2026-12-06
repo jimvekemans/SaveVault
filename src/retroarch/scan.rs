@@ -1,10 +1,10 @@
 //! RetroArch library scanning (playlists and ROM folders), per-ROM save filtering,
 //! playlist maintenance, and honest save-root detection.
 
-use crate::models::GameId;
 use crate::config::write_private_atomic;
 use crate::detect::template::{PathContext, tokenize_path};
 use crate::detect::{DetectedRoot, Detection, measure_root};
+use crate::models::GameId;
 use crate::models::{
     DetectionInfo, DetectionSource, GameEntry, Provider, RootKind, SyncSelectionMode,
 };
@@ -25,8 +25,19 @@ fn is_unambiguous_rom_extension(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "nds" | "dsi" | "ids" | "3ds" | "cci" | "cxi" | "3dsx" | "iso" | "chd" | "cso" | "zso"
-            | "cue" | "m3u"
+        "nds"
+            | "dsi"
+            | "ids"
+            | "3ds"
+            | "cci"
+            | "cxi"
+            | "3dsx"
+            | "iso"
+            | "chd"
+            | "cso"
+            | "zso"
+            | "cue"
+            | "m3u"
     )
 }
 
@@ -160,7 +171,11 @@ fn looks_like_ra_config_root(root: &Path) -> bool {
 /// ROM folders) and returns `Provider::RetroArch` `GameEntry` records.
 pub fn scan_retroarch_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
     let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
-    let config_roots: Vec<&PathBuf> = existing.iter().copied().filter(|p| looks_like_ra_config_root(p)).collect();
+    let config_roots: Vec<&PathBuf> = existing
+        .iter()
+        .copied()
+        .filter(|p| looks_like_ra_config_root(p))
+        .collect();
     let ra_root = config_roots.first().map(|p| p.to_path_buf());
 
     let mut by_rom: BTreeMap<String, DiscoveredRetroGame> = BTreeMap::new();
@@ -180,7 +195,10 @@ pub fn scan_retroarch_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
 }
 
 /// Pass 1: games listed in the `.lpl` playlists of a RetroArch config root (any core).
-fn gather_playlist_games(root: &Path, by_rom: &mut BTreeMap<String, DiscoveredRetroGame>) {
+fn gather_playlist_games(
+    root: &Path,
+    by_rom: &mut BTreeMap<String, DiscoveredRetroGame>,
+) {
     let Ok(entries) = fs::read_dir(root.join("playlists")) else {
         return;
     };
@@ -192,14 +210,25 @@ fn gather_playlist_games(root: &Path, by_rom: &mut BTreeMap<String, DiscoveredRe
         if file_name.contains("history") || file_name.contains("favorites") {
             continue;
         }
-        let Some(playlist) = fs::read_to_string(&path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        let Some(playlist) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         else {
             continue;
         };
-        let playlist_title = path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
-        let items = playlist.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let playlist_title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        let items = playlist
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         for item in items {
-            if let Some(game) = playlist_item_game(root, &playlist, &item, playlist_title.as_deref()) {
+            if let Some(game) =
+                playlist_item_game(root, &playlist, &item, playlist_title.as_deref())
+            {
                 by_rom.insert(normalize_rom_key(&game.rom_path), game);
             }
         }
@@ -219,11 +248,19 @@ fn playlist_item_game(
         return None;
     }
     let rom_path = PathBuf::from(raw_path);
-    let text = |value: &Value, key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
-    let core_path = text(item, "core_path").or_else(|| text(playlist, "default_core_path"));
-    let core_name = text(item, "core_name").or_else(|| text(playlist, "default_core_name"));
-    let (core_path, core_name, system_name) =
-        resolve_core_for_rom_with_root(Some(root), core_path.as_deref(), core_name.as_deref(), &rom_path)?;
+    let text = |value: &Value, key: &str| {
+        value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    };
+    let core_path =
+        text(item, "core_path").or_else(|| text(playlist, "default_core_path"));
+    let core_name =
+        text(item, "core_name").or_else(|| text(playlist, "default_core_name"));
+    let (core_path, core_name, system_name) = resolve_core_for_rom_with_root(
+        Some(root),
+        core_path.as_deref(),
+        core_name.as_deref(),
+        &rom_path,
+    )?;
     let label = item
         .get("label")
         .and_then(|v| v.as_str())
@@ -231,7 +268,10 @@ fn playlist_item_game(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("RetroArch Game");
+            let stem = rom_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("RetroArch Game");
             clean_rom_display_name(stem)
         });
     Some(DiscoveredRetroGame {
@@ -246,7 +286,11 @@ fn playlist_item_game(
 
 /// Pass 2: loose ROMs (three folders deep) whose extension names one system unambiguously.
 /// Playlist entries for the same ROM win.
-fn gather_loose_roms(root: &Path, ra_root: Option<&Path>, by_rom: &mut BTreeMap<String, DiscoveredRetroGame>) {
+fn gather_loose_roms(
+    root: &Path,
+    ra_root: Option<&Path>,
+    by_rom: &mut BTreeMap<String, DiscoveredRetroGame>,
+) {
     let files = walkdir::WalkDir::new(root)
         .max_depth(3)
         .into_iter()
@@ -266,7 +310,11 @@ fn gather_loose_roms(root: &Path, ra_root: Option<&Path>, by_rom: &mut BTreeMap<
         else {
             continue;
         };
-        let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("RetroArch Game").to_string();
+        let stem = rom_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("RetroArch Game")
+            .to_string();
         by_rom.insert(
             key,
             DiscoveredRetroGame {
@@ -283,14 +331,21 @@ fn gather_loose_roms(root: &Path, ra_root: Option<&Path>, by_rom: &mut BTreeMap<
 
 /// `(slug, id)` from the game's label, falling back to the ROM file name and then a number
 /// when another discovered game already has that id.
-fn unique_slug_and_id(discovered: &DiscoveredRetroGame, used_ids: &mut BTreeSet<String>) -> (String, String) {
+fn unique_slug_and_id(
+    discovered: &DiscoveredRetroGame,
+    used_ids: &mut BTreeSet<String>,
+) -> (String, String) {
     let id_for = |slug: &str| format!("{}:{slug}", Provider::RetroArch.slug());
     let label_slug = slugify_game_name(&discovered.label);
     if used_ids.insert(id_for(&label_slug)) {
         return (label_slug.clone(), id_for(&label_slug));
     }
     let stem_slug = slugify_game_name(
-        discovered.rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or(&label_slug),
+        discovered
+            .rom_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&label_slug),
     );
     if used_ids.insert(id_for(&stem_slug)) {
         return (stem_slug.clone(), id_for(&stem_slug));
@@ -337,13 +392,19 @@ fn prepare_game_entry(
         app_id: Some(discovered.core_name),
         install_dir: discovered.rom_path.parent().map(Path::to_path_buf),
         enabled: true,
-        sync_selection: SyncSelectionMode::SelectedFiles(per_rom_save_includes(&rom_stem)),
+        sync_selection: SyncSelectionMode::SelectedFiles(per_rom_save_includes(
+            &rom_stem,
+        )),
         library_root: Some(ra_cfg_root.to_path_buf()),
         retroarch: Some(meta),
         ..Default::default()
     };
     let detection = detect_retroarch_roots(&entry);
-    crate::detect::apply_detection(&mut entry, &detection, crate::detect::ConfigRoots::Skip);
+    crate::detect::apply_detection(
+        &mut entry,
+        &detection,
+        crate::detect::ConfigRoots::Skip,
+    );
     entry
 }
 
@@ -352,7 +413,9 @@ pub fn list_retroarch_save_states(game: &GameEntry) -> Vec<PathBuf> {
     let Some(root) = game.extra_roots.iter().find(|r| r.id == "savestates") else {
         return Vec::new();
     };
-    let Ok(rels) = crate::sync_engine::collect_root_files(root, &game.exclude_globs, &[]) else {
+    let Ok(rels) =
+        crate::sync_engine::collect_root_files(root, &game.exclude_globs, &[])
+    else {
         return Vec::new();
     };
     rels.into_iter().map(|rel| root.path.join(rel)).collect()
@@ -368,8 +431,9 @@ pub fn ensure_playlist_item(
     db_name: Option<&str>,
 ) -> Result<()> {
     if let Some(parent) = lpl_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create playlist dir {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create playlist dir {}", parent.display())
+        })?;
     }
     let mut data: Value = fs::read_to_string(lpl_path)
         .ok()
@@ -454,7 +518,11 @@ mod tests {
             ]
         });
         fs::create_dir_all(ra.join("playlists")).unwrap();
-        fs::write(ra.join("playlists/Sony - PlayStation 2.lpl"), playlist.to_string()).unwrap();
+        fs::write(
+            ra.join("playlists/Sony - PlayStation 2.lpl"),
+            playlist.to_string(),
+        )
+        .unwrap();
         fs::write(ra.join("playlists/favorites.lpl"), playlist.to_string()).unwrap();
 
         let games = scan_retroarch_paths(&[ra.clone(), roms.clone()]);
@@ -463,14 +531,18 @@ mod tests {
         assert_eq!(games.len(), 3, "{ids:?}");
         assert_eq!(ids.len(), 3, "ids are unique: {ids:?}");
         assert!(ids.contains("retroarch:black"), "{ids:?}");
-        let from_playlist: Vec<&GameEntry> = games.iter().filter(|g| g.name == "Black").collect();
+        let from_playlist: Vec<&GameEntry> =
+            games.iter().filter(|g| g.name == "Black").collect();
         assert_eq!(from_playlist.len(), 2);
         for game in from_playlist {
             let meta = game.retroarch.as_ref().unwrap();
             assert_eq!(meta.playlist_name.as_deref(), Some("Sony - PlayStation 2"));
             assert_eq!(game.library_root.as_deref(), Some(ra.as_path()));
         }
-        let nds = games.iter().find(|g| g.retroarch.as_ref().unwrap().rom_path == loose).unwrap();
+        let nds = games
+            .iter()
+            .find(|g| g.retroarch.as_ref().unwrap().rom_path == loose)
+            .unwrap();
         let meta = nds.retroarch.as_ref().unwrap();
         assert_eq!(meta.playlist_name, None);
         assert_eq!(meta.system_name.as_deref(), Some("Nintendo - Nintendo DS"));

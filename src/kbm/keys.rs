@@ -78,7 +78,13 @@ pub const KEY_SPECS: &[KeyBindingSpec] = &[
     key_spec("9", &[], Some(EguiKey::Num9), 10, "num9"),
     key_spec("0", &[], Some(EguiKey::Num0), 11, "num0"),
     key_spec("Minus", &["-"], Some(EguiKey::Minus), 12, "minus"),
-    key_spec("Equal", &["=", "equals"], Some(EguiKey::Equals), 13, "equals"),
+    key_spec(
+        "Equal",
+        &["=", "equals"],
+        Some(EguiKey::Equals),
+        13,
+        "equals",
+    ),
     key_spec("Backspace", &[], Some(EguiKey::Backspace), 14, "backspace"),
     key_spec("Tab", &[], Some(EguiKey::Tab), 15, "tab"),
     key_spec("Q", &[], Some(EguiKey::Q), 16, "q"),
@@ -91,8 +97,20 @@ pub const KEY_SPECS: &[KeyBindingSpec] = &[
     key_spec("I", &[], Some(EguiKey::I), 23, "i"),
     key_spec("O", &[], Some(EguiKey::O), 24, "o"),
     key_spec("P", &[], Some(EguiKey::P), 25, "p"),
-    key_spec("LeftBrace", &["["], Some(EguiKey::OpenBracket), 26, "leftbracket"),
-    key_spec("RightBrace", &["]"], Some(EguiKey::CloseBracket), 27, "rightbracket"),
+    key_spec(
+        "LeftBrace",
+        &["["],
+        Some(EguiKey::OpenBracket),
+        26,
+        "leftbracket",
+    ),
+    key_spec(
+        "RightBrace",
+        &["]"],
+        Some(EguiKey::CloseBracket),
+        27,
+        "rightbracket",
+    ),
     key_spec("Enter", &["return"], Some(EguiKey::Enter), 28, "enter"),
     key_spec("LCtrl", &["leftctrl"], None, 29, "lctrl"),
     key_spec("A", &[], Some(EguiKey::A), 30, "a"),
@@ -104,11 +122,29 @@ pub const KEY_SPECS: &[KeyBindingSpec] = &[
     key_spec("J", &[], Some(EguiKey::J), 36, "j"),
     key_spec("K", &[], Some(EguiKey::K), 37, "k"),
     key_spec("L", &[], Some(EguiKey::L), 38, "l"),
-    key_spec("Semicolon", &[";"], Some(EguiKey::Semicolon), 39, "semicolon"),
+    key_spec(
+        "Semicolon",
+        &[";"],
+        Some(EguiKey::Semicolon),
+        39,
+        "semicolon",
+    ),
     key_spec("Apostrophe", &["'"], Some(EguiKey::Quote), 40, "quote"),
-    key_spec("Grave", &["`", "tilde"], Some(EguiKey::Backtick), 41, "tilde"),
+    key_spec(
+        "Grave",
+        &["`", "tilde"],
+        Some(EguiKey::Backtick),
+        41,
+        "tilde",
+    ),
     key_spec("LShift", &["leftshift"], None, 42, "shift"),
-    key_spec("Backslash", &["\\"], Some(EguiKey::Backslash), 43, "backslash"),
+    key_spec(
+        "Backslash",
+        &["\\"],
+        Some(EguiKey::Backslash),
+        43,
+        "backslash",
+    ),
     key_spec("Z", &[], Some(EguiKey::Z), 44, "z"),
     key_spec("X", &[], Some(EguiKey::X), 45, "x"),
     key_spec("C", &[], Some(EguiKey::C), 46, "c"),
@@ -194,7 +230,9 @@ pub fn parse_combo_to_evdev_codes(combo: &str) -> Vec<u16> {
 }
 
 /// Virtual RetroPad / gamepad actions configurable for Mouse & Keyboard mapping.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum KbmAction {
     MoveUp,
     MoveDown,
@@ -297,7 +335,9 @@ impl KbmAction {
 }
 
 /// Emulator hotkey functions triggerable via single keys or multi-key combos.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum RetroArchHotkey {
     FastForwardHold,
     FastForwardToggle,
@@ -525,7 +565,12 @@ impl Default for KbmProfile {
     }
 }
 
-fn set_slot_in_map<K: Ord>(map: &mut BTreeMap<K, Vec<String>>, key: K, slot: usize, value: String) {
+fn set_slot_in_map<K: Ord>(
+    map: &mut BTreeMap<K, Vec<String>>,
+    key: K,
+    slot: usize,
+    value: String,
+) {
     let trimmed = value.trim().to_string();
     let entry = map.entry(key).or_default();
     if trimmed.is_empty() {

@@ -23,6 +23,7 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 flate2 = "1.1.11"
 globset = "0.4.21"
 hostname = "0.4.2"
+miette = { version = "7.6.0", features = ["fancy"] }
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -31,9 +32,28 @@ sha2 = "0.10"
 sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
 tar = "0.4.46"
 tempfile = "3.27"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
 ureq = { version = "3.5", features = ["json"] }
 walkdir = "2.5"
+zeroize = "1.9.2"
 zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+fn_params_excessive_bools = "warn"
+dbg_macro = "warn"
+todo = "warn"

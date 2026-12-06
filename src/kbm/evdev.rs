@@ -7,10 +7,12 @@ use anyhow::{Context, Result, bail};
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 
-pub use save_game_manager::kbm::{VIRTUAL_DEVICE_NAME, VIRTUAL_PRODUCT_ID, VIRTUAL_VENDOR_ID};
+pub use save_game_manager::kbm::{
+    VIRTUAL_DEVICE_NAME, VIRTUAL_PRODUCT_ID, VIRTUAL_VENDOR_ID,
+};
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
@@ -93,7 +95,8 @@ const EVIOCGBIT_REL_16: libc::Ioctl =
     ((2_u32 << 30) | (16_u32 << 16) | ((b'E' as u32) << 8) | 0x22) as libc::Ioctl;
 
 const fn eviocgabs(abs: u16) -> libc::Ioctl {
-    ((2_u32 << 30) | (24_u32 << 16) | ((b'E' as u32) << 8) | (0x40 + abs as u32)) as libc::Ioctl
+    ((2_u32 << 30) | (24_u32 << 16) | ((b'E' as u32) << 8) | (0x40 + abs as u32))
+        as libc::Ioctl
 }
 
 #[repr(C)]
@@ -144,6 +147,7 @@ pub struct InputEvent {
 /// Virtual Linux `uinput` gamepad device.
 pub struct UinputGamepad {
     fd: OwnedFd,
+    destroyed: bool,
 }
 
 impl UinputGamepad {
@@ -151,7 +155,7 @@ impl UinputGamepad {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open("/dev/uinput")
             .context(
                 "Failed to open /dev/uinput. Load the `uinput` kernel module and install the \
@@ -160,56 +164,83 @@ impl UinputGamepad {
         let fd = OwnedFd::from(file);
         let raw = fd.as_raw_fd();
 
-        unsafe {
-            ioctl_checked(raw, UI_SET_EVBIT, EV_KEY as libc::c_int)?;
-            ioctl_checked(raw, UI_SET_EVBIT, EV_ABS as libc::c_int)?;
+        ioctl_checked(&fd, UI_SET_EVBIT, EV_KEY as libc::c_int)?;
+        ioctl_checked(&fd, UI_SET_EVBIT, EV_ABS as libc::c_int)?;
 
-            for btn in ALL_VIRTUAL_BUTTONS {
-                ioctl_checked(raw, UI_SET_KEYBIT, btn as libc::c_int)?;
-            }
+        for btn in ALL_VIRTUAL_BUTTONS {
+            ioctl_checked(&fd, UI_SET_KEYBIT, btn as libc::c_int)?;
+        }
 
-            for axis in [ABS_X, ABS_Y, ABS_RX, ABS_RY] {
-                ioctl_checked(raw, UI_SET_ABSBIT, axis as libc::c_int)?;
-                let abs_setup = UinputAbsSetup {
-                    code: axis,
-                    absinfo: InputAbsInfo {
-                        value: 0,
-                        minimum: -32767,
-                        maximum: 32767,
-                        fuzz: 0,
-                        flat: 0,
-                        resolution: 0,
-                    },
-                };
-                if libc::ioctl(raw, UI_ABS_SETUP, &abs_setup) < 0 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("UI_ABS_SETUP failed for analog stick");
-                }
-            }
-
-            let mut name_buf = [0u8; 80];
-            let bytes = device_name.as_bytes();
-            let copy_len = bytes.len().min(79);
-            name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
-            let setup = UinputSetup {
-                id: InputId {
-                    bustype: BUS_VIRTUAL,
-                    vendor: VIRTUAL_VENDOR_ID,
-                    product: VIRTUAL_PRODUCT_ID,
-                    version: 1,
+        for axis in [ABS_X, ABS_Y, ABS_RX, ABS_RY] {
+            ioctl_checked(&fd, UI_SET_ABSBIT, axis as libc::c_int)?;
+            let abs_setup = UinputAbsSetup {
+                code: axis,
+                absinfo: InputAbsInfo {
+                    value: 0,
+                    minimum: -32767,
+                    maximum: 32767,
+                    fuzz: 0,
+                    flat: 0,
+                    resolution: 0,
                 },
-                name: name_buf,
-                ff_effects_max: 0,
             };
-            if libc::ioctl(raw, UI_DEV_SETUP, &setup) < 0 {
-                return Err(std::io::Error::last_os_error()).context("UI_DEV_SETUP failed");
-            }
-            if libc::ioctl(raw, UI_DEV_CREATE) < 0 {
-                return Err(std::io::Error::last_os_error()).context("UI_DEV_CREATE failed");
+            #[allow(unsafe_code)]
+            // SAFETY: `raw` is a live OwnedFd for /dev/uinput and `abs_setup` matches kernel `uinput_abs_setup`.
+            let rc = unsafe { libc::ioctl(raw, UI_ABS_SETUP, &abs_setup) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("UI_ABS_SETUP failed for analog stick");
             }
         }
 
-        Ok(Self { fd })
+        let mut name_buf = [0u8; 80];
+        let bytes = device_name.as_bytes();
+        let copy_len = bytes.len().min(79);
+        name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        let setup = UinputSetup {
+            id: InputId {
+                bustype: BUS_VIRTUAL,
+                vendor: VIRTUAL_VENDOR_ID,
+                product: VIRTUAL_PRODUCT_ID,
+                version: 1,
+            },
+            name: name_buf,
+            ff_effects_max: 0,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is a live OwnedFd for /dev/uinput and `setup` matches kernel `uinput_setup`.
+        let setup_rc = unsafe { libc::ioctl(raw, UI_DEV_SETUP, &setup) };
+        if setup_rc < 0 {
+            return Err(std::io::Error::last_os_error()).context("UI_DEV_SETUP failed");
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is a live OwnedFd configured via UI_DEV_SETUP; UI_DEV_CREATE takes no payload pointer.
+        let create_rc = unsafe { libc::ioctl(raw, UI_DEV_CREATE) };
+        if create_rc < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("UI_DEV_CREATE failed");
+        }
+
+        Ok(Self {
+            fd,
+            destroyed: false,
+        })
+    }
+
+    /// Destroys the virtual `uinput` device explicitly and surfaces any teardown error.
+    pub fn close(mut self) -> Result<()> {
+        if self.destroyed {
+            return Ok(());
+        }
+        self.destroyed = true;
+        #[allow(unsafe_code)]
+        // SAFETY: `self.fd` is a live OwnedFd and UI_DEV_DESTROY takes no arguments.
+        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UI_DEV_DESTROY) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("UI_DEV_DESTROY failed");
+        }
+        Ok(())
     }
 
     pub fn write_event(&self, type_: u16, code: u16, value: i32) -> Result<()> {
@@ -217,6 +248,8 @@ impl UinputGamepad {
             tv_sec: 0,
             tv_nsec: 0,
         };
+        #[allow(unsafe_code)]
+        // SAFETY: `ts` is a valid initialized `libc::timespec` on the stack.
         unsafe {
             libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
         }
@@ -229,6 +262,8 @@ impl UinputGamepad {
         };
         let ptr = &ev as *const InputEvent as *const libc::c_void;
         let sz = std::mem::size_of::<InputEvent>();
+        #[allow(unsafe_code)]
+        // SAFETY: `self.fd` is a live OwnedFd and `ptr` points to `sz` initialized bytes of `InputEvent`.
         let written = unsafe { libc::write(self.fd.as_raw_fd(), ptr, sz) };
         if written != sz as isize {
             return Err(std::io::Error::last_os_error()).context("uinput write failed");
@@ -243,14 +278,22 @@ impl UinputGamepad {
 
 impl Drop for UinputGamepad {
     fn drop(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        #[allow(unsafe_code)]
+        // SAFETY: `self.fd` is a live OwnedFd; teardown in Drop ignores errors and never panics.
         unsafe {
             let _ = libc::ioctl(self.fd.as_raw_fd(), UI_DEV_DESTROY);
         }
     }
 }
 
-unsafe fn ioctl_checked(fd: RawFd, req: libc::Ioctl, val: libc::c_int) -> Result<()> {
-    let rc = unsafe { libc::ioctl(fd, req, val) };
+fn ioctl_checked(fd: &OwnedFd, req: libc::Ioctl, val: libc::c_int) -> Result<()> {
+    #[allow(unsafe_code)]
+    // SAFETY: `fd` is a live OwnedFd and `req` accepts a scalar `c_int` value.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), req, val) };
     if rc < 0 {
         return Err(std::io::Error::last_os_error()).context("ioctl failed");
     }
@@ -322,6 +365,8 @@ pub fn scan_input_devices(keyboards: Keyboards) -> Vec<(PathBuf, EvdevSource)> {
         let mut ev_bits = [0u8; 32];
         let mut rel_bits = [0u8; 16];
         let mut key_bits = [0u8; 96];
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is an open evdev file descriptor and the buffer sizes match each EVIOCGBIT request.
         unsafe {
             if libc::ioctl(raw, EVIOCGBIT_EV_32, ev_bits.as_mut_ptr()) < 0 {
                 continue;
@@ -378,7 +423,9 @@ fn parse_sysfs_bitmap(raw: &str) -> Vec<u8> {
 /// Classifies an event node from world-readable sysfs, without opening the device.
 pub fn sysfs_kind(event_node: &std::path::Path) -> Option<SourceKind> {
     let name = event_node.file_name()?.to_str()?;
-    let caps = PathBuf::from("/sys/class/input").join(name).join("device/capabilities");
+    let caps = PathBuf::from("/sys/class/input")
+        .join(name)
+        .join("device/capabilities");
     let read = |file: &str| {
         fs::read_to_string(caps.join(file))
             .map(|raw| parse_sysfs_bitmap(&raw))
@@ -420,7 +467,13 @@ pub fn check_access() -> AccessReport {
         };
         // access(2) asks the kernel about permissions without opening the device.
         let readable = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-            .map(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+            .map(|c| {
+                #[allow(unsafe_code)]
+                // SAFETY: `c` is a valid NUL-terminated C string alive across `libc::access`.
+                unsafe {
+                    libc::access(c.as_ptr(), libc::R_OK) == 0
+                }
+            })
             .unwrap_or(false);
         match (kind, readable) {
             (SourceKind::Mouse, true) => report.mice_readable += 1,
@@ -450,6 +503,8 @@ pub fn verify_virtual_device_node() -> Result<PathBuf> {
         };
         let raw = file.as_raw_fd();
         let mut name_buf = [0u8; 256];
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is a live evdev fd and `name_buf` is 256 bytes, matching `EVIOCGNAME_256`.
         let len = unsafe { libc::ioctl(raw, EVIOCGNAME_256, name_buf.as_mut_ptr()) };
         if len <= 0 {
             continue;
@@ -462,6 +517,8 @@ pub fn verify_virtual_device_node() -> Result<PathBuf> {
         }
         for axis in [ABS_X, ABS_Y, ABS_RX, ABS_RY] {
             let mut info = InputAbsInfo::default();
+            #[allow(unsafe_code)]
+            // SAFETY: `raw` is a live evdev fd and `info` is a stack `#[repr(C)] InputAbsInfo`.
             let rc = unsafe { libc::ioctl(raw, eviocgabs(axis), &mut info) };
             if rc < 0 {
                 bail!("EVIOCGABS failed for axis {axis}");
@@ -475,6 +532,8 @@ pub fn verify_virtual_device_node() -> Result<PathBuf> {
             }
         }
         let mut key_bits = [0u8; 96];
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is a live evdev fd and `key_bits` is 96 bytes, matching `EVIOCGBIT_KEY_96`.
         let rc = unsafe { libc::ioctl(raw, EVIOCGBIT_KEY_96, key_bits.as_mut_ptr()) };
         if rc < 0 {
             bail!("EVIOCGBIT_KEY_96 failed on virtual controller");

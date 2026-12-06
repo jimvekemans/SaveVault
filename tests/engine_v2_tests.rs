@@ -1,7 +1,9 @@
 //! End-to-end tests for the v2 engine: two-way sync between machines, conflicts, safety
 //! backups, profiles, multi-root games, mod fingerprints, detection, and config migration.
 
-use save_game_manager::models::{AccountSync, GameId, RemoteMode, RepoLayout, Secret, StoreState};
+use save_game_manager::models::{
+    AccountSync, GameId, RemoteMode, RemoteUrl, RepoLayout, Secret, StoreState,
+};
 use save_game_manager::steam_accounts::SteamAccountId;
 
 fn account(raw: &str) -> SteamAccountId {
@@ -9,22 +11,32 @@ fn account(raw: &str) -> SteamAccountId {
 }
 use save_game_manager::config::{default_config, load_config, save_config};
 use save_game_manager::detect::db::SaveDb;
-use save_game_manager::detect::{ConfigRoots, detect_game, merge_scan_results, scan_installed_games};
 #[cfg(target_os = "linux")]
 use save_game_manager::detect::{AUTO_ENABLE_CONFIDENCE, apply_detection};
-use save_game_manager::git_ops::{Revision, PROFILES_DIR, ROOTS_DIR, SNAPSHOT_META_FILE, apply_auth_to_git_command};
+use save_game_manager::detect::{
+    ConfigRoots, detect_game, merge_scan_results, scan_installed_games,
+};
+use save_game_manager::git_ops::{
+    PROFILES_DIR, ROOTS_DIR, Revision, SNAPSHOT_META_FILE, apply_auth_to_git_command,
+};
 use save_game_manager::models::{
-    AppConfig, AuthMethod, ConflictPolicy, DetectionSource, GameEntry, ModSource, ModSourceKind,
-    Provider, ProviderLibraryConfig, RootKind, SaveRoot, SyncSelectionMode,
+    AppConfig, AuthMethod, ConflictPolicy, DetectionSource, GameEntry, ModSource,
+    ModSourceKind, Provider, ProviderLibraryConfig, RootKind, SaveRoot,
+    SyncSelectionMode,
 };
 use save_game_manager::profiles::{
-    ProfileStart, create_profile, delete_profile, profile_summaries, rename_profile, switch_profile,
+    ProfileStart, create_profile, delete_profile, profile_summaries, rename_profile,
+    switch_profile,
 };
-use save_game_manager::safety::{list_safety_backups, read_backup_info, restore_roots_zip};
+use save_game_manager::safety::{
+    list_safety_backups, read_backup_info, restore_roots_zip,
+};
 use save_game_manager::sync_engine::{
-    GameHealth, HealthInputs, ProcessState, SkipReason, SyncOptions, game_health, list_snapshots, live_state, preview_restore,
-    pull_cloud_catalog, read_snapshot_meta, remove_game_entry, SnapshotFolder, repo_subpath_for_game,
-    resolve_conflict_keep_local, resolve_conflict_use_cloud, rollback_game_to_commit, sync_games,
+    GameHealth, HealthInputs, ProcessState, SkipReason, SnapshotFolder, SyncOptions,
+    game_health, list_snapshots, live_state, preview_restore, pull_cloud_catalog,
+    read_snapshot_meta, remove_game_entry, repo_subpath_for_game,
+    resolve_conflict_keep_local, resolve_conflict_use_cloud, rollback_game_to_commit,
+    sync_games,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,7 +50,11 @@ fn bare_remote(root: &Path) -> PathBuf {
         .arg(&path)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     path
 }
 
@@ -50,7 +66,7 @@ fn machine(root: &Path, name: &str, remote: Option<&Path>) -> AppConfig {
         token: Secret::default(),
         github_username: String::new(),
     };
-    cfg.custom_remote_url = remote.map(|p| p.display().to_string());
+    cfg.custom_remote_url = remote.map(|p| RemoteUrl::new(p.display().to_string()));
     cfg.sync_enabled = true;
     cfg
 }
@@ -106,14 +122,49 @@ fn unchanged_saves_do_not_create_snapshots() {
     assert!(second.uploaded.is_empty());
     assert_eq!(second.unchanged, vec!["steam:quiet_game"]);
     assert!(second.committed_sha.is_none());
-    assert_eq!(list_snapshots(&cfg, &GameId::new("steam:quiet_game"), "", 50).unwrap().len(), 1);
+    assert_eq!(
+        list_snapshots(&cfg, &GameId::new("steam:quiet_game"), "", 50)
+            .unwrap()
+            .len(),
+        1
+    );
 
     let live = live_state(&cfg, &cfg.games[0]);
-    assert_eq!(game_health(&cfg.games[0], HealthInputs { process: ProcessState::NotRunning, store: StoreState::On, live: Some(&live) }), GameHealth::Protected);
+    assert_eq!(
+        game_health(
+            &cfg.games[0],
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: Some(&live)
+            }
+        ),
+        GameHealth::Protected
+    );
     write(&dir.join("slot1.sav"), "v2 longer");
     let live = live_state(&cfg, &cfg.games[0]);
-    assert_eq!(game_health(&cfg.games[0], HealthInputs { process: ProcessState::NotRunning, store: StoreState::On, live: Some(&live) }), GameHealth::ChangesPending);
-    assert_eq!(game_health(&cfg.games[0], HealthInputs { process: ProcessState::Running, store: StoreState::On, live: Some(&live) }), GameHealth::Running);
+    assert_eq!(
+        game_health(
+            &cfg.games[0],
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: Some(&live)
+            }
+        ),
+        GameHealth::ChangesPending
+    );
+    assert_eq!(
+        game_health(
+            &cfg.games[0],
+            HealthInputs {
+                process: ProcessState::Running,
+                store: StoreState::On,
+                live: Some(&live)
+            }
+        ),
+        GameHealth::Running
+    );
 }
 
 #[test]
@@ -150,7 +201,10 @@ fn saves_travel_between_two_machines_with_safety_backup() {
     let out_a = sync(&mut a, "steam:travel_game");
     assert_eq!(out_a.downloaded, vec!["steam:travel_game"]);
     assert_eq!(read(&a_dir.join("slot1.sav")), "laptop progress");
-    assert!(!a_dir.join("sub/extra.dat").exists(), "deletions travel too");
+    assert!(
+        !a_dir.join("sub/extra.dat").exists(),
+        "deletions travel too"
+    );
 
     // The desktop's previous files were zipped before being replaced.
     let backups = list_safety_backups(&a, &a.games[0]);
@@ -172,7 +226,8 @@ fn saves_travel_between_two_machines_with_safety_backup() {
     assert_eq!(read(&undo.join("slot1.sav")), "from desktop");
 
     // Snapshots remember which machine made them.
-    let timeline = list_snapshots(&a, &GameId::new("steam:travel_game"), "", 50).unwrap();
+    let timeline =
+        list_snapshots(&a, &GameId::new("steam:travel_game"), "", 50).unwrap();
     assert_eq!(timeline[0].machine.as_deref(), Some("laptop"));
     assert_eq!(timeline.last().unwrap().machine.as_deref(), Some("desktop"));
 
@@ -204,10 +259,28 @@ fn conflicting_progress_is_never_overwritten_silently() {
     let out_b = sync(&mut b, "steam:clash");
     assert_eq!(out_b.conflicts, vec!["steam:clash"]);
     assert!(out_b.uploaded.is_empty() && out_b.downloaded.is_empty());
-    assert_eq!(read(&b_dir.join("slot.sav")), "laptop version!", "live saves untouched");
-    let conflict = b.games[0].sync_state.conflict.clone().expect("conflict recorded");
+    assert_eq!(
+        read(&b_dir.join("slot.sav")),
+        "laptop version!",
+        "live saves untouched"
+    );
+    let conflict = b.games[0]
+        .sync_state
+        .conflict
+        .clone()
+        .expect("conflict recorded");
     assert_eq!(conflict.cloud_machine.as_deref(), Some("desktop"));
-    assert_eq!(game_health(&b.games[0], HealthInputs { process: ProcessState::NotRunning, store: StoreState::On, live: None }), GameHealth::Conflict);
+    assert_eq!(
+        game_health(
+            &b.games[0],
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: None
+            }
+        ),
+        GameHealth::Conflict
+    );
 
     // Syncing again keeps asking instead of picking a side.
     let again = sync(&mut b, "steam:clash");
@@ -215,7 +288,12 @@ fn conflicting_progress_is_never_overwritten_silently() {
     assert_eq!(read(&b_dir.join("slot.sav")), "laptop version!");
 
     // Choosing the cloud version keeps the laptop's files in a safety zip.
-    let restored = resolve_conflict_use_cloud(&mut b, &GameId::new("steam:clash"), RemoteMode::PushAndPull).unwrap();
+    let restored = resolve_conflict_use_cloud(
+        &mut b,
+        &GameId::new("steam:clash"),
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
     assert_eq!(restored, 1);
     assert_eq!(read(&b_dir.join("slot.sav")), "desktop version");
     assert!(b.games[0].sync_state.conflict.is_none());
@@ -238,7 +316,12 @@ fn conflicting_progress_is_never_overwritten_silently() {
     write(&b_dir.join("slot.sav"), "laptop insists");
     sync(&mut a, "steam:clash");
     assert_eq!(sync(&mut b, "steam:clash").conflicts.len(), 1);
-    let kept = resolve_conflict_keep_local(&mut b, &GameId::new("steam:clash"), RemoteMode::PushAndPull).unwrap();
+    let kept = resolve_conflict_keep_local(
+        &mut b,
+        &GameId::new("steam:clash"),
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
     assert_eq!(kept.uploaded, vec!["steam:clash"]);
     assert!(kept.pushed_to_remote, "{:?}", kept.push_error);
     assert_eq!(read(&b_dir.join("slot.sav")), "laptop insists");
@@ -345,8 +428,21 @@ fn new_machine_learns_games_from_cloud_catalog_and_restores_on_install() {
     let placeholder = &b.games[0];
     assert!(placeholder.is_placeholder());
     assert!(!placeholder.enabled);
-    assert_eq!(placeholder.detection.as_ref().unwrap().source, DetectionSource::Cloud);
-    assert_eq!(game_health(placeholder, HealthInputs { process: ProcessState::NotRunning, store: StoreState::On, live: None }), GameHealth::NotInstalled);
+    assert_eq!(
+        placeholder.detection.as_ref().unwrap().source,
+        DetectionSource::Cloud
+    );
+    assert_eq!(
+        game_health(
+            placeholder,
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: None
+            }
+        ),
+        GameHealth::NotInstalled
+    );
 
     // Syncing a placeholder is a harmless no-op.
     let out = sync(&mut b, "steam:catalog_quest");
@@ -389,10 +485,23 @@ fn reinstalled_game_gets_its_saves_back_and_missing_drive_is_left_alone() {
     let out = sync(&mut cfg, "steam:thing");
     assert_eq!(out.skipped.len(), 1);
     assert!(!dir.exists());
-    assert_eq!(game_health(&cfg.games[0], HealthInputs { process: ProcessState::NotRunning, store: StoreState::On, live: None }), GameHealth::Unavailable);
+    assert_eq!(
+        game_health(
+            &cfg.games[0],
+            HealthInputs {
+                process: ProcessState::NotRunning,
+                store: StoreState::On,
+                live: None
+            }
+        ),
+        GameHealth::Unavailable
+    );
     let repo_file = cfg
         .local_repo_path
-        .join(repo_subpath_for_game(&cfg.games[0], RepoLayout::FolderPerProvider))
+        .join(repo_subpath_for_game(
+            &cfg.games[0],
+            RepoLayout::FolderPerProvider,
+        ))
         .join("a.sav");
     assert_eq!(read(&repo_file), "precious");
 }
@@ -408,10 +517,26 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
     rename_profile(&mut cfg, &GameId::new("steam:one_slot"), "", "Warrior").unwrap();
 
     // A fresh profile empties the save folder so the game starts a new character.
-    let mage = create_profile(&mut cfg, &GameId::new("steam:one_slot"), "Mage", "magic only run", ProfileStart::Empty).unwrap();
+    let mage = create_profile(
+        &mut cfg,
+        &GameId::new("steam:one_slot"),
+        "Mage",
+        "magic only run",
+        ProfileStart::Empty,
+    )
+    .unwrap();
     assert_eq!(mage, "mage");
-    assert!(dir.join("character.sav").exists(), "creating does not touch live files");
-    switch_profile(&mut cfg, &GameId::new("steam:one_slot"), &mage, RemoteMode::LocalOnly).unwrap();
+    assert!(
+        dir.join("character.sav").exists(),
+        "creating does not touch live files"
+    );
+    switch_profile(
+        &mut cfg,
+        &GameId::new("steam:one_slot"),
+        &mage,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(!dir.join("character.sav").exists());
     assert_eq!(cfg.games[0].active_profile, "mage");
 
@@ -420,19 +545,39 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
 
     // Unsaved progress on the outgoing profile is captured automatically when switching.
     write(&dir.join("character.sav"), "mage lvl 6");
-    let n = switch_profile(&mut cfg, &GameId::new("steam:one_slot"), "", RemoteMode::LocalOnly).unwrap();
+    let n = switch_profile(
+        &mut cfg,
+        &GameId::new("steam:one_slot"),
+        "",
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(n, 1);
     assert_eq!(read(&dir.join("character.sav")), "warrior lvl 30");
-    switch_profile(&mut cfg, &GameId::new("steam:one_slot"), &mage, RemoteMode::LocalOnly).unwrap();
+    switch_profile(
+        &mut cfg,
+        &GameId::new("steam:one_slot"),
+        &mage,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&dir.join("character.sav")), "mage lvl 6");
 
     // Repository layout and independent timelines.
     let game_dir = cfg.local_repo_path.join("steam/one_slot");
     assert_eq!(read(&game_dir.join("character.sav")), "warrior lvl 30");
-    assert_eq!(read(&game_dir.join(PROFILES_DIR).join("mage/character.sav")), "mage lvl 6");
+    assert_eq!(
+        read(&game_dir.join(PROFILES_DIR).join("mage/character.sav")),
+        "mage lvl 6"
+    );
     let main_tl = list_snapshots(&cfg, &GameId::new("steam:one_slot"), "", 50).unwrap();
-    let mage_tl = list_snapshots(&cfg, &GameId::new("steam:one_slot"), &mage, 50).unwrap();
-    assert!(main_tl.iter().all(|c| c.changed_files.iter().all(|f| !f.contains(PROFILES_DIR))));
+    let mage_tl =
+        list_snapshots(&cfg, &GameId::new("steam:one_slot"), &mage, 50).unwrap();
+    assert!(
+        main_tl
+            .iter()
+            .all(|c| c.changed_files.iter().all(|f| !f.contains(PROFILES_DIR)))
+    );
     assert_eq!(mage_tl.len(), 2);
 
     let summaries = profile_summaries(&cfg, &GameId::new("steam:one_slot"));
@@ -442,8 +587,23 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
     assert_eq!(summaries[1].note, "magic only run");
 
     // A copy of the current profile, and one branched from an old snapshot.
-    let copy = create_profile(&mut cfg, &GameId::new("steam:one_slot"), "Mage (evil ending)", "", ProfileStart::CopyOfCurrent).unwrap();
-    assert_eq!(read(&game_dir.join(PROFILES_DIR).join(&copy).join("character.sav")), "mage lvl 6");
+    let copy = create_profile(
+        &mut cfg,
+        &GameId::new("steam:one_slot"),
+        "Mage (evil ending)",
+        "",
+        ProfileStart::CopyOfCurrent,
+    )
+    .unwrap();
+    assert_eq!(
+        read(
+            &game_dir
+                .join(PROFILES_DIR)
+                .join(&copy)
+                .join("character.sav")
+        ),
+        "mage lvl 6"
+    );
     let old = mage_tl.last().unwrap().commit_hash.clone();
     let branched = create_profile(
         &mut cfg,
@@ -456,13 +616,34 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
         },
     )
     .unwrap();
-    switch_profile(&mut cfg, &GameId::new("steam:one_slot"), &branched, RemoteMode::LocalOnly).unwrap();
+    switch_profile(
+        &mut cfg,
+        &GameId::new("steam:one_slot"),
+        &branched,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&dir.join("character.sav")), "mage lvl 5");
 
     // Guard rails.
-    assert!(create_profile(&mut cfg, &GameId::new("steam:one_slot"), "mage", "", ProfileStart::Empty).is_err());
-    assert!(delete_profile(&mut cfg, &GameId::new("steam:one_slot"), &branched).is_err(), "active profile");
-    assert!(delete_profile(&mut cfg, &GameId::new("steam:one_slot"), "").is_err(), "main profile");
+    assert!(
+        create_profile(
+            &mut cfg,
+            &GameId::new("steam:one_slot"),
+            "mage",
+            "",
+            ProfileStart::Empty
+        )
+        .is_err()
+    );
+    assert!(
+        delete_profile(&mut cfg, &GameId::new("steam:one_slot"), &branched).is_err(),
+        "active profile"
+    );
+    assert!(
+        delete_profile(&mut cfg, &GameId::new("steam:one_slot"), "").is_err(),
+        "main profile"
+    );
     delete_profile(&mut cfg, &GameId::new("steam:one_slot"), &copy).unwrap();
     assert!(!game_dir.join(PROFILES_DIR).join(&copy).exists());
     assert_eq!(cfg.games[0].profiles.len(), 2);
@@ -485,8 +666,21 @@ fn profiles_sync_between_machines_without_cross_talk() {
     b.games.push(game("Shared", b_dir.clone()));
     sync(&mut a, "steam:shared");
 
-    let alt = create_profile(&mut a, &GameId::new("steam:shared"), "Alt", "", ProfileStart::Empty).unwrap();
-    switch_profile(&mut a, &GameId::new("steam:shared"), &alt, RemoteMode::PushAndPull).unwrap();
+    let alt = create_profile(
+        &mut a,
+        &GameId::new("steam:shared"),
+        "Alt",
+        "",
+        ProfileStart::Empty,
+    )
+    .unwrap();
+    switch_profile(
+        &mut a,
+        &GameId::new("steam:shared"),
+        &alt,
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
     write(&a_dir.join("c.sav"), "alt on a");
     sync(&mut a, "steam:shared");
 
@@ -505,7 +699,13 @@ fn profiles_sync_between_machines_without_cross_talk() {
     assert_eq!(read(&b_dir.join("c.sav")), "main");
 
     // B can switch to Alt and gets A's character.
-    switch_profile(&mut b, &GameId::new("steam:shared"), &alt, RemoteMode::PushAndPull).unwrap();
+    switch_profile(
+        &mut b,
+        &GameId::new("steam:shared"),
+        &alt,
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
     assert_eq!(read(&b_dir.join("c.sav")), "alt on a v2");
 }
 
@@ -545,9 +745,18 @@ fn extra_roots_and_mod_fingerprints_are_part_of_every_snapshot() {
     let first = sync(&mut cfg, "steam:modded").committed_sha.unwrap();
     let game_dir = cfg.local_repo_path.join("steam/modded");
     assert!(game_dir.join("quick.ess").exists());
-    assert!(!game_dir.join("autosave1.ess").exists(), "excluded by pattern");
-    assert_eq!(read(&game_dir.join(ROOTS_DIR).join("config/game.ini")), "shadows=high");
-    assert!(!game_dir.join(ROOTS_DIR).join("config/Logs").exists(), "transient folder skipped");
+    assert!(
+        !game_dir.join("autosave1.ess").exists(),
+        "excluded by pattern"
+    );
+    assert_eq!(
+        read(&game_dir.join(ROOTS_DIR).join("config/game.ini")),
+        "shadows=high"
+    );
+    assert!(
+        !game_dir.join(ROOTS_DIR).join("config/Logs").exists(),
+        "transient folder skipped"
+    );
     assert!(game_dir.join(SNAPSHOT_META_FILE).exists());
 
     // Change saves, settings and the mod list.
@@ -557,28 +766,59 @@ fn extra_roots_and_mod_fingerprints_are_part_of_every_snapshot() {
     fs::create_dir_all(mods.join("Requiem")).unwrap();
     sync(&mut cfg, "steam:modded");
 
-    let then = read_snapshot_meta(&cfg, &cfg.games[0], "", &Revision::new(&first)).unwrap().mods.unwrap();
+    let then = read_snapshot_meta(&cfg, &cfg.games[0], "", &Revision::new(&first))
+        .unwrap()
+        .mods
+        .unwrap();
     assert_eq!(then.entries, vec!["Mods: SkyUI", "Mods: USSEP"]);
-    let now = read_snapshot_meta(&cfg, &cfg.games[0], "", &Revision::new("HEAD")).unwrap().mods.unwrap();
+    let now = read_snapshot_meta(&cfg, &cfg.games[0], "", &Revision::new("HEAD"))
+        .unwrap()
+        .mods
+        .unwrap();
     assert_eq!(now.entries, vec!["Mods: Requiem", "Mods: USSEP"]);
 
     // Preview, then restore the first snapshot: both roots go back, excluded files stay.
-    let preview = preview_restore(&cfg, &GameId::new("steam:modded"), &Revision::new(&first)).unwrap();
+    let preview =
+        preview_restore(&cfg, &GameId::new("steam:modded"), &Revision::new(&first))
+            .unwrap();
     assert_eq!(preview.will_replace.len(), 2);
     assert!(preview.will_add.is_empty() && preview.will_remove.is_empty());
     assert_eq!(preview.snapshot_mods.unwrap().entries.len(), 2);
 
-    rollback_game_to_commit(&mut cfg, &GameId::new("steam:modded"), &Revision::new(&first), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("steam:modded"),
+        &Revision::new(&first),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&saves.join("quick.ess")), "save A");
     assert_eq!(read(&settings.join("game.ini")), "shadows=high");
     assert_eq!(read(&saves.join("autosave1.ess")), "auto");
     assert_eq!(read(&settings.join("Logs/run.log")), "noise");
 
     // Shared roots are not swapped by profile switches; per-profile roots are.
-    let alt = create_profile(&mut cfg, &GameId::new("steam:modded"), "Vanilla", "", ProfileStart::Empty).unwrap();
-    switch_profile(&mut cfg, &GameId::new("steam:modded"), &alt, RemoteMode::LocalOnly).unwrap();
+    let alt = create_profile(
+        &mut cfg,
+        &GameId::new("steam:modded"),
+        "Vanilla",
+        "",
+        ProfileStart::Empty,
+    )
+    .unwrap();
+    switch_profile(
+        &mut cfg,
+        &GameId::new("steam:modded"),
+        &alt,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(!saves.join("quick.ess").exists());
-    assert_eq!(read(&saves.join("autosave1.ess")), "auto", "excluded files are never touched");
+    assert_eq!(
+        read(&saves.join("autosave1.ess")),
+        "auto",
+        "excluded files are never touched"
+    );
     assert_eq!(read(&settings.join("game.ini")), "shadows=high");
 }
 
@@ -597,14 +837,26 @@ fn removing_a_game_from_the_cloud_pauses_it_elsewhere_without_touching_saves() {
     sync(&mut a, "steam:gone");
     sync(&mut b, "steam:gone");
 
-    let removed = remove_game_entry(&mut a, &GameId::new("steam:gone"), SnapshotFolder::Delete, RemoteMode::PushAndPull).unwrap();
+    let removed = remove_game_entry(
+        &mut a,
+        &GameId::new("steam:gone"),
+        SnapshotFolder::Delete,
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
     assert!(removed.pushed_to_remote, "{:?}", removed.push_error);
 
     let out = sync(&mut b, "steam:gone");
     assert!(out.downloaded.is_empty() && out.uploaded.is_empty());
     assert_eq!(read(&b_dir.join("s.sav")), "data");
     assert!(!b.games[0].enabled);
-    assert!(b.games[0].last_sync_status.as_deref().unwrap().contains("removed"));
+    assert!(
+        b.games[0]
+            .last_sync_status
+            .as_deref()
+            .unwrap()
+            .contains("removed")
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -698,50 +950,122 @@ fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
             ("777", "Unplayed", "Unplayed"),
             ("888", "Indie Mystery", "IndieMystery"),
             ("999", "Never Launched", "NeverLaunched"),
-            ("228980", "Steamworks Common Redistributables", "Steamworks Shared"),
+            (
+                "228980",
+                "Steamworks Common Redistributables",
+                "Steamworks Shared",
+            ),
         ],
     );
-    let user = |appid: &str| steam.join(format!("steamapps/compatdata/{appid}/pfx/drive_c/users/steamuser"));
+    let user = |appid: &str| {
+        steam.join(format!(
+            "steamapps/compatdata/{appid}/pfx/drive_c/users/steamuser"
+        ))
+    };
 
     // Elden Ring: lowercase folder on disk, Steam-id subfolder.
-    write(&user("1245620").join("AppData/Roaming/eldenring/76561198000000000/ER0000.sl2"), "er");
-    write(&user("1245620").join("AppData/Roaming/eldenring/GraphicsConfig.xml"), "<x/>");
+    write(
+        &user("1245620").join("AppData/Roaming/eldenring/76561198000000000/ER0000.sl2"),
+        "er",
+    );
+    write(
+        &user("1245620").join("AppData/Roaming/eldenring/GraphicsConfig.xml"),
+        "<x/>",
+    );
     // Witcher 3: saves next to unrelated files.
-    write(&user("292030").join("Documents/The Witcher 3/gamesaves/Quick.sav"), "w3");
-    write(&user("292030").join("Documents/The Witcher 3/gamesaves/Quick.png"), "png");
-    write(&user("292030").join("Documents/The Witcher 3/user.settings"), "cfg");
-    write(&user("292030").join("Documents/The Witcher 3/crash.dmp"), "junk");
+    write(
+        &user("292030").join("Documents/The Witcher 3/gamesaves/Quick.sav"),
+        "w3",
+    );
+    write(
+        &user("292030").join("Documents/The Witcher 3/gamesaves/Quick.png"),
+        "png",
+    );
+    write(
+        &user("292030").join("Documents/The Witcher 3/user.settings"),
+        "cfg",
+    );
+    write(
+        &user("292030").join("Documents/The Witcher 3/crash.dmp"),
+        "junk",
+    );
     // RDR2: launcher junk beside the real profile folder.
     write(&user("1174180").join("Documents/Rockstar Games/Red Dead Redemption 2/Profiles/ABCD1234/SRDR30000"), "rdr");
-    write(&user("1174180").join("Documents/Rockstar Games/Red Dead Redemption 2/Settings/system.xml"), "cfg");
-    write(&user("1174180").join("Documents/Rockstar Games/Launcher/launcher.log"), "junk");
-    write(&user("1174180").join("Documents/Rockstar Games/Social Club/Profiles/x.dat"), "junk");
+    write(
+        &user("1174180")
+            .join("Documents/Rockstar Games/Red Dead Redemption 2/Settings/system.xml"),
+        "cfg",
+    );
+    write(
+        &user("1174180").join("Documents/Rockstar Games/Launcher/launcher.log"),
+        "junk",
+    );
+    write(
+        &user("1174180").join("Documents/Rockstar Games/Social Club/Profiles/x.dat"),
+        "junk",
+    );
     // Cloud-only game.
     write(&steam.join("userdata/42/555/remote/save.dat"), "cloud");
     // Unknown to the database, but its prefix has an obvious save folder.
-    write(&user("888").join("AppData/LocalLow/Tiny Team/Indie Mystery/slot0.save"), "indie");
+    write(
+        &user("888").join("AppData/LocalLow/Tiny Team/Indie Mystery/slot0.save"),
+        "indie",
+    );
 
     let db = SaveDb::from_manifest_yaml(DB_FIXTURE.as_bytes()).unwrap();
     let scanned = scan_installed_games(&libs, Some(&db), ConfigRoots::Skip);
-    let by_id = |id: &str| scanned.iter().find(|(g, _)| g.id == id).unwrap_or_else(|| panic!("{id} missing"));
-    assert!(!scanned.iter().any(|(g, _)| g.name.contains("Redistributables")));
+    let by_id = |id: &str| {
+        scanned
+            .iter()
+            .find(|(g, _)| g.id == id)
+            .unwrap_or_else(|| panic!("{id} missing"))
+    };
+    assert!(
+        !scanned
+            .iter()
+            .any(|(g, _)| g.name.contains("Redistributables"))
+    );
 
     let (er, det) = by_id("steam:elden_ring");
-    assert_eq!(er.save_dir, user("1245620").join("AppData/Roaming/eldenring"));
+    assert_eq!(
+        er.save_dir,
+        user("1245620").join("AppData/Roaming/eldenring")
+    );
     assert_eq!(er.sync_selection, SyncSelectionMode::EntireFolder);
-    assert_eq!(er.save_dir_template.as_deref(), Some("<winAppData>/EldenRing"));
+    assert_eq!(
+        er.save_dir_template.as_deref(),
+        Some("<winAppData>/EldenRing")
+    );
     assert_eq!(det.info.source, DetectionSource::Database);
     assert!(det.info.confidence >= 90 && er.enabled);
-    assert!(er.prefix_dir.as_ref().unwrap().ends_with("compatdata/1245620/pfx"));
+    assert!(
+        er.prefix_dir
+            .as_ref()
+            .unwrap()
+            .ends_with("compatdata/1245620/pfx")
+    );
 
     let (w3, _) = by_id("steam:the_witcher_3_wild_hunt");
-    assert_eq!(w3.save_dir, user("292030").join("Documents/The Witcher 3/gamesaves"));
+    assert_eq!(
+        w3.save_dir,
+        user("292030").join("Documents/The Witcher 3/gamesaves")
+    );
     assert_eq!(
         w3.sync_selection,
-        SyncSelectionMode::SelectedFiles(vec!["*.png".to_string(), "*.sav".to_string()])
+        SyncSelectionMode::SelectedFiles(vec![
+            "*.png".to_string(),
+            "*.sav".to_string()
+        ])
     );
-    let cfg_root = w3.extra_roots.iter().find(|r| r.kind == RootKind::Config).unwrap();
-    assert_eq!(cfg_root.path, user("292030").join("Documents/The Witcher 3"));
+    let cfg_root = w3
+        .extra_roots
+        .iter()
+        .find(|r| r.kind == RootKind::Config)
+        .unwrap();
+    assert_eq!(
+        cfg_root.path,
+        user("292030").join("Documents/The Witcher 3")
+    );
     assert_eq!(cfg_root.include, vec!["*.settings"]);
     assert!(!cfg_root.enabled, "settings are opt-in");
     assert!(cfg_root.shared_across_profiles);
@@ -761,15 +1085,28 @@ fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
     );
 
     let (unplayed, det) = by_id("steam:unplayed");
-    assert_eq!(unplayed.save_dir, user("777").join("AppData/Local/Unplayed/Saved/SaveGames"));
+    assert_eq!(
+        unplayed.save_dir,
+        user("777").join("AppData/Local/Unplayed/Saved/SaveGames")
+    );
     assert!(!unplayed.save_dir.exists());
     assert_eq!(det.info.confidence, 70);
-    assert!(unplayed.enabled, "known location: tracked as soon as saves appear");
+    assert!(
+        unplayed.enabled,
+        "known location: tracked as soon as saves appear"
+    );
 
     let (indie, det) = by_id("steam:indie_mystery");
-    assert_eq!(indie.save_dir, user("888").join("AppData/LocalLow/Tiny Team/Indie Mystery"));
+    assert_eq!(
+        indie.save_dir,
+        user("888").join("AppData/LocalLow/Tiny Team/Indie Mystery")
+    );
     assert_eq!(det.info.source, DetectionSource::Heuristic);
-    assert!(det.info.confidence >= AUTO_ENABLE_CONFIDENCE, "{}", det.info.confidence);
+    assert!(
+        det.info.confidence >= AUTO_ENABLE_CONFIDENCE,
+        "{}",
+        det.info.confidence
+    );
 
     let (never, det) = by_id("steam:never_launched");
     assert!(never.is_placeholder());
@@ -778,30 +1115,53 @@ fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
 
     // Merging: new games are added; an older, sloppier location becomes a suggestion only.
     let mut cfg = machine(tmp.path(), "pc", None);
-    let mut legacy = game("Red Dead Redemption 2", user("1174180").join("Documents/Rockstar Games"));
+    let mut legacy = game(
+        "Red Dead Redemption 2",
+        user("1174180").join("Documents/Rockstar Games"),
+    );
     legacy.app_id = Some("1174180".into());
     cfg.games.push(legacy);
     let summary = merge_scan_results(&mut cfg, scanned);
     assert_eq!(summary.installed, 7);
     assert_eq!(summary.added.len(), 6);
     assert_eq!(summary.needs_review, vec!["steam:never_launched"]);
-    assert!(summary.suggestions.contains_key("steam:red_dead_redemption_2"));
-    let kept = cfg.games.iter().find(|g| g.id == "steam:red_dead_redemption_2").unwrap();
-    assert!(kept.save_dir.ends_with("Rockstar Games"), "existing choice is not changed silently");
+    assert!(
+        summary
+            .suggestions
+            .contains_key("steam:red_dead_redemption_2")
+    );
+    let kept = cfg
+        .games
+        .iter()
+        .find(|g| g.id == "steam:red_dead_redemption_2")
+        .unwrap();
+    assert!(
+        kept.save_dir.ends_with("Rockstar Games"),
+        "existing choice is not changed silently"
+    );
     assert!(kept.prefix_dir.is_some(), "install facts are refreshed");
 
     // With automatic tracking off, new games are only offered; ignored ones are not even that.
     let mut curated = machine(tmp.path(), "curated", None);
     curated.auto_track_new_games = false;
-    curated.ignored_game_ids.push(GameId::new("steam:cloud_only"));
-    let offered = merge_scan_results(&mut curated, scan_installed_games(&libs, Some(&db), ConfigRoots::Skip));
+    curated
+        .ignored_game_ids
+        .push(GameId::new("steam:cloud_only"));
+    let offered = merge_scan_results(
+        &mut curated,
+        scan_installed_games(&libs, Some(&db), ConfigRoots::Skip),
+    );
     assert!(curated.games.is_empty() && offered.added.is_empty());
     assert_eq!(offered.untracked.len(), 6);
     assert!(!offered.untracked.iter().any(|g| g.id == "steam:cloud_only"));
 
     // Applying the suggestion on request moves it to the precise folder.
     let det = summary.suggestions["steam:red_dead_redemption_2"].clone();
-    let g = cfg.games.iter_mut().find(|g| g.id == "steam:red_dead_redemption_2").unwrap();
+    let g = cfg
+        .games
+        .iter_mut()
+        .find(|g| g.id == "steam:red_dead_redemption_2")
+        .unwrap();
     apply_detection(g, &det, ConfigRoots::Skip);
     assert!(g.save_dir.ends_with("Red Dead Redemption 2/Profiles"));
 
@@ -831,18 +1191,27 @@ fn cloud_placeholder_is_located_by_scan_and_restored_into_the_right_prefix() {
     );
     let mut a = machine(tmp.path(), "a", Some(&remote));
     a.provider_libraries = libs_a.clone();
-    merge_scan_results(&mut a, scan_installed_games(&libs_a, Some(&db), ConfigRoots::Skip));
+    merge_scan_results(
+        &mut a,
+        scan_installed_games(&libs_a, Some(&db), ConfigRoots::Skip),
+    );
     assert!(sync(&mut a, "steam:elden_ring").pushed_to_remote);
 
     // New PC: nothing installed yet, catalog pulled.
     let mut b = machine(tmp.path(), "b", Some(&remote));
-    assert_eq!(pull_cloud_catalog(&mut b).unwrap(), vec!["steam:elden_ring"]);
+    assert_eq!(
+        pull_cloud_catalog(&mut b).unwrap(),
+        vec!["steam:elden_ring"]
+    );
 
     // The game gets installed (different library path, never launched), then a scan runs.
     let steam_b = tmp.path().join("b/SteamLibrary");
     let libs_b = fake_steam(&steam_b, &[("1245620", "ELDEN RING", "ELDEN RING")]);
     b.provider_libraries = libs_b.clone();
-    let summary = merge_scan_results(&mut b, scan_installed_games(&libs_b, Some(&db), ConfigRoots::Skip));
+    let summary = merge_scan_results(
+        &mut b,
+        scan_installed_games(&libs_b, Some(&db), ConfigRoots::Skip),
+    );
     assert_eq!(summary.located, vec!["steam:elden_ring"]);
     assert!(summary.added.is_empty());
     let g = &b.games[0];
@@ -885,20 +1254,36 @@ fn legacy_config_is_migrated_with_backup_and_secrets_leave_the_config_file() {
     fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
 
     let cfg = load_config(&path).unwrap();
-    assert_eq!(cfg.schema_version, save_game_manager::models::CONFIG_SCHEMA_VERSION);
+    assert_eq!(
+        cfg.schema_version,
+        save_game_manager::models::CONFIG_SCHEMA_VERSION
+    );
     assert!(cfg.onboarding_done, "existing setups skip first-run");
     assert!(!cfg.machine_name.is_empty());
-    assert!(cfg.safety_backups && cfg.backup_on_game_exit && cfg.auto_update_detection_db);
-    assert!(!cfg.auto_track_new_games, "a hand-curated list is not extended silently");
+    assert!(
+        cfg.safety_backups && cfg.backup_on_game_exit && cfg.auto_update_detection_db
+    );
+    assert!(
+        !cfg.auto_track_new_games,
+        "a hand-curated list is not extended silently"
+    );
     assert_eq!(cfg.games[0].active_profile, "");
-    assert!(cfg.provider_libraries.iter().any(|l| l.provider == Provider::Lutris));
+    assert!(
+        cfg.provider_libraries
+            .iter()
+            .any(|l| l.provider == Provider::Lutris)
+    );
     assert_eq!(cfg.auth.pat_token(), Some("ghp_legacysecret"));
 
     // The token is gone from config.json and lives in a private secrets file.
     let on_disk = fs::read_to_string(&path).unwrap();
     assert!(!on_disk.contains("ghp_legacysecret"));
     let secrets = tmp.path().join("secrets.json");
-    assert!(fs::read_to_string(&secrets).unwrap().contains("ghp_legacysecret"));
+    assert!(
+        fs::read_to_string(&secrets)
+            .unwrap()
+            .contains("ghp_legacysecret")
+    );
     let bak_text = fs::read_to_string(tmp.path().join("config.json.v0.bak")).unwrap();
     assert!(!bak_text.contains("ghp_legacysecret"));
     assert!(bak_text.contains("Old Game"));
@@ -906,7 +1291,12 @@ fn legacy_config_is_migrated_with_backup_and_secrets_leave_the_config_file() {
     {
         use std::os::unix::fs::PermissionsExt;
         for f in [&path, &secrets, &tmp.path().join("config.json.v0.bak")] {
-            assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
+            assert_eq!(
+                fs::metadata(f).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                f.display()
+            );
         }
     }
 
@@ -930,17 +1320,34 @@ fn git_credentials_travel_in_the_environment_and_only_to_github() {
             github_username: "u".into(),
         },
     );
-    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    assert!(args.is_empty(), "nothing secret on the command line: {args:?}");
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.is_empty(),
+        "nothing secret on the command line: {args:?}"
+    );
     let envs: Vec<(String, String)> = cmd
         .get_envs()
-        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
         .collect();
     let key = envs.iter().find(|(k, _)| k == "GIT_CONFIG_KEY_0").unwrap();
     assert_eq!(key.1, "http.https://github.com/.extraheader");
-    let value = envs.iter().find(|(k, _)| k == "GIT_CONFIG_VALUE_0").unwrap();
+    let value = envs
+        .iter()
+        .find(|(k, _)| k == "GIT_CONFIG_VALUE_0")
+        .unwrap();
     assert!(value.1.starts_with("Authorization: Basic "));
-    assert!(!value.1.contains("ghp_topsecret"), "token is encoded, not literal");
+    assert!(
+        !value.1.contains("ghp_topsecret"),
+        "token is encoded, not literal"
+    );
 }
 
 #[cfg(unix)]
@@ -956,36 +1363,67 @@ fn one_unreadable_game_does_not_stop_the_others_from_being_saved() {
     write(&bad.join("z_locked.sav"), "cannot be read");
     cfg.games.push(game("Bad Game", bad.clone()));
     cfg.games.push(game("Good Game", good));
-    fs::set_permissions(bad.join("z_locked.sav"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(bad.join("z_locked.sav"), fs::Permissions::from_mode(0o000))
+        .unwrap();
     // Running as root ignores file modes; the scenario cannot be set up then.
     if fs::read(bad.join("z_locked.sav")).is_ok() {
         return;
     }
 
-    let ids = [GameId::new("steam:bad_game"), GameId::new("steam:good_game")];
-    let outcome = sync_games(&mut cfg, &ids, SyncOptions::default()).expect("the pass itself succeeds");
+    let ids = [
+        GameId::new("steam:bad_game"),
+        GameId::new("steam:good_game"),
+    ];
+    let outcome = sync_games(&mut cfg, &ids, SyncOptions::default())
+        .expect("the pass itself succeeds");
 
-    assert_eq!(outcome.uploaded, vec!["steam:good_game"], "the healthy game is saved");
-    let (id, why) = outcome.skipped.first().expect("the failing game is reported");
+    assert_eq!(
+        outcome.uploaded,
+        vec!["steam:good_game"],
+        "the healthy game is saved"
+    );
+    let (id, why) = outcome
+        .skipped
+        .first()
+        .expect("the failing game is reported");
     assert_eq!(id, "steam:bad_game");
     assert!(matches!(why, SkipReason::SaveFailed(_)), "{why}");
     assert!(why.needs_attention());
     // `--json` consumers still see the message string.
-    assert_eq!(serde_json::to_value(why).unwrap(), serde_json::json!(why.to_string()));
+    assert_eq!(
+        serde_json::to_value(why).unwrap(),
+        serde_json::json!(why.to_string())
+    );
     // The half-copied folder of the failing game is not committed.
-    assert!(!cfg.local_repo_path.join("steam/bad_game/a_first.sav").exists());
-    assert_eq!(list_snapshots(&cfg, &GameId::new("steam:good_game"), "", 10).unwrap().len(), 1);
-    assert!(list_snapshots(&cfg, &GameId::new("steam:bad_game"), "", 10).unwrap().is_empty());
+    assert!(
+        !cfg.local_repo_path
+            .join("steam/bad_game/a_first.sav")
+            .exists()
+    );
+    assert_eq!(
+        list_snapshots(&cfg, &GameId::new("steam:good_game"), "", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        list_snapshots(&cfg, &GameId::new("steam:bad_game"), "", 10)
+            .unwrap()
+            .is_empty()
+    );
 
     // Once the file is readable again the game is picked up normally.
-    fs::set_permissions(bad.join("z_locked.sav"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(bad.join("z_locked.sav"), fs::Permissions::from_mode(0o644))
+        .unwrap();
     let retry = sync_games(&mut cfg, &ids, SyncOptions::default()).unwrap();
     assert_eq!(retry.uploaded, vec!["steam:bad_game"]);
 }
 
 #[test]
 fn broken_settings_and_secrets_are_kept_aside_never_overwritten() {
-    use save_game_manager::config::{load_config_or_archive, redact_url_credentials, url_has_credentials};
+    use save_game_manager::config::{
+        load_config_or_archive, redact_url_credentials, url_has_credentials,
+    };
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("config.json");
 
@@ -994,19 +1432,31 @@ fn broken_settings_and_secrets_are_kept_aside_never_overwritten() {
     let (cfg, note) = load_config_or_archive(&path);
     assert!(note.expect("the user is told").contains("kept as"));
     assert!(cfg.games.is_empty());
-    assert!(!path.exists(), "the broken file is no longer where a save would overwrite it");
+    assert!(
+        !path.exists(),
+        "the broken file is no longer where a save would overwrite it"
+    );
     let kept: Vec<_> = fs::read_dir(tmp.path())
         .unwrap()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.unreadable-"))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("config.json.unreadable-")
+        })
         .collect();
     assert_eq!(kept.len(), 1);
-    assert_eq!(fs::read_to_string(kept[0].path()).unwrap(), "{ this is not json");
+    assert_eq!(
+        fs::read_to_string(kept[0].path()).unwrap(),
+        "{ this is not json"
+    );
 
     // A remote URL carrying a token is stored with the secrets, not in config.json.
     let mut cfg = machine(tmp.path(), "solo", None);
-    cfg.custom_remote_url = Some("https://me:s3cret-token@git.example.org/saves.git".to_string());
-    assert!(url_has_credentials(cfg.custom_remote_url.as_deref().unwrap()));
+    cfg.custom_remote_url = Some(RemoteUrl::new(
+        "https://me:s3cret-token@git.example.org/saves.git",
+    ));
+    assert!(url_has_credentials(cfg.custom_remote().unwrap()));
     assert!(!url_has_credentials("https://git.example.org/saves.git"));
     assert!(!url_has_credentials("git@github.com:me/saves.git"));
     assert_eq!(
@@ -1019,29 +1469,61 @@ fn broken_settings_and_secrets_are_kept_aside_never_overwritten() {
     );
     save_config(&path, &cfg).unwrap();
     assert!(!fs::read_to_string(&path).unwrap().contains("s3cret-token"));
-    assert_eq!(load_config(&path).unwrap().custom_remote_url, cfg.custom_remote_url);
+    assert_eq!(
+        load_config(&path).unwrap().custom_remote_url,
+        cfg.custom_remote_url
+    );
 
-    // An unreadable secrets file is kept aside instead of being deleted by the next save.
+    // An unreadable secrets file fails load_config with an actionable message naming both files,
+    // while load_config_or_archive preserves the valid config and warns the user.
     let secrets = tmp.path().join("secrets.json");
     fs::write(&secrets, "garbage").unwrap();
-    let loaded = load_config(&path).unwrap();
+    let err = load_config(&path).unwrap_err().to_string();
+    assert!(
+        err.contains("secrets.json") && err.contains("secrets.json.unreadable-"),
+        "{err}"
+    );
+
+    fs::write(&secrets, "garbage-again").unwrap();
+    let (loaded, note) = load_config_or_archive(&path);
     assert_eq!(loaded.custom_remote_url, None);
+    let note = note.expect("user should be warned");
+    assert!(
+        note.contains("secrets.json") && note.contains("secrets.json.unreadable-"),
+        "{note}"
+    );
     save_config(&path, &loaded).unwrap();
-    let kept_secrets = fs::read_dir(tmp.path())
-        .unwrap()
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().starts_with("secrets.json.unreadable-"));
+    let kept_secrets = fs::read_dir(tmp.path()).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("secrets.json.unreadable-")
+    });
     assert!(kept_secrets);
 }
 
 // ---- History compaction -----------------------------------------------------------------
 
 fn git_in(repo: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
-    (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    )
 }
 
-fn snapshot(cfg: &mut AppConfig, id: &str, file: &Path, content: &str, label: Option<&str>, remote: RemoteMode) {
+fn snapshot(
+    cfg: &mut AppConfig,
+    id: &str,
+    file: &Path,
+    content: &str,
+    label: Option<&str>,
+    remote: RemoteMode,
+) {
     write(file, content);
     sync_games(
         cfg,
@@ -1073,23 +1555,68 @@ fn compacting_folds_old_snapshots_and_keeps_labelled_and_recent_ones() {
     cfg.games.push(game("Long Game", dir.clone()));
     let id = &GameId::new("steam:long_game");
 
-    snapshot(&mut cfg, id.as_str(), &file, "v1 before the boss", Some("Before boss"), RemoteMode::LocalOnly);
-    snapshot(&mut cfg, id.as_str(), &file, "v2", None, RemoteMode::LocalOnly);
-    snapshot(&mut cfg, id.as_str(), &file, "v3", None, RemoteMode::LocalOnly);
-    let v2_hash = list_snapshots(&cfg, id, "", 50).unwrap()[1].commit_hash.clone();
+    snapshot(
+        &mut cfg,
+        id.as_str(),
+        &file,
+        "v1 before the boss",
+        Some("Before boss"),
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        id.as_str(),
+        &file,
+        "v2",
+        None,
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        id.as_str(),
+        &file,
+        "v3",
+        None,
+        RemoteMode::LocalOnly,
+    );
+    let v2_hash = list_snapshots(&cfg, id, "", 50).unwrap()[1]
+        .commit_hash
+        .clone();
     let cutoff = pause_past_one_second();
-    snapshot(&mut cfg, id.as_str(), &file, "v4", None, RemoteMode::LocalOnly);
-    snapshot(&mut cfg, id.as_str(), &file, "v5 newest", None, RemoteMode::LocalOnly);
+    snapshot(
+        &mut cfg,
+        id.as_str(),
+        &file,
+        "v4",
+        None,
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        id.as_str(),
+        &file,
+        "v5 newest",
+        None,
+        RemoteMode::LocalOnly,
+    );
     assert_eq!(list_snapshots(&cfg, id, "", 50).unwrap().len(), 5);
 
     // Nothing is old enough: nothing happens.
     let long_ago = chrono::Utc::now() - chrono::Duration::days(30);
-    assert!(compact_snapshot_history_before(&mut cfg, long_ago, RemoteMode::LocalOnly).unwrap().is_none());
+    assert!(
+        compact_snapshot_history_before(&mut cfg, long_ago, RemoteMode::LocalOnly)
+            .unwrap()
+            .is_none()
+    );
 
-    let summary = compact_snapshot_history_before(&mut cfg, cutoff, RemoteMode::LocalOnly)
-        .unwrap()
-        .expect("there is old history to fold");
-    assert!(summary.removed_snapshots >= 1, "the unlabelled v2 is folded away");
+    let summary =
+        compact_snapshot_history_before(&mut cfg, cutoff, RemoteMode::LocalOnly)
+            .unwrap()
+            .expect("there is old history to fold");
+    assert!(
+        summary.removed_snapshots >= 1,
+        "the unlabelled v2 is folded away"
+    );
     assert!(summary.backup_file.is_file());
     assert_eq!(summary.uploaded, None);
 
@@ -1104,19 +1631,60 @@ fn compacting_folds_old_snapshots_and_keeps_labelled_and_recent_ones() {
     assert!(!git_in(&repo, &["cat-file", "-e", &format!("{v2_hash}^{{commit}}")]).0);
     // ...but not from the safety copy made beforehand.
     let restored = tmp.path().join("from-bundle");
-    assert!(Command::new("git").arg("clone").arg("-q").arg(&summary.backup_file).arg(&restored).status().unwrap().success());
-    assert!(git_in(&restored, &["cat-file", "-e", &format!("{v2_hash}^{{commit}}")]).0);
+    assert!(
+        Command::new("git")
+            .arg("clone")
+            .arg("-q")
+            .arg(&summary.backup_file)
+            .arg(&restored)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git_in(
+            &restored,
+            &["cat-file", "-e", &format!("{v2_hash}^{{commit}}")]
+        )
+        .0
+    );
 
     // Old and new snapshots can still be restored, and work continues normally.
-    rollback_game_to_commit(&mut cfg, id, &Revision::new(&oldest.commit_hash), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        id,
+        &Revision::new(&oldest.commit_hash),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&file), "v1 before the boss");
-    rollback_game_to_commit(&mut cfg, id, &Revision::new(&after[0].commit_hash), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        id,
+        &Revision::new(&after[0].commit_hash),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&file), "v5 newest");
-    snapshot(&mut cfg, id.as_str(), &file, "v6 after compaction", None, RemoteMode::LocalOnly);
-    assert_eq!(read(&cfg.local_repo_path.join("steam/long_game/slot.sav")), "v6 after compaction");
+    snapshot(
+        &mut cfg,
+        id.as_str(),
+        &file,
+        "v6 after compaction",
+        None,
+        RemoteMode::LocalOnly,
+    );
+    assert_eq!(
+        read(&cfg.local_repo_path.join("steam/long_game/slot.sav")),
+        "v6 after compaction"
+    );
 
     // Compacting again with nothing new to fold is a no-op.
-    assert!(compact_snapshot_history_before(&mut cfg, cutoff, RemoteMode::LocalOnly).unwrap().is_none());
+    assert!(
+        compact_snapshot_history_before(&mut cfg, cutoff, RemoteMode::LocalOnly)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1134,42 +1702,96 @@ fn other_pcs_switch_to_the_compacted_history_and_keep_their_unsent_saves() {
     laptop.games.push(game("Beta", lap_b.clone()));
 
     // Shared starting point.
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 1", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:beta", &desk_b.join("s.sav"), "beta 1", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 2", None, RemoteMode::PushAndPull);
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "alpha 1",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:beta",
+        &desk_b.join("s.sav"),
+        "beta 1",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "alpha 2",
+        None,
+        RemoteMode::PushAndPull,
+    );
     sync(&mut laptop, "steam:alpha");
     sync(&mut laptop, "steam:beta");
     assert_eq!(read(&lap_a.join("s.sav")), "alpha 2");
-    let old_root = git_in(&desk.local_repo_path, &["rev-list", "--max-parents=0", "HEAD"]).1;
+    let old_root = git_in(
+        &desk.local_repo_path,
+        &["rev-list", "--max-parents=0", "HEAD"],
+    )
+    .1;
 
     // The laptop plays Beta offline; the desk plays Alpha, then compacts and uploads.
-    snapshot(&mut laptop, "steam:beta", &lap_b.join("s.sav"), "beta 2 from the laptop", None, RemoteMode::LocalOnly);
+    snapshot(
+        &mut laptop,
+        "steam:beta",
+        &lap_b.join("s.sav"),
+        "beta 2 from the laptop",
+        None,
+        RemoteMode::LocalOnly,
+    );
     let cutoff = pause_past_one_second();
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 3 from the desk", None, RemoteMode::PushAndPull);
-    let summary = compact_snapshot_history_before(&mut desk, cutoff, RemoteMode::PushAndPull).unwrap().unwrap();
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "alpha 3 from the desk",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    let summary =
+        compact_snapshot_history_before(&mut desk, cutoff, RemoteMode::PushAndPull)
+            .unwrap()
+            .unwrap();
     assert_eq!(summary.uploaded, Some(true), "{:?}", summary.upload_error);
     let desk_history = git_in(&desk.local_repo_path, &["rev-list", "HEAD"]).1;
-    assert!(!desk_history.contains(&old_root), "the desk no longer has the old history");
+    assert!(
+        !desk_history.contains(&old_root),
+        "the desk no longer has the old history"
+    );
 
     // The laptop syncs: it moves onto the compacted history, gets the desk's Alpha, keeps its Beta.
     let out = sync_games(
         &mut laptop,
         &[GameId::new("steam:alpha"), GameId::new("steam:beta")],
-        SyncOptions { remote: RemoteMode::PushAndPull, ..Default::default() },
+        SyncOptions {
+            remote: RemoteMode::PushAndPull,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
     assert_eq!(read(&lap_a.join("s.sav")), "alpha 3 from the desk");
     assert_eq!(read(&lap_b.join("s.sav")), "beta 2 from the laptop");
     let lap_history = git_in(&laptop.local_repo_path, &["rev-list", "HEAD"]).1;
-    assert!(!lap_history.contains(&old_root), "the old history was not glued back on");
+    assert!(
+        !lap_history.contains(&old_root),
+        "the old history was not glued back on"
+    );
     assert!(out.pushed_to_remote, "{:?}", out.push_error);
 
     // And the desk receives the laptop's Beta through an ordinary sync, still without old history.
     sync(&mut desk, "steam:beta");
     assert_eq!(read(&desk_b.join("s.sav")), "beta 2 from the laptop");
     let remote_history = git_in(&remote, &["rev-list", "--all"]).1;
-    assert!(!remote_history.contains(&old_root), "the cloud copy holds only the compacted history");
+    assert!(
+        !remote_history.contains(&old_root),
+        "the cloud copy holds only the compacted history"
+    );
 }
 
 #[test]
@@ -1186,35 +1808,84 @@ fn compaction_does_not_overwrite_saves_uploaded_meanwhile_by_another_pc() {
     laptop.games.push(game("Alpha", lap_a.clone()));
     laptop.games.push(game("Beta", lap_b.clone()));
 
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 1", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:beta", &desk_b.join("s.sav"), "beta 1", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "alpha 2", None, RemoteMode::PushAndPull);
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "alpha 1",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:beta",
+        &desk_b.join("s.sav"),
+        "beta 1",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "alpha 2",
+        None,
+        RemoteMode::PushAndPull,
+    );
     sync(&mut laptop, "steam:alpha");
     sync(&mut laptop, "steam:beta");
-    let old_root = git_in(&desk.local_repo_path, &["rev-list", "--max-parents=0", "HEAD"]).1;
+    let old_root = git_in(
+        &desk.local_repo_path,
+        &["rev-list", "--max-parents=0", "HEAD"],
+    )
+    .1;
     let cutoff = pause_past_one_second();
 
     // The desk compacts without reaching the cloud (offline)...
-    assert_eq!(compact_snapshot_history_before(&mut desk, cutoff, RemoteMode::LocalOnly).unwrap().unwrap().uploaded, None);
+    assert_eq!(
+        compact_snapshot_history_before(&mut desk, cutoff, RemoteMode::LocalOnly)
+            .unwrap()
+            .unwrap()
+            .uploaded,
+        None
+    );
     // ...while the laptop uploads a new Beta on top of the old history.
-    snapshot(&mut laptop, "steam:beta", &lap_b.join("s.sav"), "beta 2 uploaded by the laptop", None, RemoteMode::PushAndPull);
+    snapshot(
+        &mut laptop,
+        "steam:beta",
+        &lap_b.join("s.sav"),
+        "beta 2 uploaded by the laptop",
+        None,
+        RemoteMode::PushAndPull,
+    );
 
     // Back online, the desk must take the laptop's Beta before replacing the cloud history.
     let out = sync_games(
         &mut desk,
         &[GameId::new("steam:alpha"), GameId::new("steam:beta")],
-        SyncOptions { remote: RemoteMode::PushAndPull, ..Default::default() },
+        SyncOptions {
+            remote: RemoteMode::PushAndPull,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
     assert!(out.pushed_to_remote, "{:?}", out.push_error);
     assert_eq!(read(&desk_b.join("s.sav")), "beta 2 uploaded by the laptop");
-    assert!(!git_in(&remote, &["rev-list", "--all"]).1.contains(&old_root));
+    assert!(
+        !git_in(&remote, &["rev-list", "--all"])
+            .1
+            .contains(&old_root)
+    );
 
     // The laptop then follows onto the compacted history with nothing lost.
     sync(&mut laptop, "steam:alpha");
     assert_eq!(read(&lap_b.join("s.sav")), "beta 2 uploaded by the laptop");
-    assert!(!git_in(&laptop.local_repo_path, &["rev-list", "HEAD"]).1.contains(&old_root));
+    assert!(
+        !git_in(&laptop.local_repo_path, &["rev-list", "HEAD"])
+            .1
+            .contains(&old_root)
+    );
 }
 
 // ---- Registry saves ---------------------------------------------------------------------
@@ -1223,16 +1894,32 @@ fn compaction_does_not_overwrite_saves_uploaded_meanwhile_by_another_pc() {
 fn isolated_data_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("savevault-test-data-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join(format!("savevault-test-data-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        // Set once, before any thread of this binary reads it for registry staging.
-        unsafe { std::env::set_var("SAVEVAULT_DATA_DIR", &dir) };
+        #[allow(unsafe_code)]
+        // SAFETY: Called once inside OnceLock before any test thread reads SAVEVAULT_DATA_DIR.
+        unsafe {
+            std::env::set_var("SAVEVAULT_DATA_DIR", &dir)
+        };
         dir
     })
     .clone()
 }
 
 const PREFIX_USER_REG: &str = "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n\n[Software\\\\Elsewhere] 1700000001\n\"Other\"=\"untouched\"\n\n[Software\\\\Vendor\\\\RegGame] 1700000002\n\"Level\"=dword:00000003\n\n";
+
+#[test]
+fn default_db_dir_honors_savevault_data_dir_env_var() {
+    let data = isolated_data_dir();
+    let db_dir = save_game_manager::detect::db::default_db_dir();
+    assert!(
+        db_dir.starts_with(&data),
+        "expected {} to sit inside SAVEVAULT_DATA_DIR {}",
+        db_dir.display(),
+        data.display()
+    );
+}
 
 #[test]
 fn registry_saves_in_a_wine_prefix_are_snapshotted_and_restored() {
@@ -1249,27 +1936,55 @@ fn registry_saves_in_a_wine_prefix_are_snapshotted_and_restored() {
     entry.prefix_dir = Some(prefix.clone());
     entry.registry_keys = vec!["HKEY_CURRENT_USER/Software/Vendor/RegGame".to_string()];
     save_game_manager::registry::ensure_registry_root(&mut entry);
-    assert!(entry.extra_roots.iter().any(|r| r.id == "registry" && r.path.starts_with(&data)));
+    assert!(
+        entry
+            .extra_roots
+            .iter()
+            .any(|r| r.id == "registry" && r.path.starts_with(&data))
+    );
     cfg.games.push(entry);
     let id = &GameId::new("steam:reg_game");
 
     // The first snapshot holds the game's registry keys next to its files.
     let first = sync(&mut cfg, id.as_str());
     assert_eq!(first.uploaded, vec![id]);
-    let stored = cfg.local_repo_path.join("steam/reg_game").join(ROOTS_DIR).join("registry/user.reg.sections");
+    let stored = cfg
+        .local_repo_path
+        .join("steam/reg_game")
+        .join(ROOTS_DIR)
+        .join("registry/user.reg.sections");
     let stored_text = read(&stored);
     assert!(stored_text.contains("\"Level\"=dword:00000003"));
-    assert!(!stored_text.contains("Elsewhere"), "only this game's keys are stored");
-    let first_commit = list_snapshots(&cfg, id, "", 10).unwrap()[0].commit_hash.clone();
+    assert!(
+        !stored_text.contains("Elsewhere"),
+        "only this game's keys are stored"
+    );
+    let first_commit = list_snapshots(&cfg, id, "", 10).unwrap()[0]
+        .commit_hash
+        .clone();
 
     // Playing changes only the registry: that alone is a new snapshot.
-    fs::write(prefix.join("user.reg"), PREFIX_USER_REG.replace("00000003", "00000009")).unwrap();
+    fs::write(
+        prefix.join("user.reg"),
+        PREFIX_USER_REG.replace("00000003", "00000009"),
+    )
+    .unwrap();
     let second = sync(&mut cfg, id.as_str());
-    assert_eq!(second.uploaded, vec![id], "a registry-only change is noticed");
+    assert_eq!(
+        second.uploaded,
+        vec![id],
+        "a registry-only change is noticed"
+    );
     assert!(read(&stored).contains("00000009"));
 
     // Going back to the first snapshot rewinds the registry keys of the game, nothing else.
-    rollback_game_to_commit(&mut cfg, id, &Revision::new(&first_commit), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        id,
+        &Revision::new(&first_commit),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     let live = read(&prefix.join("user.reg"));
     assert!(live.contains("\"Level\"=dword:00000003"));
     assert!(live.contains("\"Other\"=\"untouched\""));
@@ -1330,12 +2045,21 @@ fn a_manifest_shipped_with_the_game_says_where_its_saves_are() {
     // No main database at all: the game's own manifest is enough.
     let det = detect_game(&entry, None);
     assert_eq!(det.info.source, DetectionSource::Database);
-    assert_eq!(det.saves.first().map(|r| r.path.clone()), Some(install.join("userdata")));
+    assert_eq!(
+        det.saves.first().map(|r| r.path.clone()),
+        Some(install.join("userdata"))
+    );
 
     // And it wins over a main database entry that points somewhere else.
-    let main = SaveDb::from_manifest_yaml(b"Indie Thing:\n  files:\n    <base>/wrong: { tags: [save] }\n").unwrap();
+    let main = SaveDb::from_manifest_yaml(
+        b"Indie Thing:\n  files:\n    <base>/wrong: { tags: [save] }\n",
+    )
+    .unwrap();
     let det = detect_game(&entry, Some(&main));
-    assert_eq!(det.saves.first().map(|r| r.path.clone()), Some(install.join("userdata")));
+    assert_eq!(
+        det.saves.first().map(|r| r.path.clone()),
+        Some(install.join("userdata"))
+    );
 }
 
 #[test]
@@ -1357,7 +2081,8 @@ fn games_tracking_the_same_whole_folder_are_reported() {
     assert_eq!(found[0].games, ["First (Steam)", "Second (Steam)"]);
 
     // Limiting one of them to its own files resolves it.
-    cfg.games[1].sync_selection = SyncSelectionMode::SelectedFiles(vec!["second_*".to_string()]);
+    cfg.games[1].sync_selection =
+        SyncSelectionMode::SelectedFiles(vec!["second_*".to_string()]);
     assert!(shared_save_folders(&cfg).is_empty());
 
     // The same game owned on two stores, set to share saves, is intended.
@@ -1398,26 +2123,57 @@ fn symbolic_links_in_a_save_folder_are_followed_without_looping() {
     assert_eq!(read(&stored.join("plain.sav")), "plain 1");
     assert_eq!(read(&stored.join("linked.sav")), "linked file 1");
     assert_eq!(read(&stored.join("slots/slot1.sav")), "linked folder 1");
-    assert!(!stored.join("loop").exists(), "the loop is not descended into");
+    assert!(
+        !stored.join("loop").exists(),
+        "the loop is not descended into"
+    );
     assert!(!stored.join("broken.sav").exists());
     assert!(
-        first.warnings.iter().any(|w| w.message.contains("no longer exists")),
+        first
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("no longer exists")),
         "the dead link is reported: {:?}",
-        first.warnings.iter().map(|w| &w.message).collect::<Vec<_>>()
+        first
+            .warnings
+            .iter()
+            .map(|w| &w.message)
+            .collect::<Vec<_>>()
     );
-    let first_commit = list_snapshots(&cfg, id, "", 10).unwrap()[0].commit_hash.clone();
+    let first_commit = list_snapshots(&cfg, id, "", 10).unwrap()[0]
+        .commit_hash
+        .clone();
 
     // A change behind a link is noticed like any other.
-    write(&elsewhere.join("slots/slot1.sav"), "linked folder 2 (longer)");
+    write(
+        &elsewhere.join("slots/slot1.sav"),
+        "linked folder 2 (longer)",
+    );
     write(&elsewhere.join("linked.sav"), "linked file 2 (longer)");
     assert_eq!(sync(&mut cfg, id.as_str()).uploaded, vec![id]);
 
     // Restoring writes through the links: the real files change, the links stay links.
-    rollback_game_to_commit(&mut cfg, id, &Revision::new(&first_commit), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        id,
+        &Revision::new(&first_commit),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&elsewhere.join("linked.sav")), "linked file 1");
     assert_eq!(read(&elsewhere.join("slots/slot1.sav")), "linked folder 1");
-    assert!(fs::symlink_metadata(saves.join("linked.sav")).unwrap().file_type().is_symlink());
-    assert!(fs::symlink_metadata(saves.join("slots")).unwrap().file_type().is_symlink());
+    assert!(
+        fs::symlink_metadata(saves.join("linked.sav"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(saves.join("slots"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 #[test]
@@ -1435,19 +2191,30 @@ fn secrets_never_show_in_debug_output() {
 fn game_ids_serialize_as_plain_strings() {
     let id = GameId::for_slug(save_game_manager::models::Provider::Steam, "elden_ring");
     assert_eq!(id, "steam:elden_ring");
-    assert_eq!(serde_json::to_value(&id).unwrap(), serde_json::json!("steam:elden_ring"));
-    let back: GameId = serde_json::from_value(serde_json::json!("steam:elden_ring")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&id).unwrap(),
+        serde_json::json!("steam:elden_ring")
+    );
+    let back: GameId =
+        serde_json::from_value(serde_json::json!("steam:elden_ring")).unwrap();
     assert_eq!(back, id);
 
     // A whole config round-trips with the same id text it was written with.
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.json");
     let mut cfg = default_config();
-    cfg.games.push(GameEntry { id: id.clone(), name: "Elden Ring".into(), ..Default::default() });
+    cfg.games.push(GameEntry {
+        id: id.clone(),
+        name: "Elden Ring".into(),
+        ..Default::default()
+    });
     cfg.ignored_game_ids.push(GameId::new("gog:skipped"));
     save_config(&path, &cfg).unwrap();
     let written = fs::read_to_string(&path).unwrap();
-    assert!(written.contains("\"id\": \"steam:elden_ring\""), "{written}");
+    assert!(
+        written.contains("\"id\": \"steam:elden_ring\""),
+        "{written}"
+    );
     assert!(written.contains("\"gog:skipped\""), "{written}");
     let loaded = load_config(&path).unwrap();
     assert_eq!(loaded.games[0].id, id);
@@ -1457,13 +2224,19 @@ fn game_ids_serialize_as_plain_strings() {
 #[test]
 fn unknown_provider_name_reads_as_other() {
     use save_game_manager::models::Provider;
-    let known: Provider = serde_json::from_value(serde_json::json!("EpicGames")).unwrap();
+    let known: Provider =
+        serde_json::from_value(serde_json::json!("EpicGames")).unwrap();
     assert_eq!(known, Provider::EpicGames);
-    let future: Provider = serde_json::from_value(serde_json::json!("FutureStore")).unwrap();
+    let future: Provider =
+        serde_json::from_value(serde_json::json!("FutureStore")).unwrap();
     assert_eq!(future, Provider::Other);
     for provider in Provider::all() {
-        let round_trip: Provider = serde_json::from_value(serde_json::to_value(provider).unwrap()).unwrap();
-        assert_eq!(round_trip, *provider, "every known store reads back as itself");
+        let round_trip: Provider =
+            serde_json::from_value(serde_json::to_value(provider).unwrap()).unwrap();
+        assert_eq!(
+            round_trip, *provider,
+            "every known store reads back as itself"
+        );
     }
 }
 
@@ -1478,13 +2251,23 @@ fn config_with_unknown_provider_loads_without_archiving() {
         ..Default::default()
     });
     save_config(&path, &cfg).unwrap();
-    let written = fs::read_to_string(&path).unwrap().replace("\"provider\": \"Steam\"", "\"provider\": \"FutureStore\"");
+    let written = fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"provider\": \"Steam\"", "\"provider\": \"FutureStore\"");
     fs::write(&path, written).unwrap();
 
-    let loaded = load_config(&path).expect("a newer store name must not make the config unreadable");
-    let game = loaded.games.iter().find(|g| g.id == "futurestore:space_game").unwrap();
+    let loaded = load_config(&path)
+        .expect("a newer store name must not make the config unreadable");
+    let game = loaded
+        .games
+        .iter()
+        .find(|g| g.id == "futurestore:space_game")
+        .unwrap();
     assert_eq!(game.provider, save_game_manager::models::Provider::Other);
-    let archived = fs::read_dir(tmp.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+    let archived = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
     assert!(!archived);
 }
 
@@ -1508,7 +2291,11 @@ fn catalog_with_unknown_provider_is_still_adopted() {
         }],
         "save_state_labels": []
     });
-    fs::write(tmp.path().join("sgm_repo_metadata.json"), manifest.to_string()).unwrap();
+    fs::write(
+        tmp.path().join("sgm_repo_metadata.json"),
+        manifest.to_string(),
+    )
+    .unwrap();
 
     let catalog = read_repo_metadata_manifest(tmp.path()).expect("catalog is readable");
     let mut cfg = default_config();
@@ -1517,11 +2304,19 @@ fn catalog_with_unknown_provider_is_still_adopted() {
 }
 
 fn turn_store_off(cfg: &mut AppConfig, provider: Provider) {
-    let library = cfg.provider_libraries.iter_mut().find(|l| l.provider == provider).unwrap();
+    let library = cfg
+        .provider_libraries
+        .iter_mut()
+        .find(|l| l.provider == provider)
+        .unwrap();
     library.enabled = false;
 }
 
-fn sync_with(cfg: &mut AppConfig, id: &str, store_pause: save_game_manager::sync_engine::StorePause) -> save_game_manager::sync_engine::SyncOutcome {
+fn sync_with(
+    cfg: &mut AppConfig,
+    id: &str,
+    store_pause: save_game_manager::sync_engine::StorePause,
+) -> save_game_manager::sync_engine::SyncOutcome {
     sync_games(
         cfg,
         &[GameId::new(id)],
@@ -1540,8 +2335,13 @@ fn store_state_follows_library_checkbox() {
     assert_eq!(cfg.store_state(Provider::Steam), StoreState::On);
     turn_store_off(&mut cfg, Provider::Steam);
     assert_eq!(cfg.store_state(Provider::Steam), StoreState::Off);
-    cfg.provider_libraries.retain(|l| l.provider != Provider::Humble);
-    assert_eq!(cfg.store_state(Provider::Humble), StoreState::On, "a store missing from the list counts as on");
+    cfg.provider_libraries
+        .retain(|l| l.provider != Provider::Humble);
+    assert_eq!(
+        cfg.store_state(Provider::Humble),
+        StoreState::On,
+        "a store missing from the list counts as on"
+    );
 }
 
 #[test]
@@ -1559,11 +2359,18 @@ fn automatic_pass_skips_games_of_a_turned_off_store() {
     let (id, why) = &automatic.skipped[0];
     assert_eq!(id, "steam:paused_game");
     assert_eq!(why, &SkipReason::StoreTurnedOff(Provider::Steam));
-    assert!(!why.needs_attention(), "a paused store is the user's choice, not a problem");
+    assert!(
+        !why.needs_attention(),
+        "a paused store is the user's choice, not a problem"
+    );
     assert!(why.to_string().contains("Steam is turned off"), "{why}");
 
     let explicit = sync_with(&mut cfg, "steam:paused_game", StorePause::Ignore);
-    assert_eq!(explicit.uploaded, vec!["steam:paused_game"], "an explicit action still backs it up");
+    assert_eq!(
+        explicit.uploaded,
+        vec!["steam:paused_game"],
+        "an explicit action still backs it up"
+    );
 }
 
 #[test]
@@ -1578,13 +2385,28 @@ fn rollback_of_a_paused_game_still_records_its_snapshot() {
     sync_with(&mut cfg, id.as_str(), StorePause::Ignore);
     write(&dir.join("slot.sav"), "v2");
     sync_with(&mut cfg, id.as_str(), StorePause::Ignore);
-    let first = list_snapshots(&cfg, &id, "", 10).unwrap().last().unwrap().commit_hash.clone();
+    let first = list_snapshots(&cfg, &id, "", 10)
+        .unwrap()
+        .last()
+        .unwrap()
+        .commit_hash
+        .clone();
     turn_store_off(&mut cfg, Provider::Steam);
 
-    rollback_game_to_commit(&mut cfg, &id, &Revision::new(&first), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &Revision::new(&first),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     assert_eq!(read(&dir.join("slot.sav")), "v1");
-    assert_eq!(list_snapshots(&cfg, &id, "", 10).unwrap().len(), 3, "the rollback is recorded as a snapshot");
+    assert_eq!(
+        list_snapshots(&cfg, &id, "", 10).unwrap().len(),
+        3,
+        "the rollback is recorded as a snapshot"
+    );
 }
 
 #[test]
@@ -1601,7 +2423,11 @@ fn cloud_saves_are_not_restored_into_a_paused_game() {
     b.games.push(game("Shared Game", b_dir.clone()));
     sync_with(&mut a, "steam:shared_game", StorePause::Respect);
     let first = sync_with(&mut b, "steam:shared_game", StorePause::Respect);
-    assert_eq!(first.downloaded, vec!["steam:shared_game"], "setup: b starts in step with a");
+    assert_eq!(
+        first.downloaded,
+        vec!["steam:shared_game"],
+        "setup: b starts in step with a"
+    );
     write(&a_dir.join("slot.sav"), "v2 from a");
     sync_with(&mut a, "steam:shared_game", StorePause::Respect);
 
@@ -1610,7 +2436,9 @@ fn cloud_saves_are_not_restored_into_a_paused_game() {
     assert!(paused.downloaded.is_empty());
     assert_eq!(read(&b_dir.join("slot.sav")), "v1 from a");
 
-    b.provider_libraries.iter_mut().for_each(|l| l.enabled = true);
+    b.provider_libraries
+        .iter_mut()
+        .for_each(|l| l.enabled = true);
     let resumed = sync_with(&mut b, "steam:shared_game", StorePause::Respect);
     assert_eq!(resumed.downloaded, vec!["steam:shared_game"]);
     assert_eq!(read(&b_dir.join("slot.sav")), "v2 from a");
@@ -1622,9 +2450,19 @@ fn paused_game_health_is_store_paused() {
     let dir = tmp.path().join("saves");
     write(&dir.join("slot.sav"), "v1");
     let g = game("Health Game", dir);
-    let inputs = |store| HealthInputs { process: ProcessState::NotRunning, store, live: None };
-    assert_eq!(game_health(&g, inputs(StoreState::Off)), GameHealth::StorePaused);
-    assert_ne!(game_health(&g, inputs(StoreState::On)), GameHealth::StorePaused);
+    let inputs = |store| HealthInputs {
+        process: ProcessState::NotRunning,
+        store,
+        live: None,
+    };
+    assert_eq!(
+        game_health(&g, inputs(StoreState::Off)),
+        GameHealth::StorePaused
+    );
+    assert_ne!(
+        game_health(&g, inputs(StoreState::On)),
+        GameHealth::StorePaused
+    );
 }
 
 #[test]
@@ -1646,12 +2484,21 @@ fn linked_copy_on_another_store_does_not_overwrite_a_paused_store() {
     cfg.games.push(gog);
     // Make the GOG copy clearly the newest.
     let older = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    fs::File::options().write(true).open(steam_dir.join("slot.sav")).unwrap().set_modified(older).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(steam_dir.join("slot.sav"))
+        .unwrap()
+        .set_modified(older)
+        .unwrap();
     turn_store_off(&mut cfg, Provider::Steam);
 
     sync_with(&mut cfg, "gog:linked_game", StorePause::Respect);
 
-    assert_eq!(read(&steam_dir.join("slot.sav")), "steam copy", "a paused store's saves are left alone");
+    assert_eq!(
+        read(&steam_dir.join("slot.sav")),
+        "steam copy",
+        "a paused store's saves are left alone"
+    );
 }
 
 #[test]
@@ -1667,7 +2514,10 @@ fn steam_multi_account_userdata_partial_sync_and_preserves_toggles_on_rescan() {
 
     let mut cfg = machine(tmp.path(), "pc", None);
     cfg.provider_libraries = libs.clone();
-    merge_scan_results(&mut cfg, scan_installed_games(&libs, None, ConfigRoots::Skip));
+    merge_scan_results(
+        &mut cfg,
+        scan_installed_games(&libs, None, ConfigRoots::Skip),
+    );
     assert_eq!(cfg.games.len(), 1);
     let g = &cfg.games[0];
     let accounts = g.steam_account_roots();
@@ -1678,7 +2528,10 @@ fn steam_multi_account_userdata_partial_sync_and_preserves_toggles_on_rescan() {
     // Label globally (the 64-bit ID of 111 and the 32-bit ID of 222 name the same accounts).
     cfg.set_steam_account_label(&account("76561197960265839"), "Alice");
     cfg.set_steam_account_label(&account("222"), "Bob");
-    assert_eq!(cfg.format_steam_account(&account("111"), None), "Alice (111)");
+    assert_eq!(
+        cfg.format_steam_account(&account("111"), None),
+        "Alice (111)"
+    );
 
     let id = cfg.games[0].id.clone();
     assert!(cfg.games[0].set_steam_account_sync(&account("222"), AccountSync::Off));
@@ -1686,28 +2539,64 @@ fn steam_multi_account_userdata_partial_sync_and_preserves_toggles_on_rescan() {
     // Sync only Alice (111): Bob (222) is excluded from the mirror.
     let first = sync(&mut cfg, id.as_str());
     assert_eq!(first.uploaded, vec![id.as_str()]);
-    let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0].commit_hash.clone();
+    let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0]
+        .commit_hash
+        .clone();
 
     // Now test the reverse direction: disable the primary root (Bob 222) if primary happened to be 222,
     // or ensure Alice (111) is restored while Bob (222)'s live progress stays untouched.
     write(&acc1.join("slot.sav"), "alice v2");
     write(&acc2.join("slot.sav"), "bob local untouched");
-    rollback_game_to_commit(&mut cfg, &id, &Revision::new(&snap), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &Revision::new(&snap),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&acc1.join("slot.sav")), "alice v1");
     assert_eq!(read(&acc2.join("slot.sav")), "bob local untouched");
 
     // Re-scanning preserves the disabled toggle for Bob (222) and picks up a new third account (333).
     let acc3 = steam.join("userdata/333/4200/remote");
     write(&acc3.join("slot.sav"), "charlie v1");
-    let rescan = merge_scan_results(&mut cfg, scan_installed_games(&libs, None, ConfigRoots::Skip));
+    let rescan = merge_scan_results(
+        &mut cfg,
+        scan_installed_games(&libs, None, ConfigRoots::Skip),
+    );
     let after = cfg.games[0].steam_account_roots();
     assert_eq!(after.len(), 3, "{after:?}");
-    assert!(after.iter().find(|a| a.account == account("111")).unwrap().enabled);
-    assert!(!after.iter().find(|a| a.account == account("222")).unwrap().enabled);
-    assert!(after.iter().find(|a| a.account == account("333")).unwrap().enabled);
-    let reported: Vec<(&SteamAccountId, AccountSync)> =
-        rescan.account_folders_added.iter().map(|a| (&a.account, a.sync)).collect();
-    assert_eq!(reported, vec![(&account("333"), AccountSync::On)], "the scan says what it attached");
+    assert!(
+        after
+            .iter()
+            .find(|a| a.account == account("111"))
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !after
+            .iter()
+            .find(|a| a.account == account("222"))
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        after
+            .iter()
+            .find(|a| a.account == account("333"))
+            .unwrap()
+            .enabled
+    );
+    let reported: Vec<(&SteamAccountId, AccountSync)> = rescan
+        .account_folders_added
+        .iter()
+        .map(|a| (&a.account, a.sync))
+        .collect();
+    assert_eq!(
+        reported,
+        vec![(&account("333"), AccountSync::On)],
+        "the scan says what it attached"
+    );
 }
 
 #[test]
@@ -1728,18 +2617,27 @@ fn steam_multi_account_subfolders_split_label_and_partial_sync() {
 
     let mut cfg = machine(tmp.path(), "pc", None);
     cfg.provider_libraries = libs.clone();
-    merge_scan_results(&mut cfg, scan_installed_games(&libs, Some(&db), ConfigRoots::Skip));
+    merge_scan_results(
+        &mut cfg,
+        scan_installed_games(&libs, Some(&db), ConfigRoots::Skip),
+    );
     assert_eq!(cfg.games.len(), 1);
     let roots = cfg.games[0].steam_account_roots();
     assert_eq!(roots.len(), 2, "{roots:?}");
 
     // Disable whichever account landed as primary (222, newest) and sync only 111!
     let primary_id = cfg.games[0].primary_steam_account_id.clone().unwrap();
-    let other_id = if primary_id == account("222") { "111" } else { "222" };
+    let other_id = if primary_id == account("222") {
+        "111"
+    } else {
+        "222"
+    };
     assert!(cfg.games[0].set_steam_account_sync(&primary_id, AccountSync::Off));
     let id = GameId::new("steam:elden_ring");
     sync(&mut cfg, id.as_str());
-    let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0].commit_hash.clone();
+    let snap = list_snapshots(&cfg, &id, "", 10).unwrap()[0]
+        .commit_hash
+        .clone();
 
     let (kept_dir, skipped_dir, expected_kept) = if other_id == "111" {
         (&acc1_dir, &acc2_dir, "111 v1")
@@ -1748,7 +2646,13 @@ fn steam_multi_account_subfolders_split_label_and_partial_sync() {
     };
     write(&kept_dir.join("ER0000.sl2"), "overwrite me");
     write(&skipped_dir.join("ER0000.sl2"), "keep skipped local");
-    rollback_game_to_commit(&mut cfg, &id, &Revision::new(&snap), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &Revision::new(&snap),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&kept_dir.join("ER0000.sl2")), expected_kept);
     assert_eq!(read(&skipped_dir.join("ER0000.sl2")), "keep skipped local");
 }
@@ -1766,14 +2670,18 @@ fn game_with_every_folder_switched_off_says_so() {
     let outcome = sync(&mut cfg, "steam:quiet_game");
 
     assert!(outcome.uploaded.is_empty());
-    assert_eq!(outcome.skipped, vec![(GameId::new("steam:quiet_game"), SkipReason::AllFoldersOff)]);
+    assert_eq!(
+        outcome.skipped,
+        vec![(GameId::new("steam:quiet_game"), SkipReason::AllFoldersOff)]
+    );
     assert!(!outcome.skipped[0].1.needs_attention());
 }
 
 // ---- Full deletion of snapshots and game backups -----------------------------------------
 
 #[test]
-fn deleting_a_snapshot_purges_it_from_history_without_touching_live_saves_or_other_games() {
+fn deleting_a_snapshot_purges_it_from_history_without_touching_live_saves_or_other_games()
+ {
     let tmp = TempDir::new().unwrap();
     let mut cfg = machine(tmp.path(), "solo", None);
     let a_dir = tmp.path().join("saves_a");
@@ -1784,10 +2692,38 @@ fn deleting_a_snapshot_purges_it_from_history_without_touching_live_saves_or_oth
     cfg.games.push(game("Beta", b_dir.clone()));
     let id_a = GameId::new("steam:alpha");
 
-    snapshot(&mut cfg, "steam:alpha", &a_file, "a v1", Some("Start"), RemoteMode::LocalOnly);
-    snapshot(&mut cfg, "steam:alpha", &a_file, "a v2 secret", Some("Middle"), RemoteMode::LocalOnly);
-    snapshot(&mut cfg, "steam:beta", &b_file, "b v1", Some("BetaKeep"), RemoteMode::LocalOnly);
-    snapshot(&mut cfg, "steam:alpha", &a_file, "a v3", Some("End"), RemoteMode::LocalOnly);
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_file,
+        "a v1",
+        Some("Start"),
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_file,
+        "a v2 secret",
+        Some("Middle"),
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:beta",
+        &b_file,
+        "b v1",
+        Some("BetaKeep"),
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_file,
+        "a v3",
+        Some("End"),
+        RemoteMode::LocalOnly,
+    );
 
     let snaps = list_snapshots(&cfg, &id_a, "", 50).unwrap();
     assert_eq!(snaps.len(), 3);
@@ -1899,15 +2835,50 @@ fn deleting_a_snapshot_syncs_cleanly_to_another_pc() {
     laptop.games.push(game("Alpha", lap_a.clone()));
     laptop.games.push(game("Beta", lap_b.clone()));
 
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "a1", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "a2 delete me", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:alpha", &desk_a.join("s.sav"), "a3", None, RemoteMode::PushAndPull);
-    snapshot(&mut desk, "steam:beta", &desk_b.join("s.sav"), "b1", None, RemoteMode::PushAndPull);
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "a1",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "a2 delete me",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:alpha",
+        &desk_a.join("s.sav"),
+        "a3",
+        None,
+        RemoteMode::PushAndPull,
+    );
+    snapshot(
+        &mut desk,
+        "steam:beta",
+        &desk_b.join("s.sav"),
+        "b1",
+        None,
+        RemoteMode::PushAndPull,
+    );
     sync(&mut laptop, "steam:alpha");
     sync(&mut laptop, "steam:beta");
 
     // Laptop makes offline progress on Beta while Desk deletes the middle snapshot of Alpha.
-    snapshot(&mut laptop, "steam:beta", &lap_b.join("s.sav"), "b2 from laptop", None, RemoteMode::LocalOnly);
+    snapshot(
+        &mut laptop,
+        "steam:beta",
+        &lap_b.join("s.sav"),
+        "b2 from laptop",
+        None,
+        RemoteMode::LocalOnly,
+    );
     let mid = list_snapshots(&desk, &GameId::new("steam:alpha"), "", 50).unwrap()[1]
         .commit_hash
         .clone();
@@ -1934,11 +2905,18 @@ fn deleting_a_snapshot_syncs_cleanly_to_another_pc() {
     assert!(lap_sync.pushed_to_remote, "{:?}", lap_sync.push_error);
     assert_eq!(read(&lap_a.join("s.sav")), "a3");
     assert_eq!(read(&lap_b.join("s.sav")), "b2 from laptop");
-    assert!(!git_in(&laptop.local_repo_path, &["cat-file", "-e", &format!("{mid}^{{commit}}")]).0);
+    assert!(
+        !git_in(
+            &laptop.local_repo_path,
+            &["cat-file", "-e", &format!("{mid}^{{commit}}")]
+        )
+        .0
+    );
 }
 
 #[test]
-fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_live_saves() {
+fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_live_saves()
+ {
     use save_game_manager::sync_engine::{GameTracking, purge_game_backups};
 
     let tmp = TempDir::new().unwrap();
@@ -1951,17 +2929,51 @@ fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_
     cfg.games.push(game("Beta", b_dir.clone()));
     let id_a = GameId::new("steam:alpha");
 
-    snapshot(&mut cfg, "steam:alpha", &a_dir.join("slot.sav"), "alpha v1", Some("L1"), RemoteMode::LocalOnly);
-    snapshot(&mut cfg, "steam:alpha", &a_dir.join("slot.sav"), "alpha v2", Some("L2"), RemoteMode::LocalOnly);
-    snapshot(&mut cfg, "steam:beta", &b_dir.join("slot.sav"), "beta v1", Some("BK"), RemoteMode::LocalOnly);
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_dir.join("slot.sav"),
+        "alpha v1",
+        Some("L1"),
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_dir.join("slot.sav"),
+        "alpha v2",
+        Some("L2"),
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:beta",
+        &b_dir.join("slot.sav"),
+        "beta v1",
+        Some("BK"),
+        RemoteMode::LocalOnly,
+    );
 
     // Create a profile, a safety backup zip, and a finished trial for Alpha.
     create_profile(&mut cfg, &id_a, "Alt", "", ProfileStart::CopyOfCurrent).unwrap();
-    let oldest = list_snapshots(&cfg, &id_a, "", 50).unwrap().last().unwrap().commit_hash.clone();
-    rollback_game_to_commit(&mut cfg, &id_a, &Revision::new(&oldest), RemoteMode::LocalOnly).unwrap();
+    let oldest = list_snapshots(&cfg, &id_a, "", 50)
+        .unwrap()
+        .last()
+        .unwrap()
+        .commit_hash
+        .clone();
+    rollback_game_to_commit(
+        &mut cfg,
+        &id_a,
+        &Revision::new(&oldest),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(!list_safety_backups(&cfg, &cfg.games[0]).is_empty());
 
-    let trial_snap = list_snapshots(&cfg, &id_a, "", 50).unwrap()[0].commit_hash.clone();
+    let trial_snap = list_snapshots(&cfg, &id_a, "", 50).unwrap()[0]
+        .commit_hash
+        .clone();
     save_game_manager::trial::start_trial(
         &mut cfg,
         &id_a,
@@ -1978,7 +2990,7 @@ fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_
         &mut cfg,
         &id_a,
         save_game_manager::trial::TrialEnd::Revert,
-        true,
+        save_game_manager::trial::RunningGuard::IgnoreRunning,
         RemoteMode::LocalOnly,
     )
     .unwrap();
@@ -1998,7 +3010,13 @@ fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_
 
     // 1. Purge keeping the game tracked: all backups erased, live saves preserved, can re-backup.
     write(&a_dir.join("slot.sav"), "live progress kept");
-    let outcome = purge_game_backups(&mut cfg, &id_a, GameTracking::KeepTracked, RemoteMode::LocalOnly).unwrap();
+    let outcome = purge_game_backups(
+        &mut cfg,
+        &id_a,
+        GameTracking::KeepTracked,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(outcome.purged_from_git);
     assert!(outcome.safety_backups_deleted >= 1);
     assert_eq!(outcome.trials_deleted, 1);
@@ -2013,10 +3031,21 @@ fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_
 
     // A fresh snapshot works afterwards; Beta remained untouched throughout.
     assert_eq!(sync(&mut cfg, "steam:alpha").uploaded, vec!["steam:alpha"]);
-    assert_eq!(list_snapshots(&cfg, &GameId::new("steam:beta"), "", 50).unwrap().len(), 1);
+    assert_eq!(
+        list_snapshots(&cfg, &GameId::new("steam:beta"), "", 50)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 2. Purge and remove game completely.
-    let removed = purge_game_backups(&mut cfg, &id_a, GameTracking::RemoveGame, RemoteMode::LocalOnly).unwrap();
+    let removed = purge_game_backups(
+        &mut cfg,
+        &id_a,
+        GameTracking::RemoveGame,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(removed.removed_from_config);
     assert!(!cfg.games.iter().any(|g| g.id == id_a));
     assert!(cfg.ignored_game_ids.contains(&id_a));
@@ -2060,12 +3089,178 @@ fn purging_a_game_backup_syncs_to_cloud_and_pauses_other_pc() {
         .args(["log", "--all", "--format=%H", "--", "steam/gone"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&remote_gone.stdout).trim().is_empty());
+    assert!(
+        String::from_utf8_lossy(&remote_gone.stdout)
+            .trim()
+            .is_empty()
+    );
 
     // Machine B syncs: adopts purged history, pauses game, preserves live save on disk.
     let sync_b = sync(&mut b, "steam:gone");
     assert!(sync_b.downloaded.is_empty() && sync_b.uploaded.is_empty());
     assert_eq!(read(&b_dir.join("s.sav")), "data");
     assert!(!b.games[0].enabled);
-    assert!(!git_in(&b.local_repo_path, &["cat-file", "-e", &format!("{old_commit}^{{commit}}")]).0);
+    assert!(
+        !git_in(
+            &b.local_repo_path,
+            &["cat-file", "-e", &format!("{old_commit}^{{commit}}")]
+        )
+        .0
+    );
+}
+
+#[test]
+fn storage_stats_report_snapshots_and_safety_backups_per_game() {
+    use save_game_manager::sync_engine::{
+        GameTracking, compute_game_storage_stats, purge_game_backups,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let a_dir = tmp.path().join("alpha");
+    let b_dir = tmp.path().join("beta");
+    cfg.games.push(game("Alpha", a_dir.clone()));
+    cfg.games.push(game("Beta", b_dir.clone()));
+    let id_a = GameId::new("steam:alpha");
+    let id_b = GameId::new("steam:beta");
+
+    let initial = compute_game_storage_stats(&cfg);
+    assert_eq!(initial[&id_a].vault_bytes(), 0);
+    assert_eq!(initial[&id_b].vault_bytes(), 0);
+
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_dir.join("slot.sav"),
+        "alpha snapshot one content",
+        None,
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:alpha",
+        &a_dir.join("slot.sav"),
+        "alpha snapshot two with different content",
+        None,
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:beta",
+        &b_dir.join("slot.sav"),
+        "beta snapshot one",
+        None,
+        RemoteMode::LocalOnly,
+    );
+
+    let after_sync = compute_game_storage_stats(&cfg);
+    assert_eq!(after_sync[&id_a].snapshot_count, 2);
+    assert!(after_sync[&id_a].snapshot_bytes > 0);
+    assert_eq!(after_sync[&id_a].safety_count, 0);
+    assert_eq!(after_sync[&id_b].snapshot_count, 1);
+    assert!(after_sync[&id_b].snapshot_bytes > 0);
+
+    // Rollback Alpha creates a safety backup zip only for Alpha.
+    let oldest = list_snapshots(&cfg, &id_a, "", 50)
+        .unwrap()
+        .last()
+        .unwrap()
+        .commit_hash
+        .clone();
+    rollback_game_to_commit(
+        &mut cfg,
+        &id_a,
+        &Revision::new(oldest),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+
+    let after_rollback = compute_game_storage_stats(&cfg);
+    assert_eq!(after_rollback[&id_a].safety_count, 1);
+    assert!(after_rollback[&id_a].safety_bytes > 0);
+    assert_eq!(
+        after_rollback[&id_a].vault_bytes(),
+        after_rollback[&id_a].snapshot_bytes + after_rollback[&id_a].safety_bytes
+    );
+    assert_eq!(after_rollback[&id_b].safety_count, 0);
+
+    // Purging Alpha resets only Alpha's stats back to zero.
+    purge_game_backups(
+        &mut cfg,
+        &id_a,
+        GameTracking::KeepTracked,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    let after_purge = compute_game_storage_stats(&cfg);
+    assert_eq!(after_purge[&id_a].snapshot_count, 0);
+    assert_eq!(after_purge[&id_a].snapshot_bytes, 0);
+    assert_eq!(after_purge[&id_a].safety_count, 0);
+    assert_eq!(after_purge[&id_a].safety_bytes, 0);
+    assert_eq!(after_purge[&id_b].snapshot_count, 1);
+    assert!(after_purge[&id_b].snapshot_bytes > 0);
+}
+
+#[test]
+fn snapshot_sizes_track_each_commit_and_isolate_profiles() {
+    use save_game_manager::sync_engine::compute_snapshot_sizes;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let save_dir = tmp.path().join("saves");
+    cfg.games.push(game("Chronicle", save_dir.clone()));
+    let id = GameId::new("steam:chronicle");
+
+    let first_bytes = "short save";
+    let second_bytes = "much longer save payload for second commit";
+    snapshot(
+        &mut cfg,
+        "steam:chronicle",
+        &save_dir.join("slot.sav"),
+        first_bytes,
+        None,
+        RemoteMode::LocalOnly,
+    );
+    snapshot(
+        &mut cfg,
+        "steam:chronicle",
+        &save_dir.join("slot.sav"),
+        second_bytes,
+        None,
+        RemoteMode::LocalOnly,
+    );
+
+    let default_snaps = list_snapshots(&cfg, &id, "", 50).unwrap();
+    assert_eq!(default_snaps.len(), 2);
+    let default_sizes = compute_snapshot_sizes(&cfg, &id, "", &default_snaps);
+    assert_eq!(
+        default_sizes.get(&default_snaps[0].commit_hash).copied(),
+        Some(second_bytes.len() as u64)
+    );
+    assert_eq!(
+        default_sizes.get(&default_snaps[1].commit_hash).copied(),
+        Some(first_bytes.len() as u64)
+    );
+
+    // Creating a named profile with its own save size must not leak into default profile sizes.
+    create_profile(&mut cfg, &id, "Challenge", "", ProfileStart::Empty).unwrap();
+    switch_profile(&mut cfg, &id, "challenge", RemoteMode::LocalOnly).unwrap();
+    let prof_bytes = "tiny";
+    snapshot(
+        &mut cfg,
+        "steam:chronicle",
+        &save_dir.join("slot.sav"),
+        prof_bytes,
+        None,
+        RemoteMode::LocalOnly,
+    );
+    let prof_snaps = list_snapshots(&cfg, &id, "challenge", 50).unwrap();
+    assert!(!prof_snaps.is_empty());
+    let prof_sizes = compute_snapshot_sizes(&cfg, &id, "challenge", &prof_snaps);
+    assert_eq!(
+        prof_sizes.get(&prof_snaps[0].commit_hash).copied(),
+        Some(prof_bytes.len() as u64)
+    );
+    let rechecked_default = compute_snapshot_sizes(&cfg, &id, "", &default_snaps);
+    assert_eq!(rechecked_default, default_sizes);
 }

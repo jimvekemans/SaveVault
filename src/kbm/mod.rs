@@ -103,9 +103,13 @@ mod tests {
 
     #[test]
     fn aim_preset_resolution_avoids_false_substring_matches() {
-        assert_eq!(resolve_aim_overhaul_preset("Black (Europe)", None).id, "black_ps2");
         assert_eq!(
-            resolve_aim_overhaul_preset("Tom Clancy's Splinter Cell: Blacklist", None).id,
+            resolve_aim_overhaul_preset("Black (Europe)", None).id,
+            "black_ps2"
+        );
+        assert_eq!(
+            resolve_aim_overhaul_preset("Tom Clancy's Splinter Cell: Blacklist", None)
+                .id,
             "console_fps_default"
         );
         assert_eq!(
@@ -117,7 +121,8 @@ mod tests {
             "console_fps_default"
         );
         assert_eq!(
-            resolve_aim_overhaul_preset("Friends: The One with All the Trivia", None).id,
+            resolve_aim_overhaul_preset("Friends: The One with All the Trivia", None)
+                .id,
             "console_fps_default"
         );
         assert_eq!(
@@ -160,7 +165,10 @@ mod tests {
             for _ in 0..20 {
                 st.compute_right_stick(20.0, 5.0);
             }
-            assert!(!st.is_at_rest(), "moving mapper must keep ticking (overhaul={overhaul})");
+            assert!(
+                !st.is_at_rest(),
+                "moving mapper must keep ticking (overhaul={overhaul})"
+            );
 
             // Feeding zeros must settle within a bounded time, after which more zero ticks
             // change nothing: that is what lets the bridge sleep while the mouse is still.
@@ -172,7 +180,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(settled_after.is_some(), "never came to rest (overhaul={overhaul})");
+            assert!(
+                settled_after.is_some(),
+                "never came to rest (overhaul={overhaul})"
+            );
             assert_eq!(st.compute_right_stick(0.0, 0.0), (0, 0));
             assert!(st.is_at_rest());
         }
@@ -300,7 +311,8 @@ mod tests {
             aiming_preset_id: Some("black_ps2".to_string()),
             ..Default::default()
         };
-        let mut overhaul = MouseLookState::from_profile_for_game(&base, "Black (Europe)");
+        let mut overhaul =
+            MouseLookState::from_profile_for_game(&base, "Black (Europe)");
         assert_eq!(overhaul.preset.id, "black_ps2");
         let (rx_on, _) = overhaul.compute_right_stick(10.0, 0.0);
 
@@ -335,7 +347,8 @@ mod tests {
             if mag <= preset.internal_deadzone_x {
                 0.0
             } else {
-                let n = (mag - preset.internal_deadzone_x) / (1.0 - preset.internal_deadzone_x);
+                let n = (mag - preset.internal_deadzone_x)
+                    / (1.0 - preset.internal_deadzone_x);
                 u_filt.signum() * n.powf(preset.response_exponent)
             }
         };
@@ -356,14 +369,17 @@ mod tests {
         let mut fast_sum = 0.0;
 
         for _ in 0..50 {
-            med_sum += simulated_turn(&mut med_filt, med.compute_right_stick(16.0, 0.0).0);
+            med_sum +=
+                simulated_turn(&mut med_filt, med.compute_right_stick(16.0, 0.0).0);
         }
         for _ in 0..60 {
-            med_sum += simulated_turn(&mut med_filt, med.compute_right_stick(0.0, 0.0).0);
+            med_sum +=
+                simulated_turn(&mut med_filt, med.compute_right_stick(0.0, 0.0).0);
         }
 
         for _ in 0..10 {
-            fast_sum += simulated_turn(&mut fast_filt, fast.compute_right_stick(80.0, 0.0).0);
+            fast_sum +=
+                simulated_turn(&mut fast_filt, fast.compute_right_stick(80.0, 0.0).0);
         }
         for _ in 0..120 {
             let rx = fast.compute_right_stick(0.0, 0.0).0;

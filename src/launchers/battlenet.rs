@@ -1,6 +1,9 @@
 //! Battle.net: installed games are listed in `ProgramData\Battle.net\Agent\product.db`.
 
-use super::{LauncherInstall, WindowsDrive, drive_of, locate_install_dir, standardize_unique_folders};
+use super::{
+    LauncherInstall, WindowsDrive, drive_of, locate_install_dir,
+    standardize_unique_folders,
+};
 use crate::models::{GameEntry, Provider};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,15 +12,23 @@ const DATA_FOLDER: &str = "ProgramData/Battle.net";
 /// The Battle.net app installs itself like a game; it is not one.
 const LAUNCHER_FOLDER: &str = "Battle.net";
 
-pub fn gather_battlenet_games(drives: &[WindowsDrive], extra_folders: &[PathBuf]) -> Vec<GameEntry> {
+pub fn gather_battlenet_games(
+    drives: &[WindowsDrive],
+    extra_folders: &[PathBuf],
+) -> Vec<GameEntry> {
     let on_drives = drives.iter().map(|drive| drive.drive_c.join(DATA_FOLDER));
-    let data_folders = standardize_unique_folders(on_drives.chain(extra_folders.iter().cloned()));
+    let data_folders =
+        standardize_unique_folders(on_drives.chain(extra_folders.iter().cloned()));
     data_folders
         .iter()
         .flat_map(|data_folder| gather_installed_folders(data_folder))
         .filter(|folder| !folder.ends_with(LAUNCHER_FOLDER))
         .map(|folder| {
-            let title = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            let title = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
             LauncherInstall::new(Provider::BattleNet, title, folder)
         })
         .map(LauncherInstall::into_game_entry)
@@ -58,7 +69,9 @@ pub fn gather_install_paths_from_product_db(product_db: &[u8]) -> Vec<String> {
         let Ok(text) = std::str::from_utf8(run) else {
             continue;
         };
-        if let Some(path) = path_within(text).filter(|p| !paths.iter().any(|seen| seen == p)) {
+        if let Some(path) =
+            path_within(text).filter(|p| !paths.iter().any(|seen| seen == p))
+        {
             paths.push(path.to_string());
         }
     }
@@ -69,11 +82,16 @@ pub fn gather_install_paths_from_product_db(product_db: &[u8]) -> Vec<String> {
 fn path_within(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let windows_start = (0..bytes.len().saturating_sub(2)).find(|&i| {
-        bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' && matches!(bytes[i + 2], b'/' | b'\\')
+        bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'/' | b'\\')
     });
     match windows_start {
         Some(start) => Some(&text[start..]),
-        None => text.find('/').map(|start| &text[start..]).filter(|p| p.len() > 1),
+        None => text
+            .find('/')
+            .map(|start| &text[start..])
+            .filter(|p| p.len() > 1),
     }
 }
 
@@ -95,7 +113,12 @@ mod tests {
     /// `ProductInstall { uid, product_code, settings { install_path, play_region } }`.
     fn product_install(code: &str, install_path: &str) -> Vec<u8> {
         let settings = [field(1, install_path.as_bytes()), field(2, b"eu")].concat();
-        let install = [field(1, code.as_bytes()), field(2, code.as_bytes()), field(3, &settings)].concat();
+        let install = [
+            field(1, code.as_bytes()),
+            field(2, code.as_bytes()),
+            field(3, &settings),
+        ]
+        .concat();
         field(1, &install)
     }
 
@@ -107,7 +130,10 @@ mod tests {
     fn write_product_db(drive: &WindowsDrive, entries: &[(&str, &str)]) {
         let agent = drive.drive_c.join("ProgramData/Battle.net/Agent");
         fs::create_dir_all(&agent).unwrap();
-        let bytes: Vec<u8> = entries.iter().flat_map(|(code, path)| product_install(code, path)).collect();
+        let bytes: Vec<u8> = entries
+            .iter()
+            .flat_map(|(code, path)| product_install(code, path))
+            .collect();
         fs::write(agent.join("product.db"), bytes).unwrap();
     }
 
@@ -127,7 +153,10 @@ mod tests {
         .concat();
         assert_eq!(
             gather_install_paths_from_product_db(&bytes),
-            vec!["C:/Program Files (x86)/Diablo IV".to_string(), r"D:\Games\Overwatch".to_string()]
+            vec![
+                "C:/Program Files (x86)/Diablo IV".to_string(),
+                r"D:\Games\Overwatch".to_string()
+            ]
         );
     }
 
@@ -156,7 +185,11 @@ mod tests {
 
         let games = gather_battlenet_games(std::slice::from_ref(&drive), &[]);
 
-        assert_eq!(games.len(), 1, "the Battle.net app itself is not a game: {games:?}");
+        assert_eq!(
+            games.len(),
+            1,
+            "the Battle.net app itself is not a game: {games:?}"
+        );
         assert_eq!(games[0].id, "battlenet:diablo_iv");
         assert_eq!(games[0].provider, Provider::BattleNet);
         assert_eq!(games[0].prefix_dir, drive.wine_prefix);
@@ -178,7 +211,11 @@ mod tests {
         installed(&game);
         let data = tmp.path().join("Battle.net");
         fs::create_dir_all(data.join("Agent")).unwrap();
-        fs::write(data.join("Agent/product.db"), product_install("s2", game.to_str().unwrap())).unwrap();
+        fs::write(
+            data.join("Agent/product.db"),
+            product_install("s2", game.to_str().unwrap()),
+        )
+        .unwrap();
 
         let games = gather_battlenet_games(&[], &[data]);
 

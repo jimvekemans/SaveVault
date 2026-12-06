@@ -6,19 +6,30 @@ use crate::providers::has_any_game_like_content;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const LIBRARY_FOLDERS: [&str; 2] = ["Program Files/Rockstar Games", "Program Files (x86)/Rockstar Games"];
+const LIBRARY_FOLDERS: [&str; 2] = [
+    "Program Files/Rockstar Games",
+    "Program Files (x86)/Rockstar Games",
+];
 /// Folders the launcher itself puts next to the games.
 const NOT_GAMES: [&str; 3] = ["Launcher", "Social Club", "Rockstar Games Launcher"];
 
-pub fn gather_rockstar_games(drives: &[WindowsDrive], extra_folders: &[PathBuf]) -> Vec<GameEntry> {
-    let on_drives = drives
-        .iter()
-        .flat_map(|drive| LIBRARY_FOLDERS.iter().map(|folder| drive.drive_c.join(folder)));
-    let libraries = standardize_unique_folders(on_drives.chain(extra_folders.iter().cloned()));
+pub fn gather_rockstar_games(
+    drives: &[WindowsDrive],
+    extra_folders: &[PathBuf],
+) -> Vec<GameEntry> {
+    let on_drives = drives.iter().flat_map(|drive| {
+        LIBRARY_FOLDERS
+            .iter()
+            .map(|folder| drive.drive_c.join(folder))
+    });
+    let libraries =
+        standardize_unique_folders(on_drives.chain(extra_folders.iter().cloned()));
     libraries
         .iter()
         .flat_map(|library| gather_game_folders(library))
-        .map(|folder| LauncherInstall::new(Provider::Rockstar, folder_title(&folder), folder))
+        .map(|folder| {
+            LauncherInstall::new(Provider::Rockstar, folder_title(&folder), folder)
+        })
         .map(LauncherInstall::into_game_entry)
         .collect()
 }
@@ -38,7 +49,11 @@ fn gather_game_folders(library: &Path) -> Vec<PathBuf> {
 }
 
 fn folder_title(folder: &Path) -> String {
-    folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()
+    folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -72,10 +87,19 @@ mod tests {
         let games = gather_rockstar_games(std::slice::from_ref(&drive), &[]);
 
         let ids: Vec<&GameId> = games.iter().map(|g| &g.id).collect();
-        assert_eq!(ids, vec!["rockstar:grand_theft_auto_v", "rockstar:red_dead_redemption_2"]);
+        assert_eq!(
+            ids,
+            vec![
+                "rockstar:grand_theft_auto_v",
+                "rockstar:red_dead_redemption_2"
+            ]
+        );
         assert!(games.iter().all(|g| g.provider == Provider::Rockstar));
         assert_eq!(games[0].prefix_dir, drive.wine_prefix);
-        assert_eq!(games[0].install_dir.as_deref(), Some(library.join("Grand Theft Auto V").as_path()));
+        assert_eq!(
+            games[0].install_dir.as_deref(),
+            Some(library.join("Grand Theft Auto V").as_path())
+        );
     }
 
     #[test]

@@ -60,7 +60,7 @@ fn counts_text(added: u32, changed: u32, removed: u32) -> String {
     }
 }
 
-impl SaveGameManagerApp {
+impl SaveVaultApp {
     // ---- Starting -----------------------------------------------------------------------
 
     pub(super) fn open_trial_dialog(&mut self, game_id: GameId, commit: CommitInfo) {
@@ -97,7 +97,11 @@ impl SaveGameManagerApp {
         });
     }
 
-    pub(super) fn render_trial_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+    pub(super) fn render_trial_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &JizihubPalette,
+    ) {
         let Some(dialog) = self.trial_dialog.as_mut() else {
             return;
         };
@@ -202,7 +206,12 @@ impl SaveGameManagerApp {
     // ---- Ending -------------------------------------------------------------------------
 
     /// Reverts or keeps the trial of `game_id`. `force` allows it while the game is running.
-    pub(super) fn begin_end_trial(&mut self, game_id: GameId, end: TrialEnd, force: bool) {
+    pub(super) fn begin_end_trial(
+        &mut self,
+        game_id: GameId,
+        end: TrialEnd,
+        force: bool,
+    ) {
         if !force && self.running.contains(&game_id) {
             self.set_status("Close the game first.", true);
             return;
@@ -213,7 +222,13 @@ impl SaveGameManagerApp {
             TrialEnd::Keep => "Keeping the trial's saves",
         };
         self.run_job(title, move |cfg, _| {
-            let report = trial::end_trial(cfg, &game_id, end, true, remote)?;
+            let report = trial::end_trial(
+                cfg,
+                &game_id,
+                end,
+                trial::RunningGuard::IgnoreRunning,
+                remote,
+            )?;
             let mut message = match end {
                 TrialEnd::Revert => format!("Reverted: your saves from before the trial are back ({} file(s)).", report.files),
                 TrialEnd::Keep => "Kept the saves from the trial; they are now backed up as a new snapshot.".to_string(),
@@ -234,7 +249,13 @@ impl SaveGameManagerApp {
                 return Ok(JobOutput::ok(""));
             };
             if session.revert == TrialRevert::WhenGameCloses || session.deferred {
-                let report = trial::end_trial(cfg, &game_id, TrialEnd::Revert, true, remote)?;
+                let report = trial::end_trial(
+                    cfg,
+                    &game_id,
+                    TrialEnd::Revert,
+                    trial::RunningGuard::IgnoreRunning,
+                    remote,
+                )?;
                 Ok(JobOutput::with(
                     format!("The game closed: your saves from before the trial are back ({} file(s)).", report.files),
                     JobPayload::Refresh,
@@ -250,11 +271,15 @@ impl SaveGameManagerApp {
 
     /// At startup: finish trials that should already be over.
     pub(super) fn begin_settle_trials(&mut self) {
-        let include_app_mode = self.owns_background();
+        let scope = if self.owns_background() {
+            trial::SettleScope::IncludeAppClose
+        } else {
+            trial::SettleScope::GameCloseOnly
+        };
         self.run_job("Finishing temporary trials", move |cfg, jc| {
             let mut reverted = 0usize;
             let mut errors = Vec::new();
-            for (id, result) in trial::settle_on_startup(cfg, &jc.running, include_app_mode) {
+            for (id, result) in trial::settle_on_startup(cfg, &jc.running, scope) {
                 match result {
                     Ok(_) => {
                         reverted += 1;
@@ -279,7 +304,12 @@ impl SaveGameManagerApp {
 
     pub(super) fn mark_trial_game_ran(&mut self, game_id: &GameId) {
         let mut changed = false;
-        if let Some(t) = self.config.games.iter_mut().find(|g| g.id == *game_id).and_then(|g| g.trial.as_mut())
+        if let Some(t) = self
+            .config
+            .games
+            .iter_mut()
+            .find(|g| g.id == *game_id)
+            .and_then(|g| g.trial.as_mut())
             && !t.game_ran
         {
             t.game_ran = true;
@@ -304,7 +334,12 @@ impl SaveGameManagerApp {
         });
     }
 
-    pub(super) fn begin_trial_as_profile(&mut self, game_id: GameId, trial_id: String, n: u32) {
+    pub(super) fn begin_trial_as_profile(
+        &mut self,
+        game_id: GameId,
+        trial_id: String,
+        n: u32,
+    ) {
         if self.running.contains(&game_id) {
             self.set_status("Close the game first.", true);
             return;
@@ -320,20 +355,39 @@ impl SaveGameManagerApp {
         });
     }
 
-    pub(super) fn delete_finished_trial_now(&mut self, game_id: &GameId, trial_id: &str) {
+    pub(super) fn delete_finished_trial_now(
+        &mut self,
+        game_id: &GameId,
+        trial_id: &str,
+    ) {
         match trial::delete_finished_trial(&mut self.config, game_id, trial_id) {
             Ok(()) => {
                 self.persist_config();
-                if self.trial_view.as_ref().is_some_and(|v| v.trial_id == trial_id) {
+                if self
+                    .trial_view
+                    .as_ref()
+                    .is_some_and(|v| v.trial_id == trial_id)
+                {
                     self.trial_view = None;
                 }
             }
-            Err(err) => self.set_status(format!("Could not delete the trial: {err:#}"), true),
+            Err(err) => {
+                self.set_status(format!("Could not delete the trial: {err:#}"), true)
+            }
         }
     }
 
-    pub(super) fn toggle_trial_view(&mut self, game: &GameEntry, trial_id: String, n: u32) {
-        if self.trial_view.as_ref().is_some_and(|v| v.trial_id == trial_id && v.n == n) {
+    pub(super) fn toggle_trial_view(
+        &mut self,
+        game: &GameEntry,
+        trial_id: String,
+        n: u32,
+    ) {
+        if self
+            .trial_view
+            .as_ref()
+            .is_some_and(|v| v.trial_id == trial_id && v.n == n)
+        {
             self.trial_view = None;
             return;
         }
@@ -351,7 +405,11 @@ impl SaveGameManagerApp {
         self.config
             .games
             .iter()
-            .filter(|g| g.trial.as_ref().is_some_and(|t| t.revert == TrialRevert::WhenAppCloses && !t.deferred))
+            .filter(|g| {
+                g.trial.as_ref().is_some_and(|t| {
+                    t.revert == TrialRevert::WhenAppCloses && !t.deferred
+                })
+            })
             .map(|g| g.id.clone())
             .collect()
     }
@@ -361,9 +419,18 @@ impl SaveGameManagerApp {
         self.close.revert_started = true;
         if !self.run_job("Reverting temporary save", move |cfg, _| {
             for id in &ids {
-                trial::end_trial(cfg, id, TrialEnd::Revert, true, remote)?;
+                trial::end_trial(
+                    cfg,
+                    id,
+                    TrialEnd::Revert,
+                    trial::RunningGuard::IgnoreRunning,
+                    remote,
+                )?;
             }
-            Ok(JobOutput::with("Reverted the temporary save.", JobPayload::Refresh))
+            Ok(JobOutput::with(
+                "Reverted the temporary save.",
+                JobPayload::Refresh,
+            ))
         }) {
             self.close = CloseState::default();
         }
@@ -372,7 +439,10 @@ impl SaveGameManagerApp {
     /// Holds back closing the window until "revert when SaveVault closes" trials are reverted.
     /// Called every tick, also while the window is hidden.
     pub(super) fn service_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.close.confirmed && !self.close.closing {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.close.confirmed
+            && !self.close.closing
+        {
             if self.app_mode_trials().is_empty() {
                 return;
             }
@@ -392,7 +462,11 @@ impl SaveGameManagerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let running: Vec<GameId> = remaining.iter().filter(|id| self.running.contains(*id)).cloned().collect();
+        let running: Vec<GameId> = remaining
+            .iter()
+            .filter(|id| self.running.contains(*id))
+            .cloned()
+            .collect();
         if !running.is_empty() {
             self.close.prompt = Some(running);
             return;
@@ -410,7 +484,11 @@ impl SaveGameManagerApp {
         ctx.request_repaint();
     }
 
-    pub(super) fn render_close_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+    pub(super) fn render_close_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &JizihubPalette,
+    ) {
         if !self.close.closing {
             return;
         }
@@ -429,7 +507,13 @@ impl SaveGameManagerApp {
         };
         let names: Vec<String> = ids
             .iter()
-            .filter_map(|id| self.config.games.iter().find(|g| g.id == *id).map(|g| g.name.clone()))
+            .filter_map(|id| {
+                self.config
+                    .games
+                    .iter()
+                    .find(|g| g.id == *id)
+                    .map(|g| g.name.clone())
+            })
             .collect();
         let mut choice: Option<u8> = None;
         egui::Window::new("A game is still running")
@@ -472,7 +556,13 @@ impl SaveGameManagerApp {
             }
             Some(1) => {
                 for id in &ids {
-                    if let Some(t) = self.config.games.iter_mut().find(|g| g.id == *id).and_then(|g| g.trial.as_mut()) {
+                    if let Some(t) = self
+                        .config
+                        .games
+                        .iter_mut()
+                        .find(|g| g.id == *id)
+                        .and_then(|g| g.trial.as_mut())
+                    {
                         t.deferred = true;
                     }
                 }
@@ -587,7 +677,11 @@ impl SaveGameManagerApp {
     ) {
         let has_files = trial::checkpoint_has_files(&self.config, game, trial_id, cp.n);
         let busy = self.busy;
-        let can_apply = finished && has_files && !busy && !self.running.contains(&game.id) && game.trial.is_none();
+        let can_apply = finished
+            && has_files
+            && !busy
+            && !self.running.contains(&game.id)
+            && game.trial.is_none();
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
@@ -619,7 +713,11 @@ impl SaveGameManagerApp {
                 }
             }
         });
-        if let Some(view) = self.trial_view.as_ref().filter(|v| v.trial_id == trial_id && v.n == cp.n && v.game_id == game.id) {
+        if let Some(view) = self
+            .trial_view
+            .as_ref()
+            .filter(|v| v.trial_id == trial_id && v.n == cp.n && v.game_id == game.id)
+        {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(8, 2))
                 .show(ui, |ui| {
@@ -634,14 +732,22 @@ impl SaveGameManagerApp {
                                     ChangeKind::Removed => pal.warn_fg,
                                 };
                                 ui.label(
-                                    egui::RichText::new(format!("{} {}   {}", kind_marker(c.kind), c.path, size_text(c)))
-                                        .monospace()
-                                        .small()
-                                        .color(color),
+                                    egui::RichText::new(format!(
+                                        "{} {}   {}",
+                                        kind_marker(c.kind),
+                                        c.path,
+                                        size_text(c)
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(color),
                                 );
                             }
                             if view.changes.len() > 200 {
-                                ui.small(format!("... and {} more", view.changes.len() - 200));
+                                ui.small(format!(
+                                    "... and {} more",
+                                    view.changes.len() - 200
+                                ));
                             }
                         });
                 });
@@ -672,13 +778,25 @@ impl SaveGameManagerApp {
             glass_frame_2(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(t.started_at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string());
+                    ui.strong(
+                        t.started_at
+                            .with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string(),
+                    );
                     render_badge(ui, pal, &t.outcome, BadgeStyle::Subtle);
-                    if ui.small_button("Delete").on_hover_text("Delete this record and its copies").clicked() {
+                    if ui
+                        .small_button("Delete")
+                        .on_hover_text("Delete this record and its copies")
+                        .clicked()
+                    {
                         actions.push(GameAction::TrialDelete(t.id.clone()));
                     }
                 });
-                ui.small(egui::RichText::new(format!("Used: {}", t.source_label)).color(pal.text_3));
+                ui.small(
+                    egui::RichText::new(format!("Used: {}", t.source_label))
+                        .color(pal.text_3),
+                );
                 for cp in &t.checkpoints {
                     self.render_checkpoint_row(ui, pal, game, &t.id, cp, true, actions);
                 }

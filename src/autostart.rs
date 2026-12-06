@@ -1,6 +1,6 @@
+use crate::files::{FileAccess, write_file_atomically};
 use crate::logo::{SVG_LOGO, build_app_icon_png};
 use crate::models::Platform;
-use crate::files::{FileAccess, write_file_atomically};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,17 +106,22 @@ pub fn configure_autostart_at(
         }
     };
 
-    fs::write(target_path, contents)
-        .with_context(|| format!("Failed to write startup entry {}", target_path.display()))?;
+    fs::write(target_path, contents).with_context(|| {
+        format!("Failed to write startup entry {}", target_path.display())
+    })?;
     Ok(())
 }
 
 fn resolve_launch_exe() -> Result<PathBuf> {
     // Inside an AppImage the running binary lives in a temporary mount that disappears on exit;
     // the AppImage file itself is what has to be launched.
-    match std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+    match std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
         Some(appimage) => Ok(appimage),
-        None => std::env::current_exe().context("Could not determine current executable path"),
+        None => std::env::current_exe()
+            .context("Could not determine current executable path"),
     }
 }
 
@@ -145,8 +150,13 @@ const MENU_ICON_FILES: [&str; 3] = [
 
 pub fn app_menu_entry() -> MenuEntry {
     let installed = Platform::current() == Platform::Linux
-        && dirs::data_local_dir().is_some_and(|data| data.join(MENU_ENTRY_FILE).is_file());
-    if installed { MenuEntry::Present } else { MenuEntry::Absent }
+        && dirs::data_local_dir()
+            .is_some_and(|data| data.join(MENU_ENTRY_FILE).is_file());
+    if installed {
+        MenuEntry::Present
+    } else {
+        MenuEntry::Absent
+    }
 }
 
 /// Adds or removes SaveVault's app-menu entry and icons under `$XDG_DATA_HOME` (Linux only).
@@ -155,7 +165,8 @@ pub fn set_app_menu_entry(entry: MenuEntry) -> Result<PathBuf> {
     if Platform::current() != Platform::Linux {
         anyhow::bail!("An app-menu entry is only added on Linux.");
     }
-    let data = dirs::data_local_dir().context("Could not find the user data folder ($XDG_DATA_HOME)")?;
+    let data = dirs::data_local_dir()
+        .context("Could not find the user data folder ($XDG_DATA_HOME)")?;
     match entry {
         MenuEntry::Present => install_menu_entry_at(&data, &resolve_launch_exe()?),
         MenuEntry::Absent => remove_menu_entry_at(&data),
@@ -169,15 +180,24 @@ fn install_menu_entry_at(data: &Path, exe: &Path) -> Result<PathBuf> {
         write_file_atomically(&data.join(file), bytes, FileAccess::KeepExisting)?;
     }
     let desktop_path = data.join(MENU_ENTRY_FILE);
-    write_file_atomically(&desktop_path, menu_entry_contents(exe).as_bytes(), FileAccess::KeepExisting)?;
+    write_file_atomically(
+        &desktop_path,
+        menu_entry_contents(exe).as_bytes(),
+        FileAccess::KeepExisting,
+    )?;
     Ok(desktop_path)
 }
 
 fn remove_menu_entry_at(data: &Path) -> Result<PathBuf> {
     let desktop_path = data.join(MENU_ENTRY_FILE);
-    for file in MENU_ICON_FILES.iter().map(|f| data.join(f)).chain([desktop_path.clone()]) {
+    for file in MENU_ICON_FILES
+        .iter()
+        .map(|f| data.join(f))
+        .chain([desktop_path.clone()])
+    {
         if file.is_file() {
-            fs::remove_file(&file).with_context(|| format!("Failed to remove {}", file.display()))?;
+            fs::remove_file(&file)
+                .with_context(|| format!("Failed to remove {}", file.display()))?;
         }
     }
     Ok(desktop_path)
@@ -245,7 +265,10 @@ mod tests {
         let desktop = install_menu_entry_at(&data, exe).unwrap();
 
         let contents = fs::read_to_string(&desktop).unwrap();
-        assert!(contents.contains("Exec=\"/home/me/Apps/SaveVault-1.0.0-x86_64.AppImage\""), "{contents}");
+        assert!(
+            contents.contains("Exec=\"/home/me/Apps/SaveVault-1.0.0-x86_64.AppImage\""),
+            "{contents}"
+        );
         assert!(contents.contains("Icon=savevault\n"));
         for icon in MENU_ICON_FILES {
             assert!(data.join(icon).is_file(), "{icon}");

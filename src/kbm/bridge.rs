@@ -13,13 +13,16 @@
 //!   hot-plug) so none of them can stall a tick.
 
 use crate::evdev::{
-    ABS_RX, ABS_RY, ALL_VIRTUAL_BUTTONS, BTN_TR, EV_ABS, EV_KEY, EV_REL, EvdevSource, InputEvent,
-    Keyboards, REL_WHEEL, REL_X, REL_Y, SourceKind, UinputGamepad, VIRTUAL_DEVICE_NAME, check_access,
-    event_nodes, scan_input_devices, verify_virtual_device_node,
+    ABS_RX, ABS_RY, ALL_VIRTUAL_BUTTONS, BTN_TR, EV_ABS, EV_KEY, EV_REL, EvdevSource,
+    InputEvent, Keyboards, REL_WHEEL, REL_X, REL_Y, SourceKind, UinputGamepad,
+    VIRTUAL_DEVICE_NAME, check_access, event_nodes, scan_input_devices,
+    verify_virtual_device_node,
 };
 use anyhow::{Context, Result, bail};
 use save_game_manager::kbm::keys::{KbmProfile, PSEUDO_WHEEL_DOWN, PSEUDO_WHEEL_UP};
-use save_game_manager::kbm::mapping::{ComboResolver, MouseLookState, NOMINAL_TICK_SECS};
+use save_game_manager::kbm::mapping::{
+    ComboResolver, MouseLookState, NOMINAL_TICK_SECS,
+};
 use save_game_manager::models::GameId;
 use save_game_manager::retroarch::{
     KbmGameProfileEntry, KbmProfileRegistry, is_retroarch_executable_name,
@@ -85,7 +88,12 @@ impl LiveMapper {
         }
     }
 
-    fn update_profile(&mut self, ui: &UinputGamepad, profile: &KbmProfile, game_hint: &str) -> Result<()> {
+    fn update_profile(
+        &mut self,
+        ui: &UinputGamepad,
+        profile: &KbmProfile,
+        game_hint: &str,
+    ) -> Result<()> {
         self.mouse.update_from_profile_for_game(profile, game_hint);
         self.resolver.rebuild_hotkeys(profile);
         self.capture_keyboard = profile.capture_keyboard;
@@ -99,7 +107,12 @@ impl LiveMapper {
         Ok(())
     }
 
-    fn handle_key(&mut self, ui: &UinputGamepad, code: u16, value: i32) -> Result<bool> {
+    fn handle_key(
+        &mut self,
+        ui: &UinputGamepad,
+        code: u16,
+        value: i32,
+    ) -> Result<bool> {
         if !self.wants_keyboards() || value == 2 {
             return Ok(false);
         }
@@ -108,14 +121,21 @@ impl LiveMapper {
         } else {
             self.pressed_codes.remove(&code)
         };
-        if changed { self.reconcile(ui) } else { Ok(false) }
+        if changed {
+            self.reconcile(ui)
+        } else {
+            Ok(false)
+        }
     }
 
     fn trigger_wheel(&mut self, ui: &UinputGamepad, wheel_code: u16) -> Result<bool> {
         if !self.wants_keyboards() {
             return Ok(false);
         }
-        let fresh = self.wheel_pulses.insert(wheel_code, WHEEL_PULSE_TICKS).is_none();
+        let fresh = self
+            .wheel_pulses
+            .insert(wheel_code, WHEEL_PULSE_TICKS)
+            .is_none();
         if fresh { self.reconcile(ui) } else { Ok(false) }
     }
 
@@ -144,7 +164,8 @@ impl LiveMapper {
             [false; 28]
         };
         let mut dirty = false;
-        for (idx, (&was, &is)) in self.last_buttons.iter().zip(next.iter()).enumerate() {
+        for (idx, (&was, &is)) in self.last_buttons.iter().zip(next.iter()).enumerate()
+        {
             if was != is {
                 ui.write_event(EV_KEY, ALL_VIRTUAL_BUTTONS[idx], i32::from(is))?;
                 dirty = true;
@@ -154,10 +175,16 @@ impl LiveMapper {
         Ok(dirty)
     }
 
-    fn tick_mouse(&mut self, ui: &UinputGamepad, dx: f64, dy: f64, elapsed: Duration) -> Result<bool> {
-        let (rx, ry) = self
-            .mouse
-            .compute_right_stick_timed(dx, dy, elapsed.as_secs_f64());
+    fn tick_mouse(
+        &mut self,
+        ui: &UinputGamepad,
+        dx: f64,
+        dy: f64,
+        elapsed: Duration,
+    ) -> Result<bool> {
+        let (rx, ry) =
+            self.mouse
+                .compute_right_stick_timed(dx, dy, elapsed.as_secs_f64());
         self.write_stick(ui, rx, ry)
     }
 
@@ -219,7 +246,10 @@ enum Evidence {
 }
 
 /// The enabled KBM game RetroArch process `pid` appears to have loaded, and how we know.
-fn kbm_game_for_pid(reg: &KbmProfileRegistry, pid: u32) -> Option<(KbmGameProfileEntry, Evidence)> {
+fn kbm_game_for_pid(
+    reg: &KbmProfileRegistry,
+    pid: u32,
+) -> Option<(KbmGameProfileEntry, Evidence)> {
     let open_files: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
         .map(|fds| {
             fds.flatten()
@@ -236,7 +266,8 @@ fn kbm_game_for_pid(reg: &KbmProfileRegistry, pid: u32) -> Option<(KbmGameProfil
         let rom = game.rom_path.to_string_lossy();
         let stem = game.rom_stem.as_str();
         open_files.iter().any(|f| {
-            (!rom.is_empty() && f == rom.as_ref()) || (!stem.is_empty() && f.contains(stem))
+            (!rom.is_empty() && f == rom.as_ref())
+                || (!stem.is_empty() && f.contains(stem))
         })
     }) {
         return Some((game.clone(), Evidence::RomOpen));
@@ -264,7 +295,11 @@ struct LoadedGame {
 }
 
 impl LoadedGame {
-    fn check(&mut self, reg: &KbmProfileRegistry, pid: u32) -> Option<KbmGameProfileEntry> {
+    fn check(
+        &mut self,
+        reg: &KbmProfileRegistry,
+        pid: u32,
+    ) -> Option<KbmGameProfileEntry> {
         let (game, evidence) = kbm_game_for_pid(reg, pid)?;
         match evidence {
             Evidence::RomOpen => {
@@ -278,13 +313,19 @@ impl LoadedGame {
 }
 
 /// Finds a running RetroArch process (native, Flatpak or AppImage) playing an enabled KBM game.
-fn find_running_kbm_game(reg: &KbmProfileRegistry) -> Option<(u32, KbmGameProfileEntry)> {
+fn find_running_kbm_game(
+    reg: &KbmProfileRegistry,
+) -> Option<(u32, KbmGameProfileEntry)> {
     if !reg.games.iter().any(|g| g.enabled) {
         return None;
     }
     let procs = fs::read_dir("/proc").ok()?;
     for entry in procs.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         if is_retroarch_pid(pid)
@@ -348,9 +389,7 @@ fn monitor(
 
         // Once a second: is the SaveVault window that started us still open? Mouse look is
         // SaveVault's feature, so its virtual pad must not outlive it.
-        if step.is_multiple_of(4)
-            && owner_pid.is_some_and(|pid| !process_alive(pid))
-        {
+        if step.is_multiple_of(4) && owner_pid.is_some_and(|pid| !process_alive(pid)) {
             let _ = tx.send(Control::Exit);
             return;
         }
@@ -383,7 +422,10 @@ fn monitor(
             && next != current
         {
             current = next;
-            if tx.send(Control::Profile(current.clone().map(Box::new))).is_err() {
+            if tx
+                .send(Control::Profile(current.clone().map(Box::new)))
+                .is_err()
+            {
                 return;
             }
         }
@@ -453,7 +495,11 @@ pub enum BridgeMode {
 
 /// Holds an exclusive lock for the life of the process so two bridges never drive two pads.
 fn single_instance_lock() -> Result<Option<fs::File>> {
-    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    let dir =
+        dirs::runtime_dir().unwrap_or_else(save_game_manager::config::default_data_dir);
+    fs::create_dir_all(&dir).with_context(|| {
+        format!("Failed to create lock directory {}", dir.display())
+    })?;
     let path = dir.join("savevault-mkb-bridge.lock");
     let file = fs::OpenOptions::new()
         .create(true)
@@ -461,8 +507,7 @@ fn single_instance_lock() -> Result<Option<fs::File>> {
         .write(true)
         .open(&path)
         .with_context(|| format!("Failed to open {}", path.display()))?;
-    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    Ok(locked.then_some(file))
+    Ok(file.try_lock().ok().map(|()| file))
 }
 
 fn manual_entry(reg: &KbmProfileRegistry, target: Option<&str>) -> KbmGameProfileEntry {
@@ -479,7 +524,11 @@ fn manual_entry(reg: &KbmProfileRegistry, target: Option<&str>) -> KbmGameProfil
             game_id: GameId::new(target.unwrap_or("default")),
             name: label.clone(),
             rom_path: PathBuf::new(),
-            rom_stem: if target.is_some() { label } else { String::new() },
+            rom_stem: if target.is_some() {
+                label
+            } else {
+                String::new()
+            },
             core_path: PathBuf::new(),
             core_name: String::new(),
             enabled: true,
@@ -490,7 +539,11 @@ fn manual_entry(reg: &KbmProfileRegistry, target: Option<&str>) -> KbmGameProfil
 
 /// Runs the bridge. With `owner_pid`, it also stops as soon as that process (the SaveVault
 /// window that started it) is gone.
-pub fn run_bridge(mode: BridgeMode, profiles_path: &Path, owner_pid: Option<u32>) -> Result<()> {
+pub fn run_bridge(
+    mode: BridgeMode,
+    profiles_path: &Path,
+    owner_pid: Option<u32>,
+) -> Result<()> {
     let Some(_lock) = single_instance_lock()? else {
         println!("retroarch-mkb-bridge is already running.");
         return Ok(());
@@ -510,7 +563,9 @@ pub fn run_bridge(mode: BridgeMode, profiles_path: &Path, owner_pid: Option<u32>
                     break (Some(pid), game);
                 }
                 if Instant::now() >= deadline {
-                    println!("No RetroArch game with a KBM profile is running; exiting.");
+                    println!(
+                        "No RetroArch game with a KBM profile is running; exiting."
+                    );
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -524,7 +579,10 @@ pub fn run_bridge(mode: BridgeMode, profiles_path: &Path, owner_pid: Option<u32>
     };
 
     let mut pad = Some(ActivePad::open(&entry)?);
-    if pad.as_ref().is_some_and(|p| !p.sources.values().any(|s| s.kind == SourceKind::Mouse)) {
+    if pad
+        .as_ref()
+        .is_some_and(|p| !p.sources.values().any(|s| s.kind == SourceKind::Mouse))
+    {
         eprintln!(
             "warning: no readable mouse found; install the udev rule (--print-udev-rule) \
              or plug in a mouse."
@@ -536,15 +594,18 @@ pub fn run_bridge(mode: BridgeMode, profiles_path: &Path, owner_pid: Option<u32>
         let profiles_path = profiles_path.to_path_buf();
         std::thread::Builder::new()
             .name("mkb-monitor".to_string())
-            .spawn(move || monitor(tx, profiles_path, reg, watched_pid, owner_pid, Some(entry)))
+            .spawn(move || {
+                monitor(tx, profiles_path, reg, watched_pid, owner_pid, Some(entry))
+            })
             .context("Failed to start monitor thread")?;
     }
 
     let result = input_loop(&mut pad, &rx);
-    // Leave the pad centred whatever happened, so the game does not keep turning. Dropping it
-    // afterwards removes the device from the system.
+    // Leave the pad centred whatever happened, so the game does not keep turning. Closing it
+    // afterwards removes the virtual controller from the system.
     if let Some(mut pad) = pad {
         let _ = pad.mapper.release_all(&pad.device);
+        let _ = pad.device.close();
     }
     result
 }
@@ -599,8 +660,11 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
                 Ok(Control::Profile(Some(entry))) => match pad_slot.as_mut() {
                     Some(pad) => {
                         let had_keyboards = pad.mapper.wants_keyboards();
-                        pad.mapper
-                            .update_profile(&pad.device, &entry.profile, &game_hint(&entry))?;
+                        pad.mapper.update_profile(
+                            &pad.device,
+                            &entry.profile,
+                            &game_hint(&entry),
+                        )?;
                         if had_keyboards != pad.mapper.wants_keyboards() {
                             // Dropping the map closes keyboards that are no longer wanted.
                             pad.sources.clear();
@@ -633,6 +697,8 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
         };
         let Some(pad) = pad_slot.as_mut() else {
             // Nothing to translate; just wait for the monitor.
+            #[allow(unsafe_code)]
+            // SAFETY: `nfds` is 0 so `poll` does not read the null pointer.
             unsafe {
                 libc::poll(std::ptr::null_mut(), 0, IDLE_POLL_MS);
             }
@@ -650,8 +716,14 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
             })
             .collect();
         // With no devices this is just an interruptible sleep. EINTR falls through to the checks.
+        #[allow(unsafe_code)]
+        // SAFETY: `pollfds` is a valid mutable slice whose length matches `nfds`.
         unsafe {
-            libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_ms);
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            );
         }
 
         let mut dirty = false;
@@ -659,7 +731,10 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
         for (path, src) in pad.sources.iter() {
             loop {
                 let ptr = buf.as_mut_ptr() as *mut libc::c_void;
-                let n = unsafe { libc::read(src.fd.as_raw_fd(), ptr, ev_size * buf.len()) };
+                #[allow(unsafe_code)]
+                // SAFETY: `src.fd` is a live OwnedFd and `ptr` points to `ev_size * buf.len()` writable bytes.
+                let n =
+                    unsafe { libc::read(src.fd.as_raw_fd(), ptr, ev_size * buf.len()) };
                 if n < 0 {
                     let err = std::io::Error::last_os_error();
                     match err.kind() {
@@ -677,10 +752,16 @@ fn input_loop(pad_slot: &mut Option<ActivePad>, rx: &Receiver<Control>) -> Resul
                         (EV_REL, REL_X) => dx += ev.value as f64,
                         (EV_REL, REL_Y) => dy += ev.value as f64,
                         (EV_REL, REL_WHEEL) => {
-                            let code = if ev.value > 0 { PSEUDO_WHEEL_UP } else { PSEUDO_WHEEL_DOWN };
+                            let code = if ev.value > 0 {
+                                PSEUDO_WHEEL_UP
+                            } else {
+                                PSEUDO_WHEEL_DOWN
+                            };
                             dirty |= mapper.trigger_wheel(ui, code)?;
                         }
-                        (EV_KEY, code) => dirty |= mapper.handle_key(ui, code, ev.value)?,
+                        (EV_KEY, code) => {
+                            dirty |= mapper.handle_key(ui, code, ev.value)?
+                        }
                         _ => {}
                     }
                 }

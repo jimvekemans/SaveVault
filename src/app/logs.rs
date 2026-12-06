@@ -1,6 +1,6 @@
 use super::*;
 
-impl SaveGameManagerApp {
+impl SaveVaultApp {
     pub(super) fn render_logs_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let mut copy_filtered = false;
         let mut clear_logs = false;
@@ -12,7 +12,9 @@ impl SaveGameManagerApp {
                 render_badge(
                     ui,
                     pal,
-                    &format!("{} entries", self.logs.len()), BadgeStyle::Subtle);
+                    &format!("{} entries", self.logs.len()),
+                    BadgeStyle::Subtle,
+                );
                 ui.separator();
                 ui.label("Level:");
                 for (lvl_opt, label) in [
@@ -29,9 +31,14 @@ impl SaveGameManagerApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.log_search)
                         .hint_text("search logs...")
-                        .desired_width((ui.available_width() - 250.0).max(160.0).min(ui.available_width())),
+                        .desired_width(
+                            (ui.available_width() - 250.0)
+                                .max(160.0)
+                                .min(ui.available_width()),
+                        ),
                 );
-                if outline_orange_button(ui, pal, true, "Copy Filtered Logs").clicked() {
+                if outline_orange_button(ui, pal, true, "Copy Filtered Logs").clicked()
+                {
                     copy_filtered = true;
                 }
                 if ui.button("Clear Logs").clicked() {
@@ -39,9 +46,12 @@ impl SaveGameManagerApp {
                 }
             });
             ui.small(
-                egui::RichText::new(format!("Persisted log file: {}", self.log_file_path.display()))
-                    .monospace()
-                    .color(pal.text_3),
+                egui::RichText::new(format!(
+                    "Persisted log file: {}",
+                    self.log_file_path.display()
+                ))
+                .monospace()
+                .color(pal.text_3),
             );
         });
 
@@ -71,11 +81,25 @@ impl SaveGameManagerApp {
         if copy_filtered {
             let joined = filtered
                 .iter()
-                .map(|e| format!("[{}] [{}] [{}] {}", e.timestamp, e.level.label(), e.source, e.message))
+                .map(|e| {
+                    format!(
+                        "[{}] [{}] [{}] {}",
+                        e.timestamp,
+                        e.level.label(),
+                        e.source,
+                        e.message
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             ui.ctx().copy_text(joined);
-            self.set_status(format!("Copied {} filtered log entry(ies) to clipboard.", filtered.len()), false);
+            self.set_status(
+                format!(
+                    "Copied {} filtered log entry(ies) to clipboard.",
+                    filtered.len()
+                ),
+                false,
+            );
         }
         if clear_logs {
             self.logs.clear();
@@ -112,11 +136,14 @@ impl SaveGameManagerApp {
                                     .color(pal.text_3),
                             );
                             ui.label(
-                                egui::RichText::new(format!("[{}]", entry.level.label()))
-                                    .monospace()
-                                    .small()
-                                    .strong()
-                                    .color(lvl_color),
+                                egui::RichText::new(format!(
+                                    "[{}]",
+                                    entry.level.label()
+                                ))
+                                .monospace()
+                                .small()
+                                .strong()
+                                .color(lvl_color),
                             );
                             ui.label(
                                 egui::RichText::new(format!("[{}]", entry.source))

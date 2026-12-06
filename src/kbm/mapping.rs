@@ -2,7 +2,9 @@
 //! and multi-key chord resolution (shared cleanly across the desktop UI, library tests, and
 //! live `retroarch-mkb-bridge` daemon).
 
-use crate::kbm::keys::{KbmAction, KbmProfile, RetroArchHotkey, parse_combo_to_evdev_codes};
+use crate::kbm::keys::{
+    KbmAction, KbmProfile, RetroArchHotkey, parse_combo_to_evdev_codes,
+};
 use std::collections::HashSet;
 
 /// Length of one mapper tick; every preset is calibrated against this 250 Hz cadence.
@@ -163,35 +165,38 @@ pub fn resolve_aim_overhaul_preset(
     }
 
     let tokens = normalized_base_tokens(game_hint);
-    let target_id = if tokens.as_slice() == ["black"]
-        || tokens.as_slice() == ["black", "ps2"]
-    {
-        "black_ps2"
-    } else if tokens.iter().any(|t| t == "timesplitters" || t == "goldeneye")
-        || contains_token_phrase(&tokens, &["agent", "under", "fire"])
-        || tokens.iter().any(|t| t == "nightfire")
-    {
-        "ps2_timesplitters_goldeneye"
-    } else if tokens.iter().any(|t| t == "killzone")
-        || contains_token_phrase(&tokens, &["medal", "of", "honor"])
-        || contains_token_phrase(&tokens, &["call", "of", "duty"])
-    {
-        "ps2_killzone_moh_cod"
-    } else if contains_token_phrase(&tokens, &["metroid", "prime", "hunters"])
-        || contains_token_phrase(&tokens, &["kid", "icarus"])
-        || contains_token_phrase(&tokens, &["resident", "evil", "revelations"])
-        || tokens.iter().any(|t| t == "dementium")
-        || contains_token_phrase(&tokens, &["moon", "chronicles"])
-    {
-        "nds_3ds_shooter"
-    } else {
-        "console_fps_default"
-    };
+    let target_id =
+        if tokens.as_slice() == ["black"] || tokens.as_slice() == ["black", "ps2"] {
+            "black_ps2"
+        } else if tokens
+            .iter()
+            .any(|t| t == "timesplitters" || t == "goldeneye")
+            || contains_token_phrase(&tokens, &["agent", "under", "fire"])
+            || tokens.iter().any(|t| t == "nightfire")
+        {
+            "ps2_timesplitters_goldeneye"
+        } else if tokens.iter().any(|t| t == "killzone")
+            || contains_token_phrase(&tokens, &["medal", "of", "honor"])
+            || contains_token_phrase(&tokens, &["call", "of", "duty"])
+        {
+            "ps2_killzone_moh_cod"
+        } else if contains_token_phrase(&tokens, &["metroid", "prime", "hunters"])
+            || contains_token_phrase(&tokens, &["kid", "icarus"])
+            || contains_token_phrase(&tokens, &["resident", "evil", "revelations"])
+            || tokens.iter().any(|t| t == "dementium")
+            || contains_token_phrase(&tokens, &["moon", "chronicles"])
+        {
+            "nds_3ds_shooter"
+        } else {
+            "console_fps_default"
+        };
 
     BUILTIN_AIM_OVERHAUL_PRESETS
         .iter()
         .find(|p| p.id == target_id)
-        .unwrap_or(&BUILTIN_AIM_OVERHAUL_PRESETS[BUILTIN_AIM_OVERHAUL_PRESETS.len() - 1])
+        .unwrap_or(
+            &BUILTIN_AIM_OVERHAUL_PRESETS[BUILTIN_AIM_OVERHAUL_PRESETS.len() - 1],
+        )
 }
 
 /// Pure mathematical mouse-look + DPI normalization + game aiming overhaul mapper
@@ -223,7 +228,8 @@ impl MouseLookState {
     }
 
     pub fn from_profile_for_game(profile: &KbmProfile, game_hint: &str) -> Self {
-        let preset = resolve_aim_overhaul_preset(game_hint, profile.aiming_preset_id.as_deref());
+        let preset =
+            resolve_aim_overhaul_preset(game_hint, profile.aiming_preset_id.as_deref());
         Self {
             sensitivity: profile.mouse_sensitivity,
             deadzone: profile.mouse_deadzone,
@@ -249,13 +255,18 @@ impl MouseLookState {
         self.update_from_profile_for_game(profile, &profile.name);
     }
 
-    pub fn update_from_profile_for_game(&mut self, profile: &KbmProfile, game_hint: &str) {
+    pub fn update_from_profile_for_game(
+        &mut self,
+        profile: &KbmProfile,
+        game_hint: &str,
+    ) {
         self.sensitivity = profile.mouse_sensitivity;
         self.deadzone = profile.mouse_deadzone;
         self.mouse_dpi = profile.mouse_dpi.clamp(100, 32000);
         self.invert_y = profile.invert_y;
         self.aiming_overhaul_enabled = profile.aiming_overhaul_enabled;
-        self.preset = resolve_aim_overhaul_preset(game_hint, profile.aiming_preset_id.as_deref());
+        self.preset =
+            resolve_aim_overhaul_preset(game_hint, profile.aiming_preset_id.as_deref());
     }
 
     fn reset_overhaul_motion(&mut self) {
@@ -279,7 +290,9 @@ impl MouseLookState {
             && !self.brake_armed;
         quiet
             && (!self.aiming_overhaul_enabled
-                || (self.zero_ticks >= 3 && self.startup_env == 0.0 && self.active_ticks == 0))
+                || (self.zero_ticks >= 3
+                    && self.startup_env == 0.0
+                    && self.active_ticks == 0))
     }
 
     /// Like [`Self::compute_right_stick`], for a tick that actually spanned `elapsed_secs`.
@@ -288,7 +301,12 @@ impl MouseLookState {
     /// more counts than a nominal one; scaling them back makes a scheduling hiccup read as the
     /// same hand speed held for longer instead of a one-tick speed spike. On-time ticks are
     /// passed through untouched, so calibrated behaviour is unchanged.
-    pub fn compute_right_stick_timed(&mut self, dx: f64, dy: f64, elapsed_secs: f64) -> (i32, i32) {
+    pub fn compute_right_stick_timed(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        elapsed_secs: f64,
+    ) -> (i32, i32) {
         let scale = if elapsed_secs > NOMINAL_TICK_SECS * 1.25 {
             (NOMINAL_TICK_SECS / elapsed_secs).max(0.25)
         } else {
@@ -331,7 +349,8 @@ impl MouseLookState {
         let sens_mult = (self.sensitivity as f64).max(1.0) / 1000.0;
         let ref_ips = self.preset.reference_max_ips.max(1.0);
         let raw_vx = (ips_x * sens_mult) / ref_ips;
-        let raw_vy = (ips_y * sens_mult * self.preset.y_axis_aspect_compensation) / ref_ips;
+        let raw_vy =
+            (ips_y * sens_mult * self.preset.y_axis_aspect_compensation) / ref_ips;
         let raw_mag = raw_vx.hypot(raw_vy);
 
         // Direction reversals immediately cancel opposing turn debt, startup lag envelope, and tail.
@@ -647,7 +666,8 @@ impl ComboResolver {
 
     fn push_hotkeys(&mut self, profile: &KbmProfile) {
         for &hotkey in RetroArchHotkey::all() {
-            let target = VirtualOutputTarget::ButtonIndex(hotkey_virtual_btn_index(hotkey));
+            let target =
+                VirtualOutputTarget::ButtonIndex(hotkey_virtual_btn_index(hotkey));
             if let Some(list) = profile.hotkeys.get(&hotkey) {
                 for combo in list {
                     let codes = parse_combo_to_evdev_codes(combo);

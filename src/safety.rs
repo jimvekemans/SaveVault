@@ -5,8 +5,8 @@
 //! local safety folder so any such action can be undone. Also hosts the zip / tar readers
 //! used for imports, which never write outside their destination.
 
-use crate::models::GameId;
 use crate::chunker::normalize_rel_path;
+use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
 use crate::sync_engine::collect_root_files;
 use anyhow::{Context, Result, bail};
@@ -20,6 +20,97 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const BACKUP_INFO_FILE: &str = "savevault_backup.json";
+
+/// Typed errors returned when unpacking or verifying save archives.
+#[derive(Debug, thiserror::Error)]
+pub enum SafetyError {
+    #[error("Archive exceeds entry limit ({limit} entries): {archive}")]
+    EntryLimitExceeded { archive: PathBuf, limit: usize },
+    #[error("Archive entry '{entry}' exceeds single-file limit ({limit} bytes)")]
+    FileSizeExceeded { entry: String, limit: u64 },
+    #[error(
+        "Archive exceeds total extracted byte limit ({limit} bytes) at entry '{entry}'"
+    )]
+    TotalSizeExceeded { entry: String, limit: u64 },
+}
+
+/// Bounds enforced when extracting untrusted `.zip` or `.tar*` archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveLimits {
+    pub max_entries: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 20_000,
+            max_file_bytes: 512 * 1024 * 1024,
+            max_total_bytes: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    entry_name: &str,
+    total_written: &mut u64,
+    limits: ArchiveLimits,
+) -> Result<u64> {
+    let remaining_total = limits.max_total_bytes.saturating_sub(*total_written);
+    let mut buf = [0u8; 64 * 1024];
+    let mut file_bytes = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let next_file = file_bytes.saturating_add(n as u64);
+        if next_file > limits.max_file_bytes {
+            return Err(SafetyError::FileSizeExceeded {
+                entry: entry_name.to_string(),
+                limit: limits.max_file_bytes,
+            }
+            .into());
+        }
+        if next_file > remaining_total {
+            return Err(SafetyError::TotalSizeExceeded {
+                entry: entry_name.to_string(),
+                limit: limits.max_total_bytes,
+            }
+            .into());
+        }
+        writer.write_all(&buf[..n])?;
+        file_bytes = next_file;
+    }
+    *total_written = total_written.saturating_add(file_bytes);
+    Ok(file_bytes)
+}
+
+fn copy_entry_to_file_bounded(
+    reader: &mut impl Read,
+    target: &Path,
+    entry_name: &str,
+    total_written: &mut u64,
+    limits: ArchiveLimits,
+) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let write_res = (|| -> Result<()> {
+        let mut out = File::create(target)
+            .with_context(|| format!("Failed to write {}", target.display()))?;
+        copy_bounded(reader, &mut out, entry_name, total_written, limits)?;
+        out.flush()?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    write_res
+}
 
 /// Description stored inside every safety backup / exported bundle.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,9 +154,18 @@ fn game_safety_dir(config: &AppConfig, game: &GameEntry) -> PathBuf {
 fn slug(text: &str) -> String {
     let s: String = text
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
-    s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+    s.split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn zip_options() -> SimpleFileOptions {
@@ -83,14 +183,21 @@ pub fn write_roots_zip(
     global_excludes: &[String],
     info: &BackupInfo,
 ) -> Result<usize> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dst.with_extension("zip.part");
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".savevault-")
+        .suffix(".zip.part")
+        .tempfile_in(parent)
+        .with_context(|| {
+            format!("Failed to create temporary archive in {}", parent.display())
+        })?;
     let mut count = 0usize;
     {
-        let file = File::create(&tmp).with_context(|| format!("Failed to create {}", tmp.display()))?;
-        let mut zip = ZipWriter::new(BufWriter::new(file));
+        let mut zip = ZipWriter::new(BufWriter::new(tmp.as_file_mut()));
         let mut info = info.clone();
         info.roots = roots.iter().map(|r| r.id.clone()).collect();
         zip.start_file(BACKUP_INFO_FILE, zip_options())?;
@@ -102,7 +209,10 @@ pub fn write_roots_zip(
                 let Ok(mut f) = File::open(&src) else {
                     continue; // vanished while we were walking
                 };
-                zip.start_file(format!("{}/{}", root.id, normalize_rel_path(&rel)), zip_options())?;
+                zip.start_file(
+                    format!("{}/{}", root.id, normalize_rel_path(&rel)),
+                    zip_options(),
+                )?;
                 io::copy(&mut f, &mut zip)?;
                 count += 1;
             }
@@ -110,16 +220,21 @@ pub fn write_roots_zip(
         zip.finish()?.flush()?;
     }
     if count == 0 {
-        let _ = fs::remove_file(&tmp);
         return Ok(0);
     }
-    fs::rename(&tmp, dst)?;
+    tmp.persist(dst)
+        .map_err(|err| err.error)
+        .with_context(|| format!("Failed to save archive {}", dst.display()))?;
     Ok(count)
 }
 
 /// Zips the game's live files for the active profile. Returns `None` when there is nothing
 /// to protect. Old backups beyond `safety_backup_keep` are pruned.
-pub fn create_safety_backup(config: &AppConfig, game: &GameEntry, reason: &str) -> Result<Option<PathBuf>> {
+pub fn create_safety_backup(
+    config: &AppConfig,
+    game: &GameEntry,
+    reason: &str,
+) -> Result<Option<PathBuf>> {
     if !config.safety_backups {
         return Ok(None);
     }
@@ -143,7 +258,13 @@ pub fn create_safety_backup(config: &AppConfig, game: &GameEntry, reason: &str) 
         machine: config.machine_name.clone(),
         roots: Vec::new(),
     };
-    let written = write_roots_zip(&dst, &roots, &game.exclude_globs, &config.global_exclude_globs, &info)?;
+    let written = write_roots_zip(
+        &dst,
+        &roots,
+        &game.exclude_globs,
+        &config.global_exclude_globs,
+        &info,
+    )?;
     if written == 0 {
         return Ok(None);
     }
@@ -195,7 +316,11 @@ pub fn list_safety_backups(config: &AppConfig, game: &GameEntry) -> Vec<SafetyBa
 }
 
 /// Permanently deletes a single safety backup zip belonging to `game`.
-pub fn delete_safety_backup(config: &AppConfig, game: &GameEntry, zip_path: &Path) -> Result<()> {
+pub fn delete_safety_backup(
+    config: &AppConfig,
+    game: &GameEntry,
+    zip_path: &Path,
+) -> Result<()> {
     if zip_path.extension().and_then(|x| x.to_str()) != Some("zip") {
         bail!("Not a safety backup zip: {}", zip_path.display());
     }
@@ -203,23 +328,36 @@ pub fn delete_safety_backup(config: &AppConfig, game: &GameEntry, zip_path: &Pat
         bail!("Safety backup {} does not exist.", zip_path.display());
     }
     let expected_dir = game_safety_dir(config, game);
-    let canon_dir = fs::canonicalize(&expected_dir)
-        .with_context(|| format!("Safety backup folder {} does not exist.", expected_dir.display()))?;
+    let canon_dir = fs::canonicalize(&expected_dir).with_context(|| {
+        format!(
+            "Safety backup folder {} does not exist.",
+            expected_dir.display()
+        )
+    })?;
     let parent = zip_path
         .parent()
         .and_then(|p| fs::canonicalize(p).ok())
-        .with_context(|| format!("Invalid safety backup path: {}", zip_path.display()))?;
+        .with_context(|| {
+            format!("Invalid safety backup path: {}", zip_path.display())
+        })?;
     if parent != canon_dir {
-        bail!("Refusing to delete file outside {}'s safety backups folder.", game.name);
+        bail!(
+            "Refusing to delete file outside {}'s safety backups folder.",
+            game.name
+        );
     }
-    fs::remove_file(zip_path)
-        .with_context(|| format!("Failed to delete safety backup {}", zip_path.display()))?;
+    fs::remove_file(zip_path).with_context(|| {
+        format!("Failed to delete safety backup {}", zip_path.display())
+    })?;
     let _ = fs::remove_dir(&expected_dir);
     Ok(())
 }
 
 /// Permanently deletes every safety backup zip for `game` and returns how many were removed.
-pub fn delete_all_safety_backups(config: &AppConfig, game: &GameEntry) -> Result<usize> {
+pub fn delete_all_safety_backups(
+    config: &AppConfig,
+    game: &GameEntry,
+) -> Result<usize> {
     let dir = game_safety_dir(config, game);
     if !dir.exists() {
         return Ok(0);
@@ -230,8 +368,9 @@ pub fn delete_all_safety_backups(config: &AppConfig, game: &GameEntry) -> Result
         .flatten()
         .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zip"))
         .count();
-    fs::remove_dir_all(&dir)
-        .with_context(|| format!("Failed to remove safety backups {}", dir.display()))?;
+    fs::remove_dir_all(&dir).with_context(|| {
+        format!("Failed to remove safety backups {}", dir.display())
+    })?;
     Ok(count)
 }
 
@@ -248,9 +387,28 @@ pub fn read_backup_info(zip_path: &Path) -> Option<BackupInfo> {
 /// Puts the files from a SaveVault zip back into the game's tracked folders (overwriting
 /// same-named files, leaving others alone). Returns the number of files written.
 pub fn restore_roots_zip(zip_path: &Path, roots: &[SaveRoot]) -> Result<usize> {
-    let file = File::open(zip_path).with_context(|| format!("Failed to open {}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).context("Not a valid zip archive")?;
+    restore_roots_zip_with_limits(zip_path, roots, ArchiveLimits::default())
+}
+
+/// [`restore_roots_zip`] enforcing explicit entry/size bounds.
+pub fn restore_roots_zip_with_limits(
+    zip_path: &Path,
+    roots: &[SaveRoot],
+    limits: ArchiveLimits,
+) -> Result<usize> {
+    let file = File::open(zip_path)
+        .with_context(|| format!("Failed to open {}", zip_path.display()))?;
+    let mut archive =
+        ZipArchive::new(BufReader::new(file)).context("Not a valid zip archive")?;
+    if archive.len() > limits.max_entries {
+        return Err(SafetyError::EntryLimitExceeded {
+            archive: zip_path.to_path_buf(),
+            limit: limits.max_entries,
+        }
+        .into());
+    }
     let mut count = 0usize;
+    let mut total_written = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         if entry.is_dir() {
@@ -259,6 +417,7 @@ pub fn restore_roots_zip(zip_path: &Path, roots: &[SaveRoot]) -> Result<usize> {
         let Some(name) = entry.enclosed_name() else {
             continue;
         };
+        let entry_name = name.to_string_lossy().into_owned();
         let mut comps = name.components();
         let Some(Component::Normal(root_id)) = comps.next() else {
             continue;
@@ -267,19 +426,23 @@ pub fn restore_roots_zip(zip_path: &Path, roots: &[SaveRoot]) -> Result<usize> {
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let Some(root) = roots.iter().find(|r| root_id.to_str() == Some(r.id.as_str())) else {
+        let Some(root) = roots
+            .iter()
+            .find(|r| root_id.to_str() == Some(r.id.as_str()))
+        else {
             continue;
         };
         if root.path.as_os_str().is_empty() {
             continue;
         }
         let target = root.path.join(&rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out = File::create(&target)
-            .with_context(|| format!("Failed to write {}", target.display()))?;
-        io::copy(&mut entry, &mut out)?;
+        copy_entry_to_file_bounded(
+            &mut entry,
+            &target,
+            &entry_name,
+            &mut total_written,
+            limits,
+        )?;
         count += 1;
     }
     Ok(count)
@@ -294,22 +457,45 @@ fn safe_relative(path: &Path) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    if out.as_os_str().is_empty() { None } else { Some(out) }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Extracts a zip into `dst`, refusing entries that would land outside it.
 pub fn extract_zip_safely(archive_path: &Path, dst: &Path) -> Result<usize> {
+    extract_zip_with_limits(archive_path, dst, ArchiveLimits::default())
+}
+
+/// [`extract_zip_safely`] enforcing explicit entry and byte bounds.
+pub fn extract_zip_with_limits(
+    archive_path: &Path,
+    dst: &Path,
+    limits: ArchiveLimits,
+) -> Result<usize> {
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open {}", archive_path.display()))?;
-    let mut archive = ZipArchive::new(BufReader::new(file))
-        .with_context(|| format!("{} is not a valid zip archive", archive_path.display()))?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).with_context(|| {
+        format!("{} is not a valid zip archive", archive_path.display())
+    })?;
+    if archive.len() > limits.max_entries {
+        return Err(SafetyError::EntryLimitExceeded {
+            archive: archive_path.to_path_buf(),
+            limit: limits.max_entries,
+        }
+        .into());
+    }
     fs::create_dir_all(dst)?;
     let mut count = 0usize;
+    let mut total_written = 0u64;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let Some(rel) = entry.enclosed_name().and_then(|p| safe_relative(&p)) else {
             continue;
         };
+        let entry_name = rel.to_string_lossy().into_owned();
         let target = dst.join(&rel);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -318,12 +504,13 @@ pub fn extract_zip_safely(archive_path: &Path, dst: &Path) -> Result<usize> {
         if !entry.is_file() {
             continue; // symlinks and other special entries are not save data
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out = File::create(&target)
-            .with_context(|| format!("Failed to write {}", target.display()))?;
-        io::copy(&mut entry, &mut out)?;
+        copy_entry_to_file_bounded(
+            &mut entry,
+            &target,
+            &entry_name,
+            &mut total_written,
+            limits,
+        )?;
         count += 1;
     }
     Ok(count)
@@ -332,6 +519,15 @@ pub fn extract_zip_safely(archive_path: &Path, dst: &Path) -> Result<usize> {
 /// Extracts a `.tar`, `.tar.gz` or `.tgz` into `dst`, refusing entries that would land
 /// outside it and skipping links / devices.
 pub fn extract_tar_safely(archive_path: &Path, dst: &Path) -> Result<usize> {
+    extract_tar_with_limits(archive_path, dst, ArchiveLimits::default())
+}
+
+/// [`extract_tar_safely`] enforcing explicit entry and byte bounds.
+pub fn extract_tar_with_limits(
+    archive_path: &Path,
+    dst: &Path,
+    limits: ArchiveLimits,
+) -> Result<usize> {
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open {}", archive_path.display()))?;
     let lower = archive_path
@@ -347,25 +543,36 @@ pub fn extract_tar_safely(archive_path: &Path, dst: &Path) -> Result<usize> {
     fs::create_dir_all(dst)?;
     let mut archive = tar::Archive::new(reader);
     let mut count = 0usize;
-    for entry in archive
-        .entries()
-        .with_context(|| format!("{} is not a valid tar archive", archive_path.display()))?
-    {
+    let mut entries_seen = 0usize;
+    let mut total_written = 0u64;
+    for entry in archive.entries().with_context(|| {
+        format!("{} is not a valid tar archive", archive_path.display())
+    })? {
+        entries_seen += 1;
+        if entries_seen > limits.max_entries {
+            return Err(SafetyError::EntryLimitExceeded {
+                archive: archive_path.to_path_buf(),
+                limit: limits.max_entries,
+            }
+            .into());
+        }
         let mut entry = entry?;
         let kind = entry.header().entry_type();
         let Some(rel) = safe_relative(&entry.path()?) else {
             continue;
         };
+        let entry_name = rel.to_string_lossy().into_owned();
         let target = dst.join(&rel);
         if kind.is_dir() {
             fs::create_dir_all(&target)?;
         } else if kind.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = File::create(&target)
-                .with_context(|| format!("Failed to write {}", target.display()))?;
-            io::copy(&mut entry, &mut out)?;
+            copy_entry_to_file_bounded(
+                &mut entry,
+                &target,
+                &entry_name,
+                &mut total_written,
+                limits,
+            )?;
             count += 1;
         }
     }
@@ -381,7 +588,10 @@ pub fn extract_archive(archive_path: &Path, dst: &Path) -> Result<usize> {
         .to_lowercase();
     if lower.ends_with(".zip") {
         extract_zip_safely(archive_path, dst)
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar") {
+    } else if lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar")
+    {
         extract_tar_safely(archive_path, dst)
     } else {
         bail!("Unsupported archive type: {}", archive_path.display());
@@ -395,7 +605,10 @@ pub fn is_supported_archive(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_lowercase();
-    lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar")
+    lower.ends_with(".zip")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar")
 }
 
 #[cfg(test)]
@@ -440,7 +653,10 @@ mod tests {
         fs::write(src.join("a/one.sav"), b"1").unwrap();
         let tgz = tmp.path().join("s.tar.gz");
         {
-            let enc = flate2::write::GzEncoder::new(File::create(&tgz).unwrap(), flate2::Compression::fast());
+            let enc = flate2::write::GzEncoder::new(
+                File::create(&tgz).unwrap(),
+                flate2::Compression::fast(),
+            );
             let mut builder = tar::Builder::new(enc);
             builder.append_dir_all("pack", &src).unwrap();
             builder.into_inner().unwrap().finish().unwrap();
@@ -471,7 +687,9 @@ mod tests {
 
         let z1 = create_safety_backup(&cfg, &game, "first").unwrap().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let z2 = create_safety_backup(&cfg, &game, "second").unwrap().unwrap();
+        let z2 = create_safety_backup(&cfg, &game, "second")
+            .unwrap()
+            .unwrap();
         assert_eq!(list_safety_backups(&cfg, &game).len(), 2);
 
         // Outside zip is rejected even if it exists.
@@ -489,5 +707,113 @@ mod tests {
         assert_eq!(delete_all_safety_backups(&cfg, &game).unwrap(), 1);
         assert!(!z2.exists());
         assert!(list_safety_backups(&cfg, &game).is_empty());
+    }
+
+    #[test]
+    fn write_roots_zip_cleans_up_temp_file_on_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        let saves = tmp.path().join("saves");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot.sav"), b"data").unwrap();
+        let root = SaveRoot {
+            id: "main".into(),
+            path: saves,
+            enabled: true,
+            ..Default::default()
+        };
+        let blocked_dst = tmp.path().join("blocked.zip");
+        fs::create_dir_all(&blocked_dst).unwrap();
+        let info = BackupInfo {
+            game_id: GameId::new("steam:test"),
+            game_name: "Test".into(),
+            profile: String::new(),
+            created_at: Utc::now(),
+            reason: "test".into(),
+            machine: "pc".into(),
+            roots: Vec::new(),
+        };
+        assert!(write_roots_zip(&blocked_dst, &[root], &[], &[], &info).is_err());
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("part") || name.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn extract_zip_with_limits_rejects_archives_exceeding_total_bytes_or_entry_count() {
+        let tmp = TempDir::new().unwrap();
+        let zip_path = tmp.path().join("big.zip");
+        {
+            let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+            zip.start_file("a.sav", zip_options()).unwrap();
+            zip.write_all(&vec![b'A'; 1024]).unwrap();
+            zip.start_file("b.sav", zip_options()).unwrap();
+            zip.write_all(&vec![b'B'; 1024]).unwrap();
+            zip.finish().unwrap();
+        }
+        let err_total = extract_zip_with_limits(
+            &zip_path,
+            &tmp.path().join("out1"),
+            ArchiveLimits {
+                max_entries: 10,
+                max_file_bytes: 2048,
+                max_total_bytes: 1500,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_total.contains("total extracted byte limit"),
+            "{err_total}"
+        );
+        assert!(!tmp.path().join("out1/b.sav").exists());
+
+        let err_entries = extract_zip_with_limits(
+            &zip_path,
+            &tmp.path().join("out2"),
+            ArchiveLimits {
+                max_entries: 1,
+                max_file_bytes: 4096,
+                max_total_bytes: 8192,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_entries.contains("entry limit"), "{err_entries}");
+    }
+
+    #[test]
+    fn extract_tar_with_limits_rejects_archives_exceeding_max_file_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("huge.sav"), vec![b'Z'; 4096]).unwrap();
+        let tgz = tmp.path().join("bomb.tar.gz");
+        {
+            let enc = flate2::write::GzEncoder::new(
+                File::create(&tgz).unwrap(),
+                flate2::Compression::best(),
+            );
+            let mut builder = tar::Builder::new(enc);
+            builder.append_dir_all("pack", &src).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let dst = tmp.path().join("out");
+        let err = extract_tar_with_limits(
+            &tgz,
+            &dst,
+            ArchiveLimits {
+                max_entries: 10,
+                max_file_bytes: 512,
+                max_total_bytes: 4096,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("single-file limit"), "{err}");
+        assert!(!dst.join("pack/huge.sav").exists());
     }
 }

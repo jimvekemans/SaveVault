@@ -2,7 +2,9 @@
 //! `.cfg` / `.opt` override management.
 
 use crate::config::write_private_atomic;
-use crate::kbm::keys::{KbmAction, KbmProfile, RetroArchHotkey, binding_to_retroarch_cfg};
+use crate::kbm::keys::{
+    KbmAction, KbmProfile, RetroArchHotkey, binding_to_retroarch_cfg,
+};
 use crate::kbm::mapping::hotkey_virtual_btn_index;
 use crate::kbm::{VIRTUAL_DEVICE_NAME, VIRTUAL_PRODUCT_ID, VIRTUAL_VENDOR_ID};
 use crate::models::{GameEntry, Platform};
@@ -71,7 +73,9 @@ pub fn default_retroarch_config_dir() -> PathBuf {
                 candidates.push(cfg.join("retroarch"));
             }
             if let Some(home) = dirs::home_dir() {
-                candidates.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch"));
+                candidates.push(
+                    home.join(".var/app/org.libretro.RetroArch/config/retroarch"),
+                );
             }
         }
         Platform::MacOs => {
@@ -159,14 +163,22 @@ impl RetroArchConfig {
             };
             let key = k.trim();
             match key {
-                "libretro_directory" => cfg.libretro_directory = expand_ra_path(v, ra_root),
-                "savefile_directory" => cfg.savefile_directory = expand_ra_path(v, ra_root),
-                "savestate_directory" => cfg.savestate_directory = expand_ra_path(v, ra_root),
+                "libretro_directory" => {
+                    cfg.libretro_directory = expand_ra_path(v, ra_root)
+                }
+                "savefile_directory" => {
+                    cfg.savefile_directory = expand_ra_path(v, ra_root)
+                }
+                "savestate_directory" => {
+                    cfg.savestate_directory = expand_ra_path(v, ra_root)
+                }
                 "sort_savefiles_enable" => cfg.sort_savefiles_enable = parse_ra_bool(v),
                 "sort_savefiles_by_content_enable" => {
                     cfg.sort_savefiles_by_content_enable = parse_ra_bool(v);
                 }
-                "sort_savestates_enable" => cfg.sort_savestates_enable = parse_ra_bool(v),
+                "sort_savestates_enable" => {
+                    cfg.sort_savestates_enable = parse_ra_bool(v)
+                }
                 "sort_savestates_by_content_enable" => {
                     cfg.sort_savestates_by_content_enable = parse_ra_bool(v);
                 }
@@ -204,7 +216,12 @@ impl RetroArchConfig {
     }
 
     /// Resolves the RetroArch save directory for a core and ROM path.
-    pub fn saves_dir_for(&self, ra_root: &Path, core_name: &str, rom_path: &Path) -> PathBuf {
+    pub fn saves_dir_for(
+        &self,
+        ra_root: &Path,
+        core_name: &str,
+        rom_path: &Path,
+    ) -> PathBuf {
         Self::resolve_dir(
             ra_root,
             self.savefile_directory.as_ref(),
@@ -217,7 +234,12 @@ impl RetroArchConfig {
     }
 
     /// Resolves the RetroArch save-state directory for a core and ROM path.
-    pub fn states_dir_for(&self, ra_root: &Path, core_name: &str, rom_path: &Path) -> PathBuf {
+    pub fn states_dir_for(
+        &self,
+        ra_root: &Path,
+        core_name: &str,
+        rom_path: &Path,
+    ) -> PathBuf {
         Self::resolve_dir(
             ra_root,
             self.savestate_directory.as_ref(),
@@ -250,7 +272,9 @@ pub fn core_search_directories(ra_root: Option<&Path>) -> Vec<PathBuf> {
     match Platform::current() {
         Platform::Linux => {
             if let Some(home) = dirs::home_dir() {
-                dirs.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
+                dirs.push(
+                    home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"),
+                );
                 dirs.push(home.join(".config/retroarch/cores"));
             }
             for sys in [
@@ -312,7 +336,9 @@ fn rom_has_dir_component(rom_path: &Path, targets: &[&str]) -> bool {
 }
 
 fn infer_generic_core_name(core_name_hint: Option<&str>, core_path: &Path) -> String {
-    if let Some(hint) = core_name_hint.map(str::trim).filter(|s| !s.is_empty() && *s != "DETECT")
+    if let Some(hint) = core_name_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "DETECT")
     {
         if let (Some(start), Some(end)) = (hint.rfind('('), hint.rfind(')'))
             && end > start + 1
@@ -361,8 +387,18 @@ const SYSTEM_RULES: &[SystemRule] = &[
         extensions: &["nds", "dsi", "ids"],
         folder_names: &[],
         cores: &[
-            CoreRule { core_dir: "DeSmuME", library: "desmume_libretro", path_words: &["desmume"], name_words: &["desmume"] },
-            CoreRule { core_dir: "melonDS DS", library: "melondsds_libretro", path_words: &["melonds"], name_words: &[] },
+            CoreRule {
+                core_dir: "DeSmuME",
+                library: "desmume_libretro",
+                path_words: &["desmume"],
+                name_words: &["desmume"],
+            },
+            CoreRule {
+                core_dir: "melonDS DS",
+                library: "melondsds_libretro",
+                path_words: &["melonds"],
+                name_words: &[],
+            },
         ],
     },
     SystemRule {
@@ -371,8 +407,18 @@ const SYSTEM_RULES: &[SystemRule] = &[
         extensions: &["3ds", "cci", "cxi", "3dsx"],
         folder_names: &[],
         cores: &[
-            CoreRule { core_dir: "Citra", library: "citra_libretro", path_words: &["citra"], name_words: &["citra"] },
-            CoreRule { core_dir: "Azahar", library: "azahar_libretro", path_words: &["azahar"], name_words: &[] },
+            CoreRule {
+                core_dir: "Citra",
+                library: "citra_libretro",
+                path_words: &["citra"],
+                name_words: &["citra"],
+            },
+            CoreRule {
+                core_dir: "Azahar",
+                library: "azahar_libretro",
+                path_words: &["azahar"],
+                name_words: &[],
+            },
         ],
     },
     SystemRule {
@@ -381,9 +427,24 @@ const SYSTEM_RULES: &[SystemRule] = &[
         extensions: &[],
         folder_names: &["ps2", "playstation 2", "pcsx2"],
         cores: &[
-            CoreRule { core_dir: "LRPS2", library: "lrps2_libretro", path_words: &["lrps2"], name_words: &["lrps2"] },
-            CoreRule { core_dir: "PCSX2", library: "pcsx2_libretro", path_words: &[], name_words: &["pcsx2"] },
-            CoreRule { core_dir: "ParaLLEl PS2", library: "pcsx2_libretro", path_words: &[], name_words: &[] },
+            CoreRule {
+                core_dir: "LRPS2",
+                library: "lrps2_libretro",
+                path_words: &["lrps2"],
+                name_words: &["lrps2"],
+            },
+            CoreRule {
+                core_dir: "PCSX2",
+                library: "pcsx2_libretro",
+                path_words: &[],
+                name_words: &["pcsx2"],
+            },
+            CoreRule {
+                core_dir: "ParaLLEl PS2",
+                library: "pcsx2_libretro",
+                path_words: &[],
+                name_words: &[],
+            },
         ],
     },
 ];
@@ -391,7 +452,11 @@ const SYSTEM_RULES: &[SystemRule] = &[
 impl SystemRule {
     fn recognises(&self, core_path: &str, core_name: &str, rom_path: &Path) -> bool {
         let hint = format!("{core_path} {core_name}").to_lowercase();
-        let extension = rom_path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let extension = rom_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         self.hint_words.iter().any(|word| hint.contains(word))
             || self.extensions.contains(&extension.as_str())
             || rom_has_dir_component(rom_path, self.folder_names)
@@ -402,13 +467,24 @@ impl SystemRule {
     fn choose_core(&self, core_path: &str, core_name: &str) -> &CoreRule {
         let path = core_path.to_lowercase();
         let name = core_name.to_lowercase();
-        if let Some(named_by_path) = self.cores.iter().find(|c| c.path_words.iter().any(|w| path.contains(w))) {
+        if let Some(named_by_path) = self
+            .cores
+            .iter()
+            .find(|c| c.path_words.iter().any(|w| path.contains(w)))
+        {
             return named_by_path;
         }
         let library_of = |core: &CoreRule| core.library.trim_end_matches("_libretro");
-        let same_library: Vec<&CoreRule> =
-            self.cores.iter().filter(|c| !path.is_empty() && path.contains(library_of(c))).collect();
-        let candidates = if same_library.is_empty() { self.cores.iter().collect() } else { same_library };
+        let same_library: Vec<&CoreRule> = self
+            .cores
+            .iter()
+            .filter(|c| !path.is_empty() && path.contains(library_of(c)))
+            .collect();
+        let candidates = if same_library.is_empty() {
+            self.cores.iter().collect()
+        } else {
+            same_library
+        };
         candidates
             .iter()
             .find(|c| c.name_words.iter().any(|w| name.contains(w)))
@@ -420,7 +496,8 @@ impl SystemRule {
 
 /// A playlist's core path or name, or `None` when it is empty or RetroArch's "DETECT".
 fn standardize_core_hint(hint: Option<&str>) -> Option<&str> {
-    hint.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DETECT"))
+    hint.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DETECT"))
 }
 
 /// Maps a playlist's core path / core name and the ROM to `(core_library_path, core_dir_name,
@@ -434,14 +511,21 @@ pub fn resolve_core_for_rom_with_root(
     let core_path = standardize_core_hint(core_path_hint);
     let core_name = standardize_core_hint(core_name_hint);
     let (path_text, name_text) = (core_path.unwrap_or(""), core_name.unwrap_or(""));
-    if let Some(rule) = SYSTEM_RULES.iter().find(|r| r.recognises(path_text, name_text, rom_path)) {
+    if let Some(rule) = SYSTEM_RULES
+        .iter()
+        .find(|r| r.recognises(path_text, name_text, rom_path))
+    {
         let core = rule.choose_core(path_text, name_text);
-        let library = core_path.map(PathBuf::from).unwrap_or_else(|| find_core_library(ra_root, core.library));
+        let library = core_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| find_core_library(ra_root, core.library));
         return Some((library, core.core_dir.to_string(), rule.system.to_string()));
     }
     let explicit_core = PathBuf::from(core_path?);
     let core_dir = infer_generic_core_name(core_name_hint, &explicit_core);
-    let system = core_name.map(str::to_string).unwrap_or_else(|| core_dir.clone());
+    let system = core_name
+        .map(str::to_string)
+        .unwrap_or_else(|| core_dir.clone());
     Some((explicit_core, core_dir, system))
 }
 
@@ -459,8 +543,7 @@ pub fn infer_kbm_from_existing_cfg(cfg_path: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(cfg_path) else {
         return false;
     };
-    raw.lines()
-        .any(|line| line.trim() == BEGIN_OVERRIDE_MARKER)
+    raw.lines().any(|line| line.trim() == BEGIN_OVERRIDE_MARKER)
 }
 
 /// Returns the RetroArch per-game override `.cfg` path for `game`.
@@ -497,8 +580,11 @@ fn strip_savevault_override_block(raw: &str) -> Vec<String> {
             inside_block = false;
             continue;
         }
-        if !inside_block && !inside_legacy && trimmed.starts_with("input_auto_mouse_grab = ")
-            && raw.contains("# Mouse & Keyboard Override Bindings (managed by SaveVault)")
+        if !inside_block
+            && !inside_legacy
+            && trimmed.starts_with("input_auto_mouse_grab = ")
+            && raw
+                .contains("# Mouse & Keyboard Override Bindings (managed by SaveVault)")
         {
             inside_legacy = true;
             continue;
@@ -523,11 +609,15 @@ fn sync_opt_axis_scale(opt_path: &Path, force_100: bool) -> Result<()> {
     if !opt_path.is_file() {
         return Ok(());
     }
-    let opt_raw = fs::read_to_string(opt_path)
-        .with_context(|| format!("Failed to read core options {}", opt_path.display()))?;
+    let opt_raw = fs::read_to_string(opt_path).with_context(|| {
+        format!("Failed to read core options {}", opt_path.display())
+    })?;
     let mut saved_prev: Option<String> = None;
     for line in opt_raw.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix(SAVEVAULT_PREV_AXIS_SCALE_PREFIX) {
+        if let Some(rest) = line
+            .trim_start()
+            .strip_prefix(SAVEVAULT_PREV_AXIS_SCALE_PREFIX)
+        {
             saved_prev = Some(rest.trim().to_string());
             break;
         }
@@ -612,7 +702,9 @@ const COLLIDING_DEFAULT_HOTKEYS: [&str; 11] = [
 
 /// First plain keyboard key and first mouse button among `bindings` (RetroArch accepts one of
 /// each per function). Multi-key combos are skipped: RetroArch cannot bind them natively.
-fn native_key_and_mouse(bindings: Option<&Vec<String>>) -> (Option<&'static str>, Option<&'static str>) {
+fn native_key_and_mouse(
+    bindings: Option<&Vec<String>>,
+) -> (Option<&'static str>, Option<&'static str>) {
     let mut key = None;
     let mut mouse = None;
     for binding in bindings.into_iter().flatten() {
@@ -633,11 +725,16 @@ fn native_key_and_mouse(bindings: Option<&Vec<String>>) -> (Option<&'static str>
 /// The `(key, value)` settings SaveVault writes inside its fenced block for `profile`.
 fn override_settings(profile: &KbmProfile) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut set = |key: &str, value: &str| out.push((key.to_string(), value.to_string()));
+    let mut set =
+        |key: &str, value: &str| out.push((key.to_string(), value.to_string()));
 
     set(
         "input_auto_mouse_grab",
-        if profile.auto_mouse_grab { "true" } else { "false" },
+        if profile.auto_mouse_grab {
+            "true"
+        } else {
+            "false"
+        },
     );
     set("input_player1_analog_dpad_mode", "0");
     set("menu_disable_right_analog", "true");
@@ -647,7 +744,9 @@ fn override_settings(profile: &KbmProfile) -> Vec<(String, String)> {
     set("input_player1_device_reservation_type", "1");
     set(
         "input_player1_reserved_device",
-        &format!("{VIRTUAL_VENDOR_ID:04x}:{VIRTUAL_PRODUCT_ID:04x} {VIRTUAL_DEVICE_NAME}"),
+        &format!(
+            "{VIRTUAL_VENDOR_ID:04x}:{VIRTUAL_PRODUCT_ID:04x} {VIRTUAL_DEVICE_NAME}"
+        ),
     );
     for (key, axis) in RIGHT_STICK_AXIS_BINDS {
         set(key, axis);
@@ -671,7 +770,10 @@ fn override_settings(profile: &KbmProfile) -> Vec<(String, String)> {
         for &hk in RetroArchHotkey::all() {
             let name = hotkey_retroarch_cfg_key(hk);
             set(name, "nul");
-            set(&format!("{name}_btn"), &hotkey_virtual_btn_index(hk).to_string());
+            set(
+                &format!("{name}_btn"),
+                &hotkey_virtual_btn_index(hk).to_string(),
+            );
         }
     } else {
         // Default: hotkeys are plain RetroArch key bindings; the bridge never sees the keyboard.
@@ -715,7 +817,10 @@ fn managed_keys() -> std::collections::BTreeSet<String> {
     }
     // `_mbtn` lines are only written when bound; they are still ours to replace.
     for &action in KbmAction::all() {
-        keys.insert(format!("input_player1_{}_mbtn", action_retroarch_cfg_suffix(action)));
+        keys.insert(format!(
+            "input_player1_{}_mbtn",
+            action_retroarch_cfg_suffix(action)
+        ));
     }
     for &hk in RetroArchHotkey::all() {
         let name = hotkey_retroarch_cfg_key(hk);
@@ -766,8 +871,9 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
                 })
                 .collect();
             remaining.retain(|line| {
-                cfg_line_pair(line)
-                    .is_none_or(|(k, v)| !ours.contains(&(k.to_string(), v.to_string())))
+                cfg_line_pair(line).is_none_or(|(k, v)| {
+                    !ours.contains(&(k.to_string(), v.to_string()))
+                })
             });
         }
         while remaining.last().is_some_and(|l| l.trim().is_empty()) {
@@ -787,8 +893,12 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
     }
 
     if let Some(parent) = cfg_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create RetroArch override dir {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed to create RetroArch override dir {}",
+                parent.display()
+            )
+        })?;
     }
 
     let managed = managed_keys();
@@ -807,7 +917,11 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
     }
 
     out.push(BEGIN_OVERRIDE_MARKER.to_string());
-    out.extend(settings.iter().map(|(key, value)| format!("{key} = \"{value}\"")));
+    out.extend(
+        settings
+            .iter()
+            .map(|(key, value)| format!("{key} = \"{value}\"")),
+    );
     out.push(END_OVERRIDE_MARKER.to_string());
 
     let rendered = format!("{}\n", out.join("\n"));
@@ -832,7 +946,8 @@ mod tests {
         .unwrap();
         assert_eq!(desmume, "DeSmuME");
 
-        let (_, melonds, _) = resolve_core_for_rom(None, None, Path::new("/roms/nds/game.nds")).unwrap();
+        let (_, melonds, _) =
+            resolve_core_for_rom(None, None, Path::new("/roms/nds/game.nds")).unwrap();
         assert_eq!(melonds, "melonDS DS");
 
         let (_, citra, _) = resolve_core_for_rom(
@@ -843,7 +958,8 @@ mod tests {
         .unwrap();
         assert_eq!(citra, "Citra");
 
-        let (_, azahar, _) = resolve_core_for_rom(None, None, Path::new("/roms/3ds/game.3ds")).unwrap();
+        let (_, azahar, _) =
+            resolve_core_for_rom(None, None, Path::new("/roms/3ds/game.3ds")).unwrap();
         assert_eq!(azahar, "Azahar");
 
         let (_, lrps2, _) = resolve_core_for_rom(
@@ -874,23 +990,42 @@ mod tests {
     #[test]
     fn core_library_path_outranks_core_name_and_systems_are_named() {
         let ps2_rom = Path::new("/roms/ps2/game.iso");
-        let core = |path: Option<&str>, name: Option<&str>, rom: &Path| resolve_core_for_rom(path, name, rom).unwrap();
+        let core = |path: Option<&str>, name: Option<&str>, rom: &Path| {
+            resolve_core_for_rom(path, name, rom).unwrap()
+        };
         // The pcsx2 library serves "PCSX2" and "ParaLLEl PS2", never LRPS2.
-        assert_eq!(core(Some("/cores/pcsx2_libretro.so"), Some("LRPS2"), ps2_rom).1, "ParaLLEl PS2");
+        assert_eq!(
+            core(Some("/cores/pcsx2_libretro.so"), Some("LRPS2"), ps2_rom).1,
+            "ParaLLEl PS2"
+        );
         assert_eq!(core(None, Some("LRPS2"), ps2_rom).1, "LRPS2");
         assert_eq!(core(None, Some("PCSX2"), ps2_rom).1, "PCSX2");
         assert_eq!(core(None, None, ps2_rom).1, "ParaLLEl PS2");
         assert_eq!(core(None, None, ps2_rom).2, "Sony - PlayStation 2");
-        assert_eq!(core(None, None, Path::new("/roms/game.nds")).2, "Nintendo - Nintendo DS");
-        assert_eq!(core(None, None, Path::new("/roms/game.cci")).2, "Nintendo - Nintendo 3DS");
+        assert_eq!(
+            core(None, None, Path::new("/roms/game.nds")).2,
+            "Nintendo - Nintendo DS"
+        );
+        assert_eq!(
+            core(None, None, Path::new("/roms/game.cci")).2,
+            "Nintendo - Nintendo 3DS"
+        );
         // A core library given in the playlist is used as it is.
-        assert_eq!(core(Some("/cores/lrps2_libretro.so"), None, ps2_rom).0, PathBuf::from("/cores/lrps2_libretro.so"));
+        assert_eq!(
+            core(Some("/cores/lrps2_libretro.so"), None, ps2_rom).0,
+            PathBuf::from("/cores/lrps2_libretro.so")
+        );
         // Unknown systems keep the playlist's own core.
-        let (library, core_dir, system) =
-            core(Some("/cores/snes9x_libretro.so"), Some("Nintendo - SNES / SFC (Snes9x)"), Path::new("/roms/game.sfc"));
+        let (library, core_dir, system) = core(
+            Some("/cores/snes9x_libretro.so"),
+            Some("Nintendo - SNES / SFC (Snes9x)"),
+            Path::new("/roms/game.sfc"),
+        );
         assert_eq!(library, PathBuf::from("/cores/snes9x_libretro.so"));
         assert_eq!(core_dir, "Snes9x");
         assert_eq!(system, "Nintendo - SNES / SFC (Snes9x)");
-        assert!(resolve_core_for_rom(None, None, Path::new("/roms/game.sfc")).is_none());
+        assert!(
+            resolve_core_for_rom(None, None, Path::new("/roms/game.sfc")).is_none()
+        );
     }
 }

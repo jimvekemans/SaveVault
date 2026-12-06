@@ -1,40 +1,37 @@
 //! Finding games: `--scan`, `--detect`, `--protect`, `--launch`, `--update-db`, `--import-db`.
 
-use super::{Exit, arg, ensure_db, find_game_id, load, load_db};
-use crate::config::save_config;
-use crate::detect::db::{Refresh, UpdateOutcome, default_db_dir, import_manifest_file, update_database};
+use super::{CliResult, Exit, arg, ensure_db, find_game_id, load, load_db};
+use crate::context::AppContext;
+use crate::detect::db::{
+    Refresh, UpdateOutcome, import_manifest_file, update_database,
+};
 use crate::detect::{
-    AUTO_ENABLE_CONFIDENCE, Detection, LARGE_SECONDARY_ROOT_BYTES, ScanSummary, merge_scan_results,
-    scan_installed_games,
+    AUTO_ENABLE_CONFIDENCE, Detection, LARGE_SECONDARY_ROOT_BYTES, ScanSummary,
+    merge_scan_results, scan_installed_games,
 };
 use crate::models::{AccountSync, AppConfig, GameEntry};
 use crate::retroarch::{BridgeLifetime, launch_retroarch_game};
-use crate::steam_accounts::{DiscoveredSteamAccount, display_name_of, gather_steam_accounts};
-use anyhow::{Context, Result};
+use crate::steam_accounts::{
+    DiscoveredSteamAccount, display_name_of, gather_steam_accounts,
+};
+use anyhow::Context;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RunMode {
-    Apply,
-    /// Print what would change; write nothing.
-    Preview,
-}
-
-pub(super) fn run_scan(mode: RunMode) -> Result<Exit> {
-    let (config_path, mut config) = load()?;
-    let db = ensure_db(&config);
-    let scanned = scan_installed_games(&config.provider_libraries, db.as_ref(), config.config_roots());
+pub(super) fn run_scan(ctx: &AppContext) -> CliResult<Exit> {
+    let config_path = &ctx.paths().config_path;
+    let mut config = ctx.config_store().load(config_path)?;
+    let db = ensure_db(ctx, &config);
+    let scanned = scan_installed_games(
+        &config.provider_libraries,
+        db.as_ref(),
+        config.config_roots(),
+    );
     print_scanned_games(&config, &scanned);
 
     let summary = merge_scan_results(&mut config, scanned);
     print_scan_summary(&config, &summary);
-    match mode {
-        RunMode::Preview => println!("\nDry run: nothing was changed."),
-        RunMode::Apply => {
-            save_config(&config_path, &config)?;
-            println!("\nSaved. {} game(s) tracked.", config.games.len());
-        }
-    }
+    ctx.config_store().save(config_path, &config)?;
+    println!("\n{}", ctx.config_store().describe_save(&config));
     Ok(Exit::Success)
 }
 
@@ -42,7 +39,11 @@ fn print_scanned_games(config: &AppConfig, scanned: &[(GameEntry, Detection)]) {
     let discovered_accounts = gather_steam_accounts(&config.provider_libraries);
     println!("Installed games found: {}\n", scanned.len());
     for (game, detection) in scanned {
-        let mark = if detection.info.confidence >= AUTO_ENABLE_CONFIDENCE { "ok " } else { " ? " };
+        let mark = if detection.info.confidence >= AUTO_ENABLE_CONFIDENCE {
+            "ok "
+        } else {
+            " ? "
+        };
         println!(
             "[{mark}] [{:<10}] {:<44} {:>3}%  {}",
             game.provider.display_name(),
@@ -82,7 +83,11 @@ fn print_detected_locations(
         );
     }
     for root in &detection.configs {
-        println!("        settings: {} ({} file(s))", root.path.display(), root.stats.files);
+        println!(
+            "        settings: {} ({} file(s))",
+            root.path.display(),
+            root.stats.files
+        );
     }
     for source in &detection.mod_sources {
         println!("        mods: {} ({})", source.path.display(), source.label);
@@ -112,7 +117,11 @@ fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
         }
     }
     for added in &summary.account_folders_added {
-        let game = config.games.iter().find(|g| g.id == added.game).map_or(added.game.as_str(), |g| g.name.as_str());
+        let game = config
+            .games
+            .iter()
+            .find(|g| g.id == added.game)
+            .map_or(added.game.as_str(), |g| g.name.as_str());
         let note = match added.sync {
             AccountSync::On => String::new(),
             AccountSync::Off => format!(
@@ -128,11 +137,15 @@ fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
     }
 }
 
-pub(super) fn run_protect(args: &[String]) -> Result<Exit> {
+pub(super) fn run_protect(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
     let needle = arg(args, 1, "game or provider")?.to_lowercase();
-    let (config_path, mut config) = load()?;
-    let db = load_db();
-    let scanned = scan_installed_games(&config.provider_libraries, db.as_ref(), config.config_roots());
+    let (config_path, mut config) = load(ctx)?;
+    let db = load_db(ctx);
+    let scanned = scan_installed_games(
+        &config.provider_libraries,
+        db.as_ref(),
+        config.config_roots(),
+    );
     let mut added = Vec::new();
     for (game, _) in scanned {
         let matches = game.id.as_str().to_lowercase().contains(&needle)
@@ -145,24 +158,39 @@ pub(super) fn run_protect(args: &[String]) -> Result<Exit> {
             config.games.push(game);
         }
     }
-    save_config(&config_path, &config)?;
-    println!("Protected {} matching game(s): {}", added.len(), added.join(", "));
+    ctx.config_store().save(&config_path, &config)?;
+    println!(
+        "Protected {} matching game(s): {}",
+        added.len(),
+        added.join(", ")
+    );
     Ok(Exit::Success)
 }
 
-pub(super) fn run_launch(args: &[String]) -> Result<Exit> {
+pub(super) fn run_launch(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
     let needle = arg(args, 1, "game")?;
-    let (config_path, config) = load()?;
+    let (config_path, config) = load(ctx)?;
     let id = find_game_id(&config, needle)?;
-    let game = config.games.iter().find(|g| g.id == id).context("game vanished")?;
-    let pid = launch_retroarch_game(&config_path, &config, game, BridgeLifetime::EndsWithRetroArch)?;
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == id)
+        .context("game vanished")?;
+    let pid = launch_retroarch_game(
+        &config_path,
+        &config,
+        game,
+        BridgeLifetime::EndsWithRetroArch,
+    )?;
     println!("Launched {} in RetroArch (PID {pid}).", game.name);
     Ok(Exit::Success)
 }
 
-pub(super) fn run_update_db() -> Result<Exit> {
-    match update_database(&default_db_dir(), Refresh::Now)? {
-        UpdateOutcome::Updated { games } => println!("Save location database updated: {games} games."),
+pub(super) fn run_update_db(ctx: &AppContext) -> CliResult<Exit> {
+    match update_database(&ctx.paths().db_dir, Refresh::Now)? {
+        UpdateOutcome::Updated { games } => {
+            println!("Save location database updated: {games} games.")
+        }
         UpdateOutcome::NotModified | UpdateOutcome::Fresh => {
             println!("Save location database is already current.")
         }
@@ -170,9 +198,9 @@ pub(super) fn run_update_db() -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-pub(super) fn run_import_db(args: &[String]) -> Result<Exit> {
+pub(super) fn run_import_db(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
     let manifest = Path::new(arg(args, 1, "manifest file")?);
-    let games = import_manifest_file(manifest, &default_db_dir())?;
+    let games = import_manifest_file(manifest, &ctx.paths().db_dir)?;
     println!("Save location database built from file: {games} games.");
     Ok(Exit::Success)
 }

@@ -13,14 +13,16 @@
 use crate::chunker::{normalize_rel_path, sha256_file};
 use crate::git_ops::Revision;
 use crate::models::{
-    AppConfig, CommitInfo, FinishedTrial, GameEntry, GameId, GameSyncState, RemoteMode, SaveRoot, TrialCheckpoint,
-    TrialRevert, TrialSession, PRIMARY_ROOT_ID,
+    AppConfig, CommitInfo, FinishedTrial, GameEntry, GameId, GameSyncState,
+    PRIMARY_ROOT_ID, RemoteMode, SaveRoot, TrialCheckpoint, TrialRevert, TrialSession,
 };
 use crate::profiles::{ProfileStart, create_profile, switch_profile};
-use crate::safety::{BackupInfo, create_safety_backup, extract_zip_safely, write_roots_zip};
+use crate::safety::{
+    BackupInfo, create_safety_backup, extract_zip_safely, write_roots_zip,
+};
 use crate::sync_engine::{
-    ConflictOverride, CrossProvider, SyncOptions, collect_root_files, extract_profile_at, live_state, restore_root_from,
-    sync_games,
+    ConflictOverride, CrossProvider, SyncOptions, collect_root_files,
+    extract_profile_at, live_state, restore_root_from, sync_games,
 };
 use crate::watcher::{ProcessLister, probes_for, running_games};
 use anyhow::{Context, Result, bail};
@@ -143,7 +145,9 @@ pub fn ensure_not_in_trial(game: &GameEntry) -> Result<()> {
 /// One line describing a snapshot, stored with the trial and shown in the banner.
 pub fn describe_commit(commit: &CommitInfo) -> String {
     match &commit.label {
-        Some(label) => format!("{} · {} ({})", commit.timestamp, label, commit.short_hash),
+        Some(label) => {
+            format!("{} · {} ({})", commit.timestamp, label, commit.short_hash)
+        }
         None => format!("{} ({})", commit.timestamp, commit.short_hash),
     }
 }
@@ -162,12 +166,16 @@ fn prepare_live(game: &GameEntry) {
     if crate::registry::is_active(game)
         && fs::create_dir_all(crate::registry::staging_dir(game)).is_ok()
     {
-        let _ = crate::registry::refresh_export(game, crate::registry::ExportEffort::Full);
+        let _ =
+            crate::registry::refresh_export(game, crate::registry::ExportEffort::Full);
     }
 }
 
 fn existing_roots(game: &GameEntry) -> Vec<SaveRoot> {
-    game.active_roots().into_iter().filter(|r| r.path.is_dir()).collect()
+    game.active_roots()
+        .into_iter()
+        .filter(|r| r.path.is_dir())
+        .collect()
 }
 
 /// Hashes every live file of the game's active roots (key: path, prefixed with the folder's
@@ -175,12 +183,28 @@ fn existing_roots(game: &GameEntry) -> Vec<SaveRoot> {
 fn hash_live(config: &AppConfig, game: &GameEntry) -> Result<FileMap> {
     let mut map = FileMap::new();
     for root in existing_roots(game) {
-        let prefix = if root.id == PRIMARY_ROOT_ID { String::new() } else { format!("{}: ", root.label) };
-        for rel in collect_root_files(&root, &game.exclude_globs, &config.global_exclude_globs)? {
+        let prefix = if root.id == PRIMARY_ROOT_ID {
+            String::new()
+        } else {
+            format!("{}: ", root.label)
+        };
+        for rel in collect_root_files(
+            &root,
+            &game.exclude_globs,
+            &config.global_exclude_globs,
+        )? {
             let full = root.path.join(&rel);
-            let Ok(meta) = fs::metadata(&full) else { continue };
+            let Ok(meta) = fs::metadata(&full) else {
+                continue;
+            };
             let sha256 = sha256_file(&full)?;
-            map.insert(format!("{prefix}{}", normalize_rel_path(&rel)), FileSig { size: meta.len(), sha256 });
+            map.insert(
+                format!("{prefix}{}", normalize_rel_path(&rel)),
+                FileSig {
+                    size: meta.len(),
+                    sha256,
+                },
+            );
         }
     }
     Ok(map)
@@ -220,7 +244,12 @@ fn diff_maps(before: &FileMap, after: &FileMap) -> Vec<TrialChange> {
 
 /// Makes every active root equal to the saves in `origin.zip` (a root that had no files is
 /// emptied).
-fn put_back_origin(config: &AppConfig, game: &GameEntry, trial: &TrialSession, dir: &Path) -> Result<usize> {
+fn put_back_origin(
+    config: &AppConfig,
+    game: &GameEntry,
+    trial: &TrialSession,
+    dir: &Path,
+) -> Result<usize> {
     let zip = dir.join(ORIGIN_ZIP);
     let tmp = TempDir::new()?;
     if zip.is_file() {
@@ -257,7 +286,12 @@ fn backup_info(config: &AppConfig, game: &GameEntry, reason: &str) -> BackupInfo
 /// Puts the saves of `commit` into the game's folders for a while. The saves that are live
 /// now are backed up first (a normal snapshot, plus a private zip used to revert).
 /// Returns the number of files put in place.
-pub fn start_trial(config: &mut AppConfig, game_id: &GameId, commit: &Revision, opts: TrialOptions) -> Result<usize> {
+pub fn start_trial(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    commit: &Revision,
+    opts: TrialOptions,
+) -> Result<usize> {
     let idx = game_index(config, game_id)?;
     let game = config.games[idx].clone();
     ensure_not_in_trial(&game)?;
@@ -265,10 +299,16 @@ pub fn start_trial(config: &mut AppConfig, game_id: &GameId, commit: &Revision, 
         bail!("{} has no save folder on this PC yet.", game.name);
     }
     if game.sync_state.conflict.is_some() {
-        bail!("Resolve the pending save conflict for {} before trying another save.", game.name);
+        bail!(
+            "Resolve the pending save conflict for {} before trying another save.",
+            game.name
+        );
     }
     if game.install_dir.as_deref() == Some(game.save_dir.as_path()) {
-        bail!("{}: the save folder points to the game's install folder; set a dedicated save folder first.", game.name);
+        bail!(
+            "{}: the save folder points to the game's install folder; set a dedicated save folder first.",
+            game.name
+        );
     }
     if game.active_roots().is_empty() {
         bail!("Every save folder of {} is switched off.", game.name);
@@ -277,7 +317,8 @@ pub fn start_trial(config: &mut AppConfig, game_id: &GameId, commit: &Revision, 
         bail!("Close {} before trying another save.", game.name);
     }
 
-    let (_extracted_tmp, extracted) = extract_profile_at(config, &game, &game.active_profile, commit.as_str())?;
+    let (_extracted_tmp, extracted) =
+        extract_profile_at(config, &game, &game.active_profile, commit.as_str())?;
     if extracted.is_empty() {
         bail!("That snapshot has no files for {}.", game.name);
     }
@@ -291,15 +332,18 @@ pub fn start_trial(config: &mut AppConfig, game_id: &GameId, commit: &Revision, 
             ..Default::default()
         },
     )?;
-    if let Some((_, reason)) = outcome
-        .skipped
-        .iter()
-        .find(|(id, reason)| id == game_id && (reason.needs_attention() || *reason == crate::sync_engine::SkipReason::GameRunning))
-    {
+    if let Some((_, reason)) = outcome.skipped.iter().find(|(id, reason)| {
+        id == game_id
+            && (reason.needs_attention()
+                || *reason == crate::sync_engine::SkipReason::GameRunning)
+    }) {
         bail!("Your current saves could not be backed up first: {reason}.");
     }
     if outcome.conflicts.iter().any(|id| id == game_id) {
-        bail!("Resolve the pending save conflict for {} before trying another save.", game.name);
+        bail!(
+            "Resolve the pending save conflict for {} before trying another save.",
+            game.name
+        );
     }
     let game = config.games[idx].clone();
 
@@ -369,14 +413,23 @@ pub fn start_trial(config: &mut AppConfig, game_id: &GameId, commit: &Revision, 
     trial.baseline_fingerprint = live_state(config, &game).fingerprint;
 
     let slot = &mut config.games[idx];
-    slot.last_sync_status = Some(format!("Trial: using {} (reverts {})", trial.source_label, trial.revert.display_name()));
+    slot.last_sync_status = Some(format!(
+        "Trial: using {} (reverts {})",
+        trial.source_label,
+        trial.revert.display_name()
+    ));
     slot.trial = Some(trial);
     Ok(restored)
 }
 
 // ---- Checkpoints ----------------------------------------------------------------------
 
-fn checkpoint_inner(config: &AppConfig, game: &GameEntry, trial: &mut TrialSession, reason: &str) -> Result<()> {
+fn checkpoint_inner(
+    config: &AppConfig,
+    game: &GameEntry,
+    trial: &mut TrialSession,
+    reason: &str,
+) -> Result<()> {
     if !trial.track_changes {
         return Ok(());
     }
@@ -416,7 +469,11 @@ fn checkpoint_inner(config: &AppConfig, game: &GameEntry, trial: &mut TrialSessi
 }
 
 /// Records what the game changed so far (no-op unless the trial tracks changes).
-pub fn checkpoint_trial(config: &mut AppConfig, game_id: &GameId, reason: &str) -> Result<()> {
+pub fn checkpoint_trial(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    reason: &str,
+) -> Result<()> {
     let idx = game_index(config, game_id)?;
     let game = config.games[idx].clone();
     let Some(mut trial) = game.trial.clone() else {
@@ -429,7 +486,12 @@ pub fn checkpoint_trial(config: &mut AppConfig, game_id: &GameId, reason: &str) 
 
 /// The files changed at checkpoint `n` of a trial (active or finished), compared with what the
 /// trial started with.
-pub fn trial_changes(config: &AppConfig, game: &GameEntry, trial_id: &str, n: u32) -> Vec<TrialChange> {
+pub fn trial_changes(
+    config: &AppConfig,
+    game: &GameEntry,
+    trial_id: &str,
+    n: u32,
+) -> Vec<TrialChange> {
     let dir = trial_dir(config, game, trial_id);
     fs::read_to_string(checkpoint_json(&dir, n))
         .ok()
@@ -438,7 +500,12 @@ pub fn trial_changes(config: &AppConfig, game: &GameEntry, trial_id: &str, n: u3
 }
 
 /// Whether checkpoint `n` holds files that can be put back.
-pub fn checkpoint_has_files(config: &AppConfig, game: &GameEntry, trial_id: &str, n: u32) -> bool {
+pub fn checkpoint_has_files(
+    config: &AppConfig,
+    game: &GameEntry,
+    trial_id: &str,
+    n: u32,
+) -> bool {
     checkpoint_zip(&trial_dir(config, game, trial_id), n).is_file()
 }
 
@@ -449,7 +516,12 @@ pub fn changed_since_start(trial: &TrialSession, live_fingerprint: &str) -> bool
 
 // ---- End ------------------------------------------------------------------------------
 
-fn finish_history(config: &AppConfig, game: &mut GameEntry, trial: &TrialSession, outcome: &str) {
+fn finish_history(
+    config: &AppConfig,
+    game: &mut GameEntry,
+    trial: &TrialSession,
+    outcome: &str,
+) {
     let dir = trial_dir(config, game, &trial.id);
     let _ = fs::remove_file(dir.join(ORIGIN_ZIP));
     let _ = fs::remove_file(dir.join(BASELINE_JSON));
@@ -476,23 +548,54 @@ fn finish_history(config: &AppConfig, game: &mut GameEntry, trial: &TrialSession
     }
 }
 
+/// Whether [`end_trial`] refuses to overwrite files while the game process is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningGuard {
+    RefuseIfRunning,
+    IgnoreRunning,
+}
+
+/// Whether [`settle_on_startup`] also finishes trials marked [`TrialRevert::WhenAppCloses`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleScope {
+    GameCloseOnly,
+    IncludeAppClose,
+}
+
 /// Ends the trial of `game_id`.
 ///
 /// `Revert` puts the saves from before the trial back (the trial's files are first zipped to the
 /// safety folder) and restores the sync bookkeeping so the next backup sees "nothing changed".
 /// `Keep` turns the current files into the player's saves and snapshots them right away.
-/// While the game is running this refuses unless `force`.
 pub fn end_trial(
     config: &mut AppConfig,
     game_id: &GameId,
     end: TrialEnd,
-    force: bool,
+    running_guard: RunningGuard,
     remote: RemoteMode,
+) -> Result<TrialEndReport> {
+    let running = match running_guard {
+        RunningGuard::RefuseIfRunning => running_ids(config),
+        RunningGuard::IgnoreRunning => BTreeSet::new(),
+    };
+    end_trial_with_running(config, game_id, end, running_guard, remote, &running)
+}
+
+fn end_trial_with_running(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    end: TrialEnd,
+    running_guard: RunningGuard,
+    remote: RemoteMode,
+    running: &BTreeSet<GameId>,
 ) -> Result<TrialEndReport> {
     let idx = game_index(config, game_id)?;
     let mut game = config.games[idx].clone();
-    let mut trial = game.trial.clone().context("That game is not in a temporary trial.")?;
-    if !force && is_running(config, game_id) {
+    let mut trial = game
+        .trial
+        .clone()
+        .context("That game is not in a temporary trial.")?;
+    if running_guard == RunningGuard::RefuseIfRunning && running.contains(game_id) {
         bail!("Close {} first.", game.name);
     }
     let mut report = TrialEndReport::default();
@@ -501,7 +604,9 @@ pub fn end_trial(
         TrialEnd::Keep => "kept",
     };
     if let Err(err) = checkpoint_inner(config, &game, &mut trial, reason) {
-        report.notes.push(format!("The change log could not be completed: {err:#}"));
+        report
+            .notes
+            .push(format!("The change log could not be completed: {err:#}"));
     }
 
     match end {
@@ -516,7 +621,8 @@ pub fn end_trial(
                 live_fingerprint: Some(fingerprint),
                 ..game.sync_state.clone()
             };
-            game.last_sync_status = Some("Reverted to the saves from before the trial".to_string());
+            game.last_sync_status =
+                Some("Reverted to the saves from before the trial".to_string());
             finish_history(config, &mut game, &trial, "reverted");
             game.trial = None;
             config.games[idx] = game;
@@ -533,7 +639,10 @@ pub fn end_trial(
                 SyncOptions {
                     remote,
                     on_conflict: ConflictOverride::KeepLocal,
-                    subject_override: Some(format!("Kept trial of {}", trial.source_label)),
+                    subject_override: Some(format!(
+                        "Kept trial of {}",
+                        trial.source_label
+                    )),
                     ..Default::default()
                 },
             )?;
@@ -545,13 +654,14 @@ pub fn end_trial(
 /// Finishes trials that should already be over: SaveVault was closed (or crashed) since they
 /// began, or their game closed while SaveVault was off.
 ///
-/// `include_app_mode` is false when another SaveVault window is open (it may still be the one
-/// the "when SaveVault closes" trial belongs to). Games in `running` are left alone.
+/// Use [`SettleScope::GameCloseOnly`] when another SaveVault window is open (it may still be
+/// the one a "when SaveVault closes" trial belongs to). Games in `running` are left alone.
 pub fn settle_on_startup(
     config: &mut AppConfig,
     running: &BTreeSet<GameId>,
-    include_app_mode: bool,
+    scope: SettleScope,
 ) -> Vec<(GameId, Result<TrialEndReport>)> {
+    let include_app_mode = scope == SettleScope::IncludeAppClose;
     let due: Vec<GameId> = config
         .games
         .iter()
@@ -570,7 +680,14 @@ pub fn settle_on_startup(
         .collect();
     due.into_iter()
         .map(|id| {
-            let result = end_trial(config, &id, TrialEnd::Revert, true, RemoteMode::LocalOnly);
+            let result = end_trial_with_running(
+                config,
+                &id,
+                TrialEnd::Revert,
+                RunningGuard::IgnoreRunning,
+                RemoteMode::LocalOnly,
+                running,
+            );
             (id, result)
         })
         .collect()
@@ -580,7 +697,12 @@ pub fn settle_on_startup(
 
 /// Puts the files of checkpoint `n` of a finished trial back into the game's folders (the
 /// current files are zipped to the safety folder first). The next backup snapshots them.
-pub fn apply_checkpoint(config: &mut AppConfig, game_id: &GameId, trial_id: &str, n: u32) -> Result<usize> {
+pub fn apply_checkpoint(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    trial_id: &str,
+    n: u32,
+) -> Result<usize> {
     let idx = game_index(config, game_id)?;
     let game = config.games[idx].clone();
     ensure_not_in_trial(&game)?;
@@ -601,7 +723,8 @@ pub fn apply_checkpoint(config: &mut AppConfig, game_id: &GameId, trial_id: &str
             files += restore_root_from(config, &game, &root, &src)?;
         }
     }
-    config.games[idx].last_sync_status = Some("Put back the result of a trial".to_string());
+    config.games[idx].last_sync_status =
+        Some("Put back the result of a trial".to_string());
     Ok(files)
 }
 
@@ -625,7 +748,13 @@ pub fn checkpoint_to_new_profile(
     if !checkpoint_has_files(config, &config.games[idx].clone(), trial_id, n) {
         bail!("That checkpoint has no saved files.");
     }
-    let profile = create_profile(config, game_id, name, &format!("Result of a trial of {source_label}"), ProfileStart::Empty)?;
+    let profile = create_profile(
+        config,
+        game_id,
+        name,
+        &format!("Result of a trial of {source_label}"),
+        ProfileStart::Empty,
+    )?;
     switch_profile(config, game_id, &profile, remote)?;
     let files = apply_checkpoint(config, game_id, trial_id, n)?;
     sync_games(
@@ -634,7 +763,10 @@ pub fn checkpoint_to_new_profile(
         SyncOptions {
             remote,
             on_conflict: ConflictOverride::KeepLocal,
-            subject_override: Some(format!("Trial result saved as profile \"{}\"", name.trim())),
+            subject_override: Some(format!(
+                "Trial result saved as profile \"{}\"",
+                name.trim()
+            )),
             cross_provider: CrossProvider::Skip,
             ..Default::default()
         },
@@ -643,7 +775,11 @@ pub fn checkpoint_to_new_profile(
 }
 
 /// Deletes a finished trial and its files.
-pub fn delete_finished_trial(config: &mut AppConfig, game_id: &GameId, trial_id: &str) -> Result<()> {
+pub fn delete_finished_trial(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    trial_id: &str,
+) -> Result<()> {
     let idx = game_index(config, game_id)?;
     let game = config.games[idx].clone();
     let _ = fs::remove_dir_all(trial_dir(config, &game, trial_id));
@@ -652,16 +788,68 @@ pub fn delete_finished_trial(config: &mut AppConfig, game_id: &GameId, trial_id:
 }
 
 /// Deletes every finished trial and its local folder for `game_id`. Refuses if a trial is active.
-pub fn delete_all_trials_for_game(config: &mut AppConfig, game_id: &GameId) -> Result<usize> {
+pub fn delete_all_trials_for_game(
+    config: &mut AppConfig,
+    game_id: &GameId,
+) -> Result<usize> {
     let idx = game_index(config, game_id)?;
     let game = config.games[idx].clone();
     ensure_not_in_trial(&game)?;
     let dir = game_trials_dir(config, &game);
     if dir.exists() {
-        fs::remove_dir_all(&dir)
-            .with_context(|| format!("Failed to remove trial folder {}", dir.display()))?;
+        fs::remove_dir_all(&dir).with_context(|| {
+            format!("Failed to remove trial folder {}", dir.display())
+        })?;
     }
     let cleared = config.games[idx].trial_history.len();
     config.games[idx].trial_history.clear();
     Ok(cleared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Provider;
+    use tempfile::TempDir;
+
+    #[test]
+    fn end_trial_refuses_running_game_under_refuse_if_running_guard() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = crate::config::default_config();
+        cfg.local_repo_path = tmp.path().join("repo");
+        let id = GameId::new("steam:running_game");
+        cfg.games.push(GameEntry {
+            id: id.clone(),
+            name: "Running Game".to_string(),
+            game_slug: "running_game".to_string(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("saves"),
+            trial: Some(TrialSession {
+                id: "t1".into(),
+                started_at: Utc::now(),
+                source_commit: "abc".into(),
+                source_label: "snap".into(),
+                revert: TrialRevert::Manual,
+                track_changes: false,
+                game_ran: false,
+                deferred: false,
+                baseline_fingerprint: String::new(),
+                origin_files: 1,
+                checkpoints: Vec::new(),
+            }),
+            ..Default::default()
+        });
+        let running: BTreeSet<GameId> = [id.clone()].into();
+        let err = end_trial_with_running(
+            &mut cfg,
+            &id,
+            TrialEnd::Revert,
+            RunningGuard::RefuseIfRunning,
+            RemoteMode::LocalOnly,
+            &running,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Close Running Game first"), "{err}");
+    }
 }

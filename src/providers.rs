@@ -1,7 +1,9 @@
 use crate::launchers::{WindowsDrive, gather_windows_drives};
-use crate::vdf::parse_vdf;
 use crate::models::GameId;
-use crate::models::{GameEntry, Platform, Provider, ProviderLibraryConfig, SyncSelectionMode};
+use crate::models::{
+    GameEntry, Platform, Provider, ProviderLibraryConfig, SyncSelectionMode,
+};
+use crate::vdf::parse_vdf;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -56,7 +58,11 @@ pub fn slugify_game_name(name: &str) -> String {
 }
 
 /// Returns platform-specific default game library paths for the requested provider.
-pub fn default_library_paths(provider: Provider, platform: Platform, home: &Path) -> Vec<PathBuf> {
+pub fn default_library_paths(
+    provider: Provider,
+    platform: Platform,
+    home: &Path,
+) -> Vec<PathBuf> {
     match (provider, platform) {
         (Provider::Steam, Platform::Linux) => vec![
             home.join(".local/share/Steam"),
@@ -159,7 +165,10 @@ pub fn default_library_paths(provider: Provider, platform: Platform, home: &Path
 }
 
 /// Builds default provider library configurations for the host platform.
-pub fn default_provider_libraries(platform: Platform, home: &Path) -> Vec<ProviderLibraryConfig> {
+pub fn default_provider_libraries(
+    platform: Platform,
+    home: &Path,
+) -> Vec<ProviderLibraryConfig> {
     Provider::all()
         .iter()
         .map(|&provider| ProviderLibraryConfig {
@@ -172,9 +181,13 @@ pub fn default_provider_libraries(platform: Platform, home: &Path) -> Vec<Provid
 
 /// Scans all enabled provider library paths and returns discovered game entries.
 pub fn scan_provider_libraries(libraries: &[ProviderLibraryConfig]) -> Vec<GameEntry> {
-    let enabled: Vec<&ProviderLibraryConfig> = libraries.iter().filter(|l| l.enabled).collect();
+    let enabled: Vec<&ProviderLibraryConfig> =
+        libraries.iter().filter(|l| l.enabled).collect();
     let mut found = FoundGames::default();
-    for library in enabled.iter().filter(|l| !is_windows_only_launcher(l.provider)) {
+    for library in enabled
+        .iter()
+        .filter(|l| !is_windows_only_launcher(l.provider))
+    {
         found.add_launcher_games(gather_launcher_games(library));
     }
     // Non-Steam shortcuts live in Steam's own files, so they follow the Steam library toggle
@@ -185,7 +198,10 @@ pub fn scan_provider_libraries(libraries: &[ProviderLibraryConfig]) -> Vec<GameE
     // Windows-only launchers are looked for in the Wine prefixes the launchers above found.
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let drives = gather_windows_drives(Platform::current(), &found.games, &home);
-    for library in enabled.iter().filter(|l| is_windows_only_launcher(l.provider)) {
+    for library in enabled
+        .iter()
+        .filter(|l| is_windows_only_launcher(l.provider))
+    {
         found.add_launcher_games(gather_windows_launcher_games(library, &drives));
     }
     found.drop_launcher_apps_with_found_games();
@@ -193,7 +209,10 @@ pub fn scan_provider_libraries(libraries: &[ProviderLibraryConfig]) -> Vec<GameE
 }
 
 fn is_windows_only_launcher(provider: Provider) -> bool {
-    matches!(provider, Provider::Rockstar | Provider::BattleNet | Provider::Humble)
+    matches!(
+        provider,
+        Provider::Rockstar | Provider::BattleNet | Provider::Humble
+    )
 }
 
 fn gather_launcher_games(library: &ProviderLibraryConfig) -> Vec<GameEntry> {
@@ -214,19 +233,34 @@ fn gather_launcher_games(library: &ProviderLibraryConfig) -> Vec<GameEntry> {
     }
 }
 
-fn gather_windows_launcher_games(library: &ProviderLibraryConfig, drives: &[WindowsDrive]) -> Vec<GameEntry> {
+fn gather_windows_launcher_games(
+    library: &ProviderLibraryConfig,
+    drives: &[WindowsDrive],
+) -> Vec<GameEntry> {
     let paths = &library.library_paths;
     match library.provider {
-        Provider::Rockstar => crate::launchers::rockstar::gather_rockstar_games(drives, paths),
-        Provider::BattleNet => crate::launchers::battlenet::gather_battlenet_games(drives, paths),
-        Provider::Humble => crate::launchers::humble::gather_humble_games(drives, paths),
+        Provider::Rockstar => {
+            crate::launchers::rockstar::gather_rockstar_games(drives, paths)
+        }
+        Provider::BattleNet => {
+            crate::launchers::battlenet::gather_battlenet_games(drives, paths)
+        }
+        Provider::Humble => {
+            crate::launchers::humble::gather_humble_games(drives, paths)
+        }
         _ => Vec::new(),
     }
 }
 
 /// Slugs other launchers give the Windows-only launcher apps themselves.
-const LAUNCHER_APP_SLUGS: [&str; 6] =
-    ["battle_net", "blizzard_battle_net", "battlenet", "rockstar_games_launcher", "humble_app", "humble"];
+const LAUNCHER_APP_SLUGS: [&str; 6] = [
+    "battle_net",
+    "blizzard_battle_net",
+    "battlenet",
+    "rockstar_games_launcher",
+    "humble_app",
+    "humble",
+];
 
 /// Games found so far in one scan; the first launcher to report an id keeps it.
 #[derive(Default)]
@@ -240,7 +274,12 @@ impl FoundGames {
         // A launcher's own bookkeeping folders are not games, whichever folder was scanned.
         let games = entries
             .into_iter()
-            .filter(|entry| !entry.install_dir.as_deref().is_some_and(is_launcher_metadata_dir))
+            .filter(|entry| {
+                !entry
+                    .install_dir
+                    .as_deref()
+                    .is_some_and(is_launcher_metadata_dir)
+            })
             .collect();
         self.add_games(games);
     }
@@ -268,19 +307,28 @@ impl FoundGames {
                 .prefix_dir
                 .as_ref()
                 .is_some_and(|prefix| prefixes_with_launcher_games.contains(prefix));
-            !(is_launcher_app && games_found_inside && !is_windows_only_launcher(game.provider))
+            !(is_launcher_app
+                && games_found_inside
+                && !is_windows_only_launcher(game.provider))
         });
     }
 
     fn into_sorted(mut self) -> Vec<GameEntry> {
-        self.games.sort_by(|a, b| a.game_slug.cmp(&b.game_slug).then(a.provider.cmp(&b.provider)));
+        self.games.sort_by(|a, b| {
+            a.game_slug
+                .cmp(&b.game_slug)
+                .then(a.provider.cmp(&b.provider))
+        });
         self.games
     }
 }
 
 /// Merges newly discovered games into an existing list without overwriting user customizations.
 /// Also flags multi-provider matches when a newly added slug exists on another provider.
-pub fn merge_discovered_games(existing: &mut Vec<GameEntry>, discovered: Vec<GameEntry>) -> usize {
+pub fn merge_discovered_games(
+    existing: &mut Vec<GameEntry>,
+    discovered: Vec<GameEntry>,
+) -> usize {
     let mut added = 0;
     for entry in discovered {
         if !existing.iter().any(|g| g.id == entry.id) {
@@ -292,7 +340,9 @@ pub fn merge_discovered_games(existing: &mut Vec<GameEntry>, discovered: Vec<Gam
 }
 
 /// Returns a sorted map of `game_slug -> providers` for games present on two or more providers.
-pub fn find_multi_provider_groups(games: &[GameEntry]) -> BTreeMap<String, Vec<Provider>> {
+pub fn find_multi_provider_groups(
+    games: &[GameEntry],
+) -> BTreeMap<String, Vec<Provider>> {
     let mut grouped: BTreeMap<String, BTreeSet<Provider>> = BTreeMap::new();
     for game in games {
         grouped
@@ -347,7 +397,10 @@ pub fn normalize_prefix_dir(prefix: &Path) -> Option<PathBuf> {
 pub fn heroic_wine_prefix(app_id: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(cfg) = dirs::config_dir() {
-        candidates.push(cfg.join("heroic/GamesConfig").join(format!("{app_id}.json")));
+        candidates.push(
+            cfg.join("heroic/GamesConfig")
+                .join(format!("{app_id}.json")),
+        );
     }
     if let Some(home) = dirs::home_dir() {
         candidates.push(
@@ -409,48 +462,57 @@ fn scan_steam_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
     }
 
     for root in &all_roots {
-        let steamapps = if root.file_name().and_then(|n| n.to_str()) == Some("steamapps") {
-            root.clone()
-        } else {
-            root.join("steamapps")
-        };
+        let steamapps =
+            if root.file_name().and_then(|n| n.to_str()) == Some("steamapps") {
+                root.clone()
+            } else {
+                root.join("steamapps")
+            };
 
         let mut found_manifest = false;
         if let Ok(entries) = fs::read_dir(&steamapps) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if fname.starts_with("appmanifest_") && fname.ends_with(".acf")
+                if fname.starts_with("appmanifest_")
+                    && fname.ends_with(".acf")
                     && let Ok(content) = fs::read_to_string(&path)
-                        && let Some(SteamAppManifest { appid, name, installdir }) = parse_steam_acf(&content) {
-                            found_manifest = true;
-                            if is_steam_runtime_or_tool(&name) {
-                                continue;
-                            }
-                            let install_path = steamapps.join("common").join(&installdir);
-                            let save_dir = resolve_steam_save_dir(
-                                &all_roots,
-                                &steamapps,
-                                &appid,
-                                &name,
-                                &install_path,
-                            );
-                            let mut entry = make_game_entry(
-                                Provider::Steam,
-                                name,
-                                Some(appid.clone()),
-                                Some(install_path),
-                                save_dir,
-                            );
-                            entry.prefix_dir = all_roots
-                                .iter()
-                                .map(|r| steamapps_dir_of(r))
-                                .chain(std::iter::once(steamapps.clone()))
-                                .find_map(|sa| normalize_prefix_dir(&sa.join("compatdata").join(&appid)));
-                            entry.library_root = steam_userdata_root(&all_roots)
-                                .or_else(|| steamapps.parent().map(Path::to_path_buf));
-                            results.push(entry);
-                        }
+                    && let Some(SteamAppManifest {
+                        appid,
+                        name,
+                        installdir,
+                    }) = parse_steam_acf(&content)
+                {
+                    found_manifest = true;
+                    if is_steam_runtime_or_tool(&name) {
+                        continue;
+                    }
+                    let install_path = steamapps.join("common").join(&installdir);
+                    let save_dir = resolve_steam_save_dir(
+                        &all_roots,
+                        &steamapps,
+                        &appid,
+                        &name,
+                        &install_path,
+                    );
+                    let mut entry = make_game_entry(
+                        Provider::Steam,
+                        name,
+                        Some(appid.clone()),
+                        Some(install_path),
+                        save_dir,
+                    );
+                    entry.prefix_dir = all_roots
+                        .iter()
+                        .map(|r| steamapps_dir_of(r))
+                        .chain(std::iter::once(steamapps.clone()))
+                        .find_map(|sa| {
+                            normalize_prefix_dir(&sa.join("compatdata").join(&appid))
+                        });
+                    entry.library_root = steam_userdata_root(&all_roots)
+                        .or_else(|| steamapps.parent().map(Path::to_path_buf));
+                    results.push(entry);
+                }
             }
         }
 
@@ -472,7 +534,10 @@ fn steamapps_dir_of(root: &Path) -> PathBuf {
 
 /// The Steam root that holds `userdata` (games on secondary drives still keep it there).
 fn steam_userdata_root(all_roots: &[PathBuf]) -> Option<PathBuf> {
-    all_roots.iter().find(|r| r.join("userdata").is_dir()).cloned()
+    all_roots
+        .iter()
+        .find(|r| r.join("userdata").is_dir())
+        .cloned()
 }
 
 fn is_steam_runtime_or_tool(name: &str) -> bool {
@@ -729,9 +794,10 @@ fn scan_gog_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         // Check Heroic GOG installed.json if present.
         let heroic_installed = root.join("installed.json");
         if heroic_installed.is_file()
-            && let Ok(content) = fs::read_to_string(&heroic_installed) {
-                results.extend(parse_heroic_gog_installed(&content));
-            }
+            && let Ok(content) = fs::read_to_string(&heroic_installed)
+        {
+            results.extend(parse_heroic_gog_installed(&content));
+        }
 
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
@@ -779,15 +845,19 @@ fn find_gog_info_in_dir(dir: &Path) -> Option<(String, Option<String>)> {
     for entry in entries.flatten() {
         let path = entry.path();
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if fname.starts_with("goggame-") && fname.ends_with(".info")
+        if fname.starts_with("goggame-")
+            && fname.ends_with(".info")
             && let Ok(content) = fs::read_to_string(&path)
-                && let Ok(json) = serde_json::from_str::<Value>(&content) {
-                    let name = json.get("name").and_then(|v| v.as_str())?.to_string();
-                    let game_id = json
-                        .get("gameId")
-                        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
-                    return Some((name, game_id));
-                }
+            && let Ok(json) = serde_json::from_str::<Value>(&content)
+        {
+            let name = json.get("name").and_then(|v| v.as_str())?.to_string();
+            let game_id = json.get("gameId").and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            });
+            return Some((name, game_id));
+        }
     }
     None
 }
@@ -801,7 +871,8 @@ fn parse_heroic_gog_installed(content: &str) -> Vec<GameEntry> {
         return results;
     };
     for item in arr {
-        let Some(install_path_str) = item.get("install_path").and_then(|v| v.as_str()) else {
+        let Some(install_path_str) = item.get("install_path").and_then(|v| v.as_str())
+        else {
             continue;
         };
         let install_path = PathBuf::from(install_path_str);
@@ -846,20 +917,24 @@ fn scan_epic_v2_library(root: &Path) -> Vec<GameEntry> {
     let Ok(installations) = fs::read_to_string(root.join("installations.jsonl")) else {
         return Vec::new();
     };
-    let titles: BTreeMap<String, String> = fs::read_to_string(root.join("cache/prod/catalog-cache.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|doc| doc.get("items").and_then(|v| v.as_object()).cloned())
-        .map(|items| {
-            items
-                .values()
-                .filter_map(|wrapper| {
-                    let item = wrapper.get("item")?;
-                    Some((item.get("id")?.as_str()?.to_string(), item.get("title")?.as_str()?.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let titles: BTreeMap<String, String> =
+        fs::read_to_string(root.join("cache/prod/catalog-cache.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|doc| doc.get("items").and_then(|v| v.as_object()).cloned())
+            .map(|items| {
+                items
+                    .values()
+                    .filter_map(|wrapper| {
+                        let item = wrapper.get("item")?;
+                        Some((
+                            item.get("id")?.as_str()?.to_string(),
+                            item.get("title")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
     // Later lines replace earlier ones for the same item (an install is logged as pending,
     // then complete).
@@ -868,8 +943,14 @@ fn scan_epic_v2_library(root: &Path) -> Vec<GameEntry> {
         let Ok(game) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let complete = game.get("complete").and_then(|v| v.as_bool()).unwrap_or(true);
-        let deleted = game.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+        let complete = game
+            .get("complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let deleted = game
+            .get("deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if let Some(id) = game.get("itemId").and_then(|v| v.as_str()) {
             if complete && !deleted {
                 latest.insert(id.to_string(), game.clone());
@@ -889,8 +970,17 @@ fn scan_epic_v2_library(root: &Path) -> Vec<GameEntry> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let save_dir = install.as_deref().map(resolve_generic_save_dir).unwrap_or_default();
-        let mut entry = make_game_entry(Provider::EpicGames, title.clone(), Some(item_id), install, save_dir);
+        let save_dir = install
+            .as_deref()
+            .map(resolve_generic_save_dir)
+            .unwrap_or_default();
+        let mut entry = make_game_entry(
+            Provider::EpicGames,
+            title.clone(),
+            Some(item_id),
+            install,
+            save_dir,
+        );
         entry.prefix_dir = game
             .get("artifactId")
             .and_then(|v| v.as_str())
@@ -914,13 +1004,14 @@ fn scan_epic_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         // 1. Heroic / Legendary `installed.json`
         let installed_json = root.join("installed.json");
         if installed_json.is_file()
-            && let Ok(content) = fs::read_to_string(&installed_json) {
-                let parsed = parse_legendary_installed_json(&content);
-                if !parsed.is_empty() {
-                    found_manifest = true;
-                    results.extend(parsed);
-                }
+            && let Ok(content) = fs::read_to_string(&installed_json)
+        {
+            let parsed = parse_legendary_installed_json(&content);
+            if !parsed.is_empty() {
+                found_manifest = true;
+                results.extend(parsed);
             }
+        }
 
         // 1b. The new Epic Games Launcher: `installations.jsonl` plus a catalog with the titles.
         let epic_v2 = scan_epic_v2_library(root);
@@ -935,10 +1026,11 @@ fn scan_epic_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("item")
                     && let Ok(content) = fs::read_to_string(&path)
-                        && let Some(game) = parse_epic_item_manifest(&content) {
-                            found_manifest = true;
-                            results.push(game);
-                        }
+                    && let Some(game) = parse_epic_item_manifest(&content)
+                {
+                    found_manifest = true;
+                    results.push(game);
+                }
             }
         }
 
@@ -948,9 +1040,9 @@ fn scan_epic_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         let is_launcher_config_dir = matches!(
             root_name,
             "legendary" | "legendaryConfig" | "gog_store" | "metadata"
-        ) || root
-            .components()
-            .any(|c| c.as_os_str() == "legendaryConfig" || c.as_os_str() == "gog_store");
+        ) || root.components().any(|c| {
+            c.as_os_str() == "legendaryConfig" || c.as_os_str() == "gog_store"
+        });
         if !found_manifest && !is_launcher_config_dir {
             scan_direct_subdirectories(Provider::EpicGames, root, &mut results);
         }
@@ -970,7 +1062,8 @@ pub fn parse_legendary_installed_json(content: &str) -> Vec<GameEntry> {
         let Some(title) = meta.get("title").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(install_path_str) = meta.get("install_path").and_then(|v| v.as_str()) else {
+        let Some(install_path_str) = meta.get("install_path").and_then(|v| v.as_str())
+        else {
             continue;
         };
         let install_path = PathBuf::from(install_path_str);
@@ -992,8 +1085,12 @@ pub fn parse_legendary_installed_json(content: &str) -> Vec<GameEntry> {
 /// Parses an Epic Games Launcher `.item` manifest JSON file.
 pub fn parse_epic_item_manifest(content: &str) -> Option<GameEntry> {
     let json: Value = serde_json::from_str(content).ok()?;
-    let display_name = json.get("DisplayName").and_then(|v| v.as_str())?.to_string();
-    let install_loc = PathBuf::from(json.get("InstallLocation").and_then(|v| v.as_str())?);
+    let display_name = json
+        .get("DisplayName")
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let install_loc =
+        PathBuf::from(json.get("InstallLocation").and_then(|v| v.as_str())?);
     let app_name = json
         .get("AppName")
         .and_then(|v| v.as_str())
@@ -1029,9 +1126,9 @@ fn is_launcher_metadata_dir(path: &Path) -> bool {
         return false;
     };
     NAMES.contains(&name)
-        && path
-            .parent()
-            .is_some_and(|parent| parent.join("GamesConfig").is_dir() || parent.join("store_cache").is_dir())
+        && path.parent().is_some_and(|parent| {
+            parent.join("GamesConfig").is_dir() || parent.join("store_cache").is_dir()
+        })
 }
 
 /// EA app / Origin library: every game folder carries `__Installer/installerdata.xml`, which
@@ -1048,15 +1145,26 @@ fn scan_ea_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
             if !installer.is_dir() {
                 continue;
             }
-            let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-            let xml = fs::read_to_string(installer.join("installerdata.xml")).unwrap_or_default();
+            let folder = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let xml = fs::read_to_string(installer.join("installerdata.xml"))
+                .unwrap_or_default();
             let title = ea_title_from_installer_xml(&xml).unwrap_or(folder);
             if title.is_empty() {
                 continue;
             }
             let content_id = xml_text_between(&xml, "<contentID>", "</contentID>");
             let save_dir = resolve_generic_save_dir(&dir);
-            results.push(make_game_entry(Provider::Ea, title, content_id, Some(dir), save_dir));
+            results.push(make_game_entry(
+                Provider::Ea,
+                title,
+                content_id,
+                Some(dir),
+                save_dir,
+            ));
         }
     }
     results
@@ -1066,7 +1174,11 @@ fn xml_text_between(xml: &str, open: &str, close: &str) -> Option<String> {
     let start = xml.find(open)? + open.len();
     let end = xml[start..].find(close)? + start;
     let text = xml[start..end].trim();
-    (!text.is_empty()).then(|| text.replace("&amp;", "&").replace("&apos;", "'").replace("&quot;", "\""))
+    (!text.is_empty()).then(|| {
+        text.replace("&amp;", "&")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+    })
 }
 
 /// The English title from an EA `installerdata.xml` (`<gameTitle locale="en_US">`), or the
@@ -1088,7 +1200,10 @@ fn scan_ubisoft_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
     let mut results = Vec::new();
     for root in paths {
         // Accept the launcher folder or its `games` folder.
-        let (launcher, games) = if root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("games")) {
+        let (launcher, games) = if root
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("games"))
+        {
             (root.parent().map(Path::to_path_buf), root.clone())
         } else {
             (Some(root.clone()), root.join("games"))
@@ -1116,17 +1231,29 @@ fn scan_microsoft_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
             if !content.is_dir() {
                 continue;
             }
-            let Some(title) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(title) =
+                dir.file_name().and_then(|n| n.to_str()).map(str::to_string)
+            else {
                 continue;
             };
             let save_dir = resolve_generic_save_dir(&content);
-            results.push(make_game_entry(Provider::Microsoft, title, None, Some(content), save_dir));
+            results.push(make_game_entry(
+                Provider::Microsoft,
+                title,
+                None,
+                Some(content),
+                save_dir,
+            ));
         }
     }
     results
 }
 
-fn scan_direct_subdirectories(provider: Provider, root: &Path, out: &mut Vec<GameEntry>) {
+fn scan_direct_subdirectories(
+    provider: Provider,
+    root: &Path,
+    out: &mut Vec<GameEntry>,
+) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -1165,7 +1292,9 @@ pub(crate) fn has_any_game_like_content(dir: &Path) -> bool {
 fn resolve_heroic_wine_save_dir(app_id: &str, game_name: &str) -> Option<PathBuf> {
     let config_dir = dirs::config_dir()?;
     let candidates = [
-        config_dir.join("heroic/GamesConfig").join(format!("{app_id}.json")),
+        config_dir
+            .join("heroic/GamesConfig")
+            .join(format!("{app_id}.json")),
         dirs::home_dir()?
             .join(".var/app/com.heroicgameslauncher.hgl/config/heroic/GamesConfig")
             .join(format!("{app_id}.json")),
@@ -1234,23 +1363,29 @@ fn scan_amazon_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         let Ok(installed) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        let titles: std::collections::HashMap<String, String> = fs::read_to_string(root.join("library.json"))
-            .ok()
-            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-            .and_then(|v| v.get("library").and_then(|l| l.as_array()).cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|g| {
-                Some((
-                    g.get("app_name")?.as_str()?.to_string(),
-                    g.get("title")?.as_str()?.to_string(),
-                ))
-            })
-            .collect();
+        let titles: std::collections::HashMap<String, String> =
+            fs::read_to_string(root.join("library.json"))
+                .ok()
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                .and_then(|v| v.get("library").and_then(|l| l.as_array()).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|g| {
+                    Some((
+                        g.get("app_name")?.as_str()?.to_string(),
+                        g.get("title")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect();
         let items = installed
             .as_array()
             .cloned()
-            .or_else(|| installed.get("installed").and_then(|v| v.as_array()).cloned())
+            .or_else(|| {
+                installed
+                    .get("installed")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+            })
             .unwrap_or_default();
         for item in items {
             let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
@@ -1261,7 +1396,10 @@ fn scan_amazon_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
             };
             let install = PathBuf::from(path);
             let name = titles.get(id).cloned().or_else(|| {
-                install.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                install
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
             });
             let Some(name) = name else { continue };
             let save_dir = resolve_generic_save_dir(&install);
@@ -1320,8 +1458,17 @@ fn scan_faugus_library(root: &Path) -> Vec<GameEntry> {
             }
         });
         let install = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-        let save_dir = install.as_deref().map(resolve_generic_save_dir).unwrap_or_default();
-        let mut entry = make_game_entry(Provider::Other, title, text(game, "gameid"), install, save_dir);
+        let save_dir = install
+            .as_deref()
+            .map(resolve_generic_save_dir)
+            .unwrap_or_default();
+        let mut entry = make_game_entry(
+            Provider::Other,
+            title,
+            text(game, "gameid"),
+            install,
+            save_dir,
+        );
         entry.prefix_dir = prefix;
         results.push(entry);
     }
@@ -1338,11 +1485,19 @@ fn scan_sideload_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         let Ok(json) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        for game in json.get("games").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+        for game in json
+            .get("games")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
             let Some(title) = game.get("title").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let app_name = game.get("app_name").and_then(|v| v.as_str()).map(str::to_string);
+            let app_name = game
+                .get("app_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let exe = game
                 .get("install")
                 .and_then(|i| i.get("executable"))
@@ -1353,7 +1508,9 @@ fn scan_sideload_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| exe.and_then(|e| Path::new(e).parent().map(Path::to_path_buf)));
+                .or_else(|| {
+                    exe.and_then(|e| Path::new(e).parent().map(Path::to_path_buf))
+                });
             let save_dir = install
                 .as_deref()
                 .map(resolve_generic_save_dir)
@@ -1381,7 +1538,10 @@ fn scan_lutris_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !matches!(path.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("yml" | "yaml")
+            ) {
                 continue;
             }
             let Ok(raw) = fs::read_to_string(&path) else {
@@ -1412,7 +1572,9 @@ fn scan_lutris_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                         .map(|w| {
                             let mut c = w.chars();
                             c.next()
-                                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                                .map(|f| {
+                                    f.to_uppercase().collect::<String>() + c.as_str()
+                                })
                                 .unwrap_or_default()
                         })
                         .collect::<Vec<_>>()
@@ -1444,7 +1606,8 @@ fn scan_lutris_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                 .as_deref()
                 .map(resolve_generic_save_dir)
                 .unwrap_or_default();
-            let mut e = make_game_entry(Provider::Lutris, name, Some(slug), install, save_dir);
+            let mut e =
+                make_game_entry(Provider::Lutris, name, Some(slug), install, save_dir);
             e.prefix_dir = prefix;
             results.push(e);
         }
@@ -1495,7 +1658,13 @@ fn scan_bottles_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                     .as_deref()
                     .map(resolve_generic_save_dir)
                     .unwrap_or_default();
-                let mut e = make_game_entry(Provider::Bottles, name.to_string(), None, install, save_dir);
+                let mut e = make_game_entry(
+                    Provider::Bottles,
+                    name.to_string(),
+                    None,
+                    install,
+                    save_dir,
+                );
                 e.prefix_dir = Some(prefix.clone());
                 results.push(e);
             }
@@ -1541,10 +1710,14 @@ pub fn parse_steam_shortcuts_vdf(data: &[u8]) -> Vec<SteamShortcut> {
                 }
             }
             0x01 => {
-                let (Some(key), Some(val)) = (read_cstr(data, &mut pos), read_cstr(data, &mut pos)) else {
+                let (Some(key), Some(val)) =
+                    (read_cstr(data, &mut pos), read_cstr(data, &mut pos))
+                else {
                     break;
                 };
-                if depth == 2 && let Some(cur) = current.as_mut() {
+                if depth == 2
+                    && let Some(cur) = current.as_mut()
+                {
                     let unquoted = val.trim_matches('"').to_string();
                     match key.to_ascii_lowercase().as_str() {
                         "appname" => cur.name = val,
@@ -1555,18 +1728,31 @@ pub fn parse_steam_shortcuts_vdf(data: &[u8]) -> Vec<SteamShortcut> {
                 }
             }
             0x02 => {
-                let Some(key) = read_cstr(data, &mut pos) else { break };
+                let Some(key) = read_cstr(data, &mut pos) else {
+                    break;
+                };
                 if pos + 4 > data.len() {
                     break;
                 }
-                let val = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+                let val = u32::from_le_bytes([
+                    data[pos],
+                    data[pos + 1],
+                    data[pos + 2],
+                    data[pos + 3],
+                ]);
                 pos += 4;
-                if depth == 2 && key.eq_ignore_ascii_case("appid") && let Some(cur) = current.as_mut() {
+                if depth == 2
+                    && key.eq_ignore_ascii_case("appid")
+                    && let Some(cur) = current.as_mut()
+                {
                     cur.app_id = val;
                 }
             }
             0x08 => {
-                if depth == 2 && let Some(cur) = current.take() && !cur.name.is_empty() {
+                if depth == 2
+                    && let Some(cur) = current.take()
+                    && !cur.name.is_empty()
+                {
                     out.push(cur);
                 }
                 depth = depth.saturating_sub(1);
@@ -1596,11 +1782,18 @@ fn scan_steam_shortcuts(steam_paths: &[PathBuf]) -> Vec<GameEntry> {
             };
             for sc in parse_steam_shortcuts_vdf(&data) {
                 let prefix = normalize_prefix_dir(
-                    &canon.join("steamapps/compatdata").join(sc.app_id.to_string()),
+                    &canon
+                        .join("steamapps/compatdata")
+                        .join(sc.app_id.to_string()),
                 );
                 let install = Some(PathBuf::from(&sc.start_dir))
                     .filter(|p| p.is_dir())
-                    .or_else(|| Path::new(&sc.exe).parent().map(Path::to_path_buf).filter(|p| p.is_dir()));
+                    .or_else(|| {
+                        Path::new(&sc.exe)
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .filter(|p| p.is_dir())
+                    });
                 if prefix.is_none() && install.is_none() {
                     continue;
                 }
@@ -1634,7 +1827,10 @@ mod launcher_tests {
 }"#;
         assert_eq!(
             parse_steam_libraryfolders_vdf(libraries),
-            vec![PathBuf::from("/home/me/.local/share/Steam"), PathBuf::from(r"D:\SteamLibrary")]
+            vec![
+                PathBuf::from("/home/me/.local/share/Steam"),
+                PathBuf::from(r"D:\SteamLibrary")
+            ]
         );
         let manifest = r#"
 "AppState"
@@ -1652,27 +1848,45 @@ mod launcher_tests {
                 installdir: "ELDEN RING".into(),
             })
         );
-        assert_eq!(parse_steam_acf(r#""AppState" { "appid" "1" }"#), None, "incomplete manifests are skipped");
+        assert_eq!(
+            parse_steam_acf(r#""AppState" { "appid" "1" }"#),
+            None,
+            "incomplete manifests are skipped"
+        );
     }
 
     #[test]
     fn launcher_app_entry_is_dropped_once_its_games_are_found() {
         let prefix = PathBuf::from("/games/battlenet");
         let entry = |provider: Provider, name: &str, prefix_dir: Option<&Path>| {
-            let mut game = make_game_entry(provider, name.to_string(), None, None, PathBuf::from("/saves"));
+            let mut game = make_game_entry(
+                provider,
+                name.to_string(),
+                None,
+                None,
+                PathBuf::from("/saves"),
+            );
             game.prefix_dir = prefix_dir.map(Path::to_path_buf);
             game
         };
         let mut found = FoundGames::default();
         found.add_games(vec![
             entry(Provider::Lutris, "Battle.net", Some(&prefix)),
-            entry(Provider::Bottles, "Rockstar Games Launcher", Some(Path::new("/other"))),
+            entry(
+                Provider::Bottles,
+                "Rockstar Games Launcher",
+                Some(Path::new("/other")),
+            ),
             entry(Provider::BattleNet, "Diablo IV", Some(&prefix)),
         ]);
 
         found.drop_launcher_apps_with_found_games();
 
-        let names: Vec<(Provider, String)> = found.games.iter().map(|g| (g.provider, g.name.clone())).collect();
+        let names: Vec<(Provider, String)> = found
+            .games
+            .iter()
+            .map(|g| (g.provider, g.name.clone()))
+            .collect();
         assert_eq!(
             names,
             vec![
@@ -1687,22 +1901,40 @@ mod launcher_tests {
     fn new_launchers_get_defaults_on_windows() {
         let home = Path::new(r"C:\Users\me");
         for provider in [Provider::Rockstar, Provider::BattleNet, Provider::Humble] {
-            assert!(!default_library_paths(provider, Platform::Windows, home).is_empty(), "{provider:?}");
-            assert!(default_library_paths(provider, Platform::Linux, home).is_empty(), "{provider:?} on Linux uses Wine prefixes");
+            assert!(
+                !default_library_paths(provider, Platform::Windows, home).is_empty(),
+                "{provider:?}"
+            );
+            assert!(
+                default_library_paths(provider, Platform::Linux, home).is_empty(),
+                "{provider:?} on Linux uses Wine prefixes"
+            );
         }
     }
 
     #[test]
     fn faugus_games_are_found_including_titles_the_database_does_not_know() {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ludusavi/launchers/faugus");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ludusavi/launchers/faugus");
         let games = scan_sideload_paths(&[fixture]);
-        let by_title = |t: &str| games.iter().find(|g| g.name == t).unwrap_or_else(|| panic!("missing {t}"));
+        let by_title = |t: &str| {
+            games
+                .iter()
+                .find(|g| g.name == t)
+                .unwrap_or_else(|| panic!("missing {t}"))
+        };
 
         let exact = by_title("Exact Match");
         assert_eq!(exact.provider, Provider::Other);
         assert_eq!(exact.app_id.as_deref(), Some("exact-match"));
-        assert_eq!(exact.install_dir.as_deref(), Some(Path::new("/path/to/game")));
-        assert_eq!(exact.prefix_dir.as_deref(), Some(Path::new("/home/user/Faugus/game-title")));
+        assert_eq!(
+            exact.install_dir.as_deref(),
+            Some(Path::new("/path/to/game"))
+        );
+        assert_eq!(
+            exact.prefix_dir.as_deref(),
+            Some(Path::new("/home/user/Faugus/game-title"))
+        );
 
         // No executable and no prefix: still listed, to be located later.
         let fuzzy = by_title("fuZZy: MATch™");
@@ -1721,13 +1953,22 @@ mod launcher_tests {
     /// SaveVault's launcher readers, run over the launcher fixtures of Ludusavi's test suite.
     #[test]
     fn launcher_readers_understand_ludusavis_fixtures() {
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ludusavi/launchers");
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ludusavi/launchers");
 
         // New Epic Games Launcher: titles from the catalog, Wine prefix per artifact.
         let epic = scan_one(Provider::EpicGames, base.join("epic-v2"));
-        let exact = epic.iter().find(|g| g.name == "Exact Match").expect("Epic v2 game");
+        let exact = epic
+            .iter()
+            .find(|g| g.name == "Exact Match")
+            .expect("Epic v2 game");
         assert_eq!(exact.install_dir.as_deref(), Some(Path::new("/exact")));
-        assert!(exact.prefix_dir.as_ref().is_some_and(|p| p.ends_with("compat/compatdata/exact/pfx")));
+        assert!(
+            exact
+                .prefix_dir
+                .as_ref()
+                .is_some_and(|p| p.ends_with("compat/compatdata/exact/pfx"))
+        );
         assert_eq!(epic.len(), 2);
 
         for (provider, dir) in [
@@ -1738,7 +1979,11 @@ mod launcher_tests {
         ] {
             let games = scan_one(provider, base.join(dir));
             assert_eq!(games.len(), 1, "{dir}");
-            assert_eq!(games[0].install_dir.as_deref(), Some(Path::new("/games/game-1")), "{dir}");
+            assert_eq!(
+                games[0].install_dir.as_deref(),
+                Some(Path::new("/games/game-1")),
+                "{dir}"
+            );
         }
 
         // Lutris game files may end in .yaml as well as .yml.
@@ -1747,7 +1992,9 @@ mod launcher_tests {
         assert_eq!(lutris[0].name, "Windows Game");
         assert_eq!(
             lutris[0].install_dir.as_deref(),
-            Some(Path::new("/home/deck/Games/service/windows-game/drive_c/game"))
+            Some(Path::new(
+                "/home/deck/Games/service/windows-game/drive_c/game"
+            ))
         );
 
         // Pointing a launcher at Heroic's whole config folder must not list its bookkeeping
@@ -1757,7 +2004,11 @@ mod launcher_tests {
             (Provider::EpicGames, "heroic-legendary"),
         ] {
             let games = scan_one(provider, base.join(dir));
-            assert!(games.is_empty(), "{dir}: {:?}", games.iter().map(|g| &g.name).collect::<Vec<_>>());
+            assert!(
+                games.is_empty(),
+                "{dir}: {:?}",
+                games.iter().map(|g| &g.name).collect::<Vec<_>>()
+            );
         }
     }
 
@@ -1801,7 +2052,10 @@ mod launcher_tests {
         let found = scan_one(Provider::Microsoft, xbox.clone());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "Forza Horizon 5");
-        assert_eq!(found[0].install_dir.as_deref(), Some(xbox.join("Forza Horizon 5/Content").as_path()));
+        assert_eq!(
+            found[0].install_dir.as_deref(),
+            Some(xbox.join("Forza Horizon 5/Content").as_path())
+        );
 
         // Every provider has a distinct repository folder name.
         let slugs: BTreeSet<&str> = Provider::all().iter().map(|p| p.slug()).collect();
@@ -1813,7 +2067,10 @@ mod launcher_tests {
         let a = slugify_game_name("東方紅魔郷");
         let b = slugify_game_name("ゼルダの伝説");
         assert!(a.starts_with("game_") && b.starts_with("game_"));
-        assert_ne!(a, b, "two such games must not share an id or a repository folder");
+        assert_ne!(
+            a, b,
+            "two such games must not share an id or a repository folder"
+        );
         assert_eq!(a, slugify_game_name("東方紅魔郷"), "stable across runs");
         // Titles that already produced a slug are unchanged, so existing ids keep working.
         assert_eq!(slugify_game_name("DARK SOULS™ III"), "dark_souls_iii");

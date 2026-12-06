@@ -1,13 +1,17 @@
 //! Humble app: installed games are listed in `AppData\Roaming\Humble App\config.json`.
 
-use super::{LauncherInstall, WindowsDrive, drive_of, gather_user_profiles, locate_install_dir, standardize_unique_folders};
+use super::{
+    LauncherInstall, WindowsDrive, drive_of, gather_user_profiles, locate_install_dir,
+    standardize_unique_folders,
+};
 use crate::models::{GameEntry, Provider};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Where the Humble app keeps its data inside a Windows user profile (new and old Wine names).
-const PROFILE_DATA_FOLDERS: [&str; 2] = ["AppData/Roaming/Humble App", "Application Data/Humble App"];
+const PROFILE_DATA_FOLDERS: [&str; 2] =
+    ["AppData/Roaming/Humble App", "Application Data/Humble App"];
 const INSTALLED_STATUSES: [&str; 2] = ["downloaded", "installed"];
 
 /// One installed game from the Humble app's `config.json`.
@@ -18,12 +22,16 @@ pub struct HumbleInstall {
     pub install_dir: String,
 }
 
-pub fn gather_humble_games(drives: &[WindowsDrive], extra_folders: &[PathBuf]) -> Vec<GameEntry> {
+pub fn gather_humble_games(
+    drives: &[WindowsDrive],
+    extra_folders: &[PathBuf],
+) -> Vec<GameEntry> {
     let in_profiles = drives
         .iter()
         .flat_map(gather_user_profiles)
         .flat_map(|profile| PROFILE_DATA_FOLDERS.map(|folder| profile.join(folder)));
-    let data_folders = standardize_unique_folders(in_profiles.chain(extra_folders.iter().cloned()));
+    let data_folders =
+        standardize_unique_folders(in_profiles.chain(extra_folders.iter().cloned()));
     data_folders
         .iter()
         .flat_map(|data_folder| gather_installs(data_folder))
@@ -40,7 +48,8 @@ fn gather_installs(data_folder: &Path) -> Vec<LauncherInstall> {
     parse_humble_config(&config_json)
         .into_iter()
         .filter_map(|install| {
-            let folder = locate_install_dir(&install.install_dir, &drive).filter(|f| f.is_dir())?;
+            let folder = locate_install_dir(&install.install_dir, &drive)
+                .filter(|f| f.is_dir())?;
             Some(LauncherInstall::new(Provider::Humble, install.name, folder))
         })
         .collect()
@@ -52,15 +61,26 @@ pub fn parse_humble_config(config_json: &str) -> Vec<HumbleInstall> {
     let Ok(config) = serde_json::from_str::<Value>(config_json) else {
         return Vec::new();
     };
-    let Some(collection) = config.get("game-collection-4").and_then(Value::as_array) else {
+    let Some(collection) = config.get("game-collection-4").and_then(Value::as_array)
+    else {
         return Vec::new();
     };
-    collection.iter().filter_map(standardize_humble_entry).collect()
+    collection
+        .iter()
+        .filter_map(standardize_humble_entry)
+        .collect()
 }
 
 fn standardize_humble_entry(entry: &Value) -> Option<HumbleInstall> {
-    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let installed = text("status").is_none_or(|status| INSTALLED_STATUSES.contains(&status));
+    let text = |key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let installed =
+        text("status").is_none_or(|status| INSTALLED_STATUSES.contains(&status));
     if !installed {
         return None;
     }
@@ -79,7 +99,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn config(entries: serde_json::Value) -> String {
-        serde_json::json!({ "user": { "id": 1 }, "game-collection-4": entries }).to_string()
+        serde_json::json!({ "user": { "id": 1 }, "game-collection-4": entries })
+            .to_string()
     }
 
     #[test]
@@ -91,8 +112,14 @@ mod tests {
         assert_eq!(
             parse_humble_config(&json),
             vec![
-                HumbleInstall { name: "Hades".into(), install_dir: "C:\\Users\\me\\Humble Games\\Hades".into() },
-                HumbleInstall { name: "Celeste".into(), install_dir: "C:/Humble/Celeste".into() },
+                HumbleInstall {
+                    name: "Hades".into(),
+                    install_dir: "C:\\Users\\me\\Humble Games\\Hades".into()
+                },
+                HumbleInstall {
+                    name: "Celeste".into(),
+                    install_dir: "C:/Humble/Celeste".into()
+                },
             ]
         );
     }
@@ -138,7 +165,10 @@ mod tests {
                 { "gameName": "Gone", "status": "downloaded", "filePath": "C:\\users\\steamuser\\Humble Games\\Gone" },
             ])),
         );
-        write_config(&drive.drive_c.join("users/Public"), &config(serde_json::json!([])));
+        write_config(
+            &drive.drive_c.join("users/Public"),
+            &config(serde_json::json!([])),
+        );
 
         let games = gather_humble_games(&[drive], &[]);
 

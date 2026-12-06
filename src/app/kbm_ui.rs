@@ -2,7 +2,9 @@
 //! multi-key combos, and RetroArch emulator hotkeys (used both per-game in `Controls & KBM`
 //! and globally in `Settings -> Default KBM Override`).
 
-use crate::kbm::keys::{KbmAction, KbmProfile, RetroArchHotkey, egui_key_to_binding_name};
+use crate::kbm::keys::{
+    KbmAction, KbmProfile, RetroArchHotkey, egui_key_to_binding_name,
+};
 use crate::kbm::mapping::{builtin_aim_overhaul_presets, resolve_aim_overhaul_preset};
 use crate::models::GameId;
 use crate::theme::{BadgeStyle, JizihubPalette, glass_frame_2, render_badge};
@@ -146,7 +148,9 @@ fn poll_capture_for_scope(
                     state.pending_solo_modifier = Some("LAlt");
                 } else if mods.shift && !mods.ctrl && !mods.alt {
                     state.pending_solo_modifier = Some("LShift");
-                } else if !mods.ctrl && !mods.alt && !mods.shift
+                } else if !mods.ctrl
+                    && !mods.alt
+                    && !mods.shift
                     && let Some(solo) = state.pending_solo_modifier.take()
                 {
                     captured = Some(solo.to_string());
@@ -334,7 +338,9 @@ pub fn render_kbm_profile_editor(
     let mut outcome = KbmEditorOutcome::default();
     let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
 
-    if let Some((target, slot, binding)) = poll_capture_for_scope(ui.ctx(), rebind, &scope) {
+    if let Some((target, slot, binding)) =
+        poll_capture_for_scope(ui.ctx(), rebind, &scope)
+    {
         match target {
             KbmRebindTarget::Action(act) => profile.set_binding(act, slot, binding),
             KbmRebindTarget::Hotkey(hk) => profile.set_hotkey(hk, slot, binding),
@@ -344,7 +350,8 @@ pub fn render_kbm_profile_editor(
     }
 
     let hint = game_hint.unwrap_or(&profile.name);
-    let active_preset = resolve_aim_overhaul_preset(hint, profile.aiming_preset_id.as_deref());
+    let active_preset =
+        resolve_aim_overhaul_preset(hint, profile.aiming_preset_id.as_deref());
 
     glass_frame_2(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());

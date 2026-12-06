@@ -1,0 +1,23 @@
+EXAMPLES
+========
+
+Inspect configuration & environment health:
+  save_game_manager --doctor
+  save_game_manager --explain-config --json
+
+Preview game scan without writing config.json:
+  save_game_manager --detect --preview-file /tmp/plan.json
+
+Inspect status or snapshot history as JSON:
+  save_game_manager --status --json
+  save_game_manager --history hades --json
+
+Sync with bounded failure tolerance:
+  save_game_manager --sync-all --on-error stop-after=2
+  save_game_manager --sync-all --on-error abort
+
+Wrap a game launcher (e.g. Steam launch options):
+  save_game_manager --wrap hades -- %command%
+
+Use an isolated portable config & data directory with verbose JSON logging:
+  SAVEVAULT_DATA_DIR=/tmp/sv-data save_game_manager --config /tmp/sv-cfg.json -v --log-format json --status

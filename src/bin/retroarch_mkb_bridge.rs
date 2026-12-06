@@ -1,10 +1,14 @@
 //! Multi-game Mouse & Keyboard (`evdev` -> `uinput`) bridge and playlist utility for RetroArch.
 
-use anyhow::{Result, bail};
 use save_game_manager::retroarch::ensure_playlist_item;
-#[cfg(target_os = "linux")]
-use {anyhow::Context, save_game_manager::retroarch::default_kbm_profiles_path};
+use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::process::ExitCode;
+#[cfg(target_os = "linux")]
+use {
+    save_game_manager::retroarch::default_kbm_profiles_path,
+    std::sync::atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(target_os = "linux")]
 #[path = "../kbm/evdev.rs"]
@@ -15,8 +19,48 @@ mod evdev;
 mod bridge;
 
 #[cfg(target_os = "linux")]
-extern "C" fn handle_signal(_sig: libc::c_int) {
-    bridge::STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_signal(sig: libc::c_int) {
+    if sig == libc::SIGINT {
+        SIGINT_RECEIVED.store(true, Ordering::Relaxed);
+    }
+    bridge::STOP.store(true, Ordering::Relaxed);
+}
+
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+enum BridgeError {
+    #[error("{0}")]
+    #[diagnostic(
+        code(savevault::bridge::usage),
+        help("Run `retroarch-mkb-bridge --help` for usage.")
+    )]
+    Usage(String),
+    #[cfg(target_os = "linux")]
+    #[error("Bridge prerequisite check failed")]
+    #[diagnostic(code(savevault::bridge::check_failed))]
+    CheckFailed,
+    #[error("{0:#}")]
+    #[diagnostic(code(savevault::bridge::runtime))]
+    Runtime(#[from] anyhow::Error),
+    #[cfg(target_os = "linux")]
+    #[error("Interrupted by SIGINT")]
+    #[diagnostic(code(savevault::bridge::interrupted))]
+    Interrupted,
+}
+
+impl BridgeError {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => 2,
+            #[cfg(target_os = "linux")]
+            Self::CheckFailed => 1,
+            Self::Runtime(_) => 1,
+            #[cfg(target_os = "linux")]
+            Self::Interrupted => 130,
+        }
+    }
 }
 
 const HELP: &str = "\
@@ -43,12 +87,45 @@ Modes:
     --ensure-playlist   Ensure a ROM item exists in a RetroArch JSON .lpl playlist
     -h, --help          Show this help
 
-Exit codes: 0 success, 1 error (or --check found something missing).
+Exit codes: 0 success, 1 runtime or --check error, 2 invalid arguments, 130 interrupted.
 
 The bridge reads mice only. It opens keyboards solely for profiles that enabled key combos.";
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    bridge_exit_code(&args)
+}
+
+fn bridge_exit_code(args: &[String]) -> ExitCode {
+    match run_bridge_cli(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = err.exit_code();
+            let silent_check = {
+                #[cfg(target_os = "linux")]
+                {
+                    matches!(err, BridgeError::CheckFailed)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            };
+            if !silent_check {
+                let plain = !std::io::stderr().is_terminal()
+                    || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+                if plain {
+                    eprintln!("error: {err}");
+                } else {
+                    eprintln!("{:?}", miette::Report::new(err));
+                }
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn run_bridge_cli(args: &[String]) -> std::result::Result<(), BridgeError> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return Ok(());
@@ -60,11 +137,12 @@ fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--ensure-playlist") {
-        let rest: Vec<&String> = args.iter().filter(|a| *a != "--ensure-playlist").collect();
+        let rest: Vec<&String> =
+            args.iter().filter(|a| *a != "--ensure-playlist").collect();
         if rest.len() < 5 {
-            bail!(
-                "Usage: --ensure-playlist <lpl_path> <rom_path> <label> <core_path> <core_name> [db_name]"
-            );
+            return Err(BridgeError::Usage(
+                "Usage: --ensure-playlist <lpl_path> <rom_path> <label> <core_path> <core_name> [db_name]".to_string(),
+            ));
         }
         ensure_playlist_item(
             &PathBuf::from(rest[0]),
@@ -79,7 +157,10 @@ fn main() -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        bail!("retroarch-mkb-bridge is currently supported on Linux only.");
+        let _ = args;
+        Err(BridgeError::Runtime(anyhow::anyhow!(
+            "retroarch-mkb-bridge is currently supported on Linux only."
+        )))
     }
 
     #[cfg(target_os = "linux")]
@@ -87,24 +168,36 @@ fn main() -> Result<()> {
         use bridge::{print_check, run_bridge, self_test};
 
         if args.iter().any(|a| a == "--self-test") {
-            return self_test();
+            self_test()?;
+            return Ok(());
         }
         if args.iter().any(|a| a == "--check") {
             if !print_check() {
-                std::process::exit(1);
+                return Err(BridgeError::CheckFailed);
             }
             return Ok(());
         }
 
-        let options = parse_bridge_args(&args)?;
+        let options = parse_bridge_args(args)?;
 
-        // SAFETY: `handle_signal` only stores to an atomic, which is async-signal-safe.
+        #[allow(unsafe_code)]
+        // SAFETY: `handle_signal` only stores to atomics, which is async-signal-safe.
         unsafe {
-            libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+            libc::signal(
+                libc::SIGINT,
+                handle_signal as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGTERM,
+                handle_signal as *const () as libc::sighandler_t,
+            );
         }
 
-        run_bridge(options.mode, &options.profiles_path, options.owner_pid)
+        run_bridge(options.mode, &options.profiles_path, options.owner_pid)?;
+        if SIGINT_RECEIVED.load(Ordering::Relaxed) {
+            return Err(BridgeError::Interrupted);
+        }
+        Ok(())
     }
 }
 
@@ -116,7 +209,9 @@ struct BridgeOptions {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_bridge_args(args: &[String]) -> Result<BridgeOptions> {
+fn parse_bridge_args(
+    args: &[String],
+) -> std::result::Result<BridgeOptions, BridgeError> {
     let mut attach = true;
     let mut wait_secs: u64 = 20;
     let mut game_filter: Option<String> = None;
@@ -127,34 +222,43 @@ fn parse_bridge_args(args: &[String]) -> Result<BridgeOptions> {
         match flag.as_str() {
             "--attach" => attach = true,
             "--watch" => {
-                eprintln!("retroarch-mkb-bridge: --watch is deprecated and now means --attach; use --attach.");
+                eprintln!(
+                    "retroarch-mkb-bridge: --watch is deprecated and now means --attach; use --attach."
+                );
                 attach = true;
             }
             "--active" => attach = false,
             "--game" => {
-                let value = values.next().context("--game requires a game id or ROM name")?;
+                let value = values.next().ok_or_else(|| {
+                    BridgeError::Usage("--game requires a game id or ROM name".into())
+                })?;
                 game_filter = Some(value.clone());
                 attach = false;
             }
             "--wait-secs" => {
-                wait_secs = values
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .context("--wait-secs requires a number of seconds")?;
+                wait_secs =
+                    values.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
+                        BridgeError::Usage(
+                            "--wait-secs requires a number of seconds".into(),
+                        )
+                    })?;
             }
             "--owner-pid" => {
                 owner_pid = Some(
-                    values
-                        .next()
-                        .and_then(|v| v.parse().ok())
-                        .context("--owner-pid requires a process id")?,
+                    values.next().and_then(|v| v.parse().ok()).ok_or_else(|| {
+                        BridgeError::Usage("--owner-pid requires a process id".into())
+                    })?,
                 );
             }
             "--profiles" => {
-                let value = values.next().context("--profiles requires a JSON file path")?;
+                let value = values.next().ok_or_else(|| {
+                    BridgeError::Usage("--profiles requires a JSON file path".into())
+                })?;
                 profiles_path = PathBuf::from(value);
             }
-            other => bail!("Unknown argument: {other}"),
+            other => {
+                return Err(BridgeError::Usage(format!("Unknown argument: {other}")));
+            }
         }
     }
     let mode = if attach {
@@ -188,7 +292,30 @@ mod tests {
             })
             .filter(|name| !name.is_empty());
         for name in flags {
-            assert!(HELP.contains(&format!("--{name}")), "--{name} is accepted but missing from --help");
+            assert!(
+                HELP.contains(&format!("--{name}")),
+                "--{name} is accepted but missing from --help"
+            );
         }
+    }
+
+    #[test]
+    fn help_flag_returns_exit_code_zero() {
+        let code = super::bridge_exit_code(&["--help".to_string()]);
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn missing_ensure_playlist_args_returns_exit_code_two() {
+        let code = super::bridge_exit_code(&["--ensure-playlist".to_string()]);
+        assert_eq!(code, std::process::ExitCode::from(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_bridge_argument_returns_exit_code_two() {
+        let bogus = format!("--{}", "unknown-bridge-flag");
+        let code = super::bridge_exit_code(&[bogus]);
+        assert_eq!(code, std::process::ExitCode::from(2));
     }
 }

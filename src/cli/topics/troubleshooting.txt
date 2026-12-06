@@ -1,0 +1,25 @@
+TROUBLESHOOTING
+===============
+
+1. Run built-in diagnostics first:
+     save_game_manager --doctor
+     save_game_manager --check-git
+
+2. Bundled Git vs system Git:
+   Release packages include a self-contained Git runtime. `--check-git` verifies
+   bare-repo init, commit, push, and fetch in a temporary folder. Pass a remote
+   URL to test connectivity (`--check-git https://github.com/user/repo.git`).
+
+3. Lock contention:
+   "Waiting for another SaveVault job to finish..." means the desktop app or
+   another SaveVault CLI job holds the runtime lock. Press Ctrl-C (exit 130) or
+   wait up to 120 seconds.
+
+4. Encrypted SSH private key without `.pub`:
+   SaveVault sets SSH_ASKPASS_REQUIRE=force + /bin/false during non-interactive
+   public key inspection so SSH never hangs waiting for a hidden prompt. Keep
+   the `.pub` sibling file alongside the private key or use a key agent/PAT.
+
+5. Logs:
+   Diagnostic JSONL logs are written to `<data_dir>/logs/savevault.jsonl` with
+   0600 permissions and automatic rotation to `savevault.jsonl.prev`.

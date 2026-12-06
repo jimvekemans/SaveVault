@@ -1,5 +1,5 @@
-use crate::models::{LargeFileWarning, Provider, SyncSelectionMode};
 use crate::files::validate_file_name;
+use crate::models::{LargeFileWarning, Provider, SyncSelectionMode};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,7 +64,8 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 /// Computes the SHA-256 hex digest of a file on disk using streaming I/O.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; STREAM_BUF_SIZE];
@@ -122,16 +123,26 @@ pub fn copy_or_split_file(
     file_name: &str,
     policy: LargeFilePolicy,
 ) -> Result<Option<LargeFileWarning>> {
-    fs::create_dir_all(dst_dir)
-        .with_context(|| format!("Failed to create destination directory {}", dst_dir.display()))?;
+    fs::create_dir_all(dst_dir).with_context(|| {
+        format!(
+            "Failed to create destination directory {}",
+            dst_dir.display()
+        )
+    })?;
     let total_size = fs::metadata(src_file)
-        .with_context(|| format!("Failed to stat source save file {}", src_file.display()))?
+        .with_context(|| {
+            format!("Failed to stat source save file {}", src_file.display())
+        })?
         .len();
 
     if total_size <= policy.threshold_bytes {
         cleanup_split_artifacts(dst_dir, file_name)?;
         fs::copy(src_file, dst_dir.join(file_name)).with_context(|| {
-            format!("Failed to copy {} to {}", src_file.display(), dst_dir.join(file_name).display())
+            format!(
+                "Failed to copy {} to {}",
+                src_file.display(),
+                dst_dir.join(file_name).display()
+            )
         })?;
         return Ok(None);
     }
@@ -149,7 +160,9 @@ pub fn copy_or_split_file(
                 0 => DEFAULT_CHUNK_SIZE_BYTES,
                 size => size,
             };
-            let chunk_count = split_into_chunks(src_file, dst_dir, file_name, total_size, chunk_size)?;
+            let chunk_count = split_into_chunks(
+                src_file, dst_dir, file_name, total_size, chunk_size,
+            )?;
             let message = format!(
                 "Save file '{file_name}' ({size_mb:.2} MB) exceeded the {threshold_mb:.2} MB GitHub/LFS warning threshold{lfs_note} and was split into {chunk_count} chunks."
             );
@@ -158,7 +171,11 @@ pub fn copy_or_split_file(
         Oversized::CopyWithWarning => {
             cleanup_split_artifacts(dst_dir, file_name)?;
             fs::copy(src_file, dst_dir.join(file_name)).with_context(|| {
-                format!("Failed to copy large save file {} to {}", src_file.display(), dst_dir.display())
+                format!(
+                    "Failed to copy large save file {} to {}",
+                    src_file.display(),
+                    dst_dir.display()
+                )
             })?;
             let message = format!(
                 "Warning: Save file '{file_name}' ({size_mb:.2} MB) exceeds the {threshold_mb:.2} MB GitHub/LFS warning threshold{lfs_note} and auto-splitting is disabled."
@@ -193,8 +210,9 @@ fn split_into_chunks(
     }
     cleanup_split_artifacts(dst_dir, file_name)?;
 
-    let file = File::open(src_file)
-        .with_context(|| format!("Failed to open {} for splitting", src_file.display()))?;
+    let file = File::open(src_file).with_context(|| {
+        format!("Failed to open {} for splitting", src_file.display())
+    })?;
     let mut reader = BufReader::new(file);
     let mut full_hasher = Sha256::new();
     let mut chunks = Vec::new();
@@ -202,7 +220,9 @@ fn split_into_chunks(
         let index = chunks.len();
         let part_name = format!("{file_name}.sgm_part.{index:03}");
         let part_path = dst_dir.join(&part_name);
-        let Some((size, sha256)) = write_next_chunk(&mut reader, &part_path, chunk_size, &mut full_hasher)? else {
+        let Some((size, sha256)) =
+            write_next_chunk(&mut reader, &part_path, chunk_size, &mut full_hasher)?
+        else {
             break;
         };
         chunks.push(ChunkPartInfo {
@@ -233,9 +253,10 @@ fn write_next_chunk(
     chunk_size: u64,
     full_hasher: &mut Sha256,
 ) -> Result<Option<(u64, String)>> {
-    let mut part_writer = BufWriter::new(
-        File::create(part_path).with_context(|| format!("Failed to create chunk {}", part_path.display()))?,
-    );
+    let mut part_writer =
+        BufWriter::new(File::create(part_path).with_context(|| {
+            format!("Failed to create chunk {}", part_path.display())
+        })?);
     let mut part_hasher = Sha256::new();
     let mut buf = [0u8; STREAM_BUF_SIZE];
     let mut written: u64 = 0;
@@ -264,7 +285,8 @@ pub fn path_matches_selection(rel_path: &Path, selection: &SyncSelectionMode) ->
     match selection {
         SyncSelectionMode::EntireFolder => true,
         SyncSelectionMode::SelectedFiles(selected) => {
-            crate::pattern::PatternSet::new(selected).matches(&normalize_rel_path(rel_path))
+            crate::pattern::PatternSet::new(selected)
+                .matches(&normalize_rel_path(rel_path))
         }
     }
 }
@@ -285,7 +307,10 @@ pub fn reassemble_or_copy_dir(
     selection: &SyncSelectionMode,
 ) -> Result<usize> {
     if !repo_dir.exists() {
-        bail!("Repository save folder does not exist: {}", repo_dir.display());
+        bail!(
+            "Repository save folder does not exist: {}",
+            repo_dir.display()
+        );
     }
     fs::create_dir_all(target_save_dir).with_context(|| {
         format!(
@@ -308,7 +333,10 @@ pub fn reassemble_or_copy_dir(
         let rel = path.strip_prefix(repo_dir)?;
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
-        if fname == ".gitattributes" || fname == ".gitkeep" || fname == "sgm_repo_metadata.json" {
+        if fname == ".gitattributes"
+            || fname == ".gitkeep"
+            || fname == "sgm_repo_metadata.json"
+        {
             continue;
         }
         // SaveVault's own bookkeeping folders (other profiles, extra roots) are never save data.
@@ -326,10 +354,13 @@ pub fn reassemble_or_copy_dir(
         }
 
         if is_manifest_file_name(fname) {
-            let manifest_raw = fs::read_to_string(path)
-                .with_context(|| format!("Failed to read manifest {}", path.display()))?;
+            let manifest_raw = fs::read_to_string(path).with_context(|| {
+                format!("Failed to read manifest {}", path.display())
+            })?;
             let manifest: ChunkManifest = serde_json::from_str(&manifest_raw)
-                .with_context(|| format!("Failed to parse manifest {}", path.display()))?;
+                .with_context(|| {
+                    format!("Failed to parse manifest {}", path.display())
+                })?;
             validate_manifest_file_name(&manifest.original_file_name)?;
 
             let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
@@ -389,20 +420,29 @@ pub fn reassemble_from_manifest(
     // itself with a regular file would silently detach the two.
     let resolved;
     let dst_file = if dst_file.is_symlink() {
-        resolved = fs::canonicalize(dst_file).unwrap_or_else(|_| dst_file.to_path_buf());
+        resolved =
+            fs::canonicalize(dst_file).unwrap_or_else(|_| dst_file.to_path_buf());
         resolved.as_path()
     } else {
         dst_file
     };
     let tmp_name = format!(
         ".{}.sgm_restore_tmp",
-        dst_file.file_name().and_then(|n| n.to_str()).unwrap_or("restored")
+        dst_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("restored")
     );
     let tmp_file = dst_file.with_file_name(tmp_name);
-    let result = reassemble_into(&parts, manifest, parts_dir, &tmp_file).and_then(|()| {
-        fs::rename(&tmp_file, dst_file)
-            .with_context(|| format!("Failed to move restored file into place: {}", dst_file.display()))
-    });
+    let result =
+        reassemble_into(&parts, manifest, parts_dir, &tmp_file).and_then(|()| {
+            fs::rename(&tmp_file, dst_file).with_context(|| {
+                format!(
+                    "Failed to move restored file into place: {}",
+                    dst_file.display()
+                )
+            })
+        });
     if result.is_err() {
         let _ = fs::remove_file(&tmp_file);
     }
@@ -415,8 +455,9 @@ fn reassemble_into(
     parts_dir: &Path,
     out_path: &Path,
 ) -> Result<()> {
-    let out = File::create(out_path)
-        .with_context(|| format!("Failed to create restored file {}", out_path.display()))?;
+    let out = File::create(out_path).with_context(|| {
+        format!("Failed to create restored file {}", out_path.display())
+    })?;
     let mut writer = BufWriter::new(out);
     let mut full_hasher = Sha256::new();
     let mut total_written: u64 = 0;
@@ -492,10 +533,12 @@ mod tests {
                 chunk_size_bytes: 1024,
                 oversized: Oversized::Split,
             },
-        ).unwrap();
-        let manifest: ChunkManifest =
-            serde_json::from_str(&fs::read_to_string(stored.join(manifest_file_name("big.sav"))).unwrap())
-                .unwrap();
+        )
+        .unwrap();
+        let manifest: ChunkManifest = serde_json::from_str(
+            &fs::read_to_string(stored.join(manifest_file_name("big.sav"))).unwrap(),
+        )
+        .unwrap();
         assert!(manifest.chunks.len() >= 4);
 
         // Healthy parts restore the exact file.
@@ -518,7 +561,11 @@ mod tests {
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(leftovers.len(), 1, "no temporary file is left behind: {leftovers:?}");
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "no temporary file is left behind: {leftovers:?}"
+        );
     }
 
     #[test]
@@ -536,7 +583,15 @@ mod tests {
         fs::write(repo.join("big.sav.sgm_part.000"), part_bytes).unwrap();
         fs::write(outside.join("secret.txt"), part_bytes).unwrap();
 
-        for bad_name in ["../evil.sav", "/abs/path.sav", "sub/file.sav", r"sub\file.sav", "..", ".", ""] {
+        for bad_name in [
+            "../evil.sav",
+            "/abs/path.sav",
+            "sub/file.sav",
+            r"sub\file.sav",
+            "..",
+            ".",
+            "",
+        ] {
             assert!(validate_manifest_file_name(bad_name).is_err(), "{bad_name}");
 
             let bad_orig = ChunkManifest {
@@ -557,7 +612,12 @@ mod tests {
             )
             .unwrap();
             assert!(
-                reassemble_or_copy_dir(&repo, &save_dir, &SyncSelectionMode::EntireFolder).is_err(),
+                reassemble_or_copy_dir(
+                    &repo,
+                    &save_dir,
+                    &SyncSelectionMode::EntireFolder
+                )
+                .is_err(),
                 "original_file_name '{bad_name}' must be rejected"
             );
             assert!(!tmp.path().join("evil.sav").exists());
@@ -581,7 +641,8 @@ mod tests {
                 }],
             };
             assert!(
-                reassemble_from_manifest(&bad_part, &repo, &save_dir.join("safe.sav")).is_err(),
+                reassemble_from_manifest(&bad_part, &repo, &save_dir.join("safe.sav"))
+                    .is_err(),
                 "part_file_name for '{bad_name}' must be rejected"
             );
         }

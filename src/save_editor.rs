@@ -126,8 +126,8 @@ pub fn inspect_save_file(path: &Path) -> Result<LoadedSaveFile> {
 
     let ext = standardize_extension(path);
 
-    let file =
-        File::open(path).with_context(|| format!("Failed to open save file {}", path.display()))?;
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open save file {}", path.display()))?;
 
     if size_bytes <= MAX_EDITABLE_BYTES {
         let buf = gather_editable_bytes(file, size_bytes, path)?;
@@ -185,7 +185,12 @@ fn detect_text_format(text: &str, ext: &str) -> SaveFileFormat {
     }
 }
 
-fn prepare_text_save(path: &Path, size_bytes: u64, format: SaveFileFormat, text: String) -> LoadedSaveFile {
+fn prepare_text_save(
+    path: &Path,
+    size_bytes: u64,
+    format: SaveFileFormat,
+    text: String,
+) -> LoadedSaveFile {
     LoadedSaveFile {
         path: path.to_path_buf(),
         size_bytes,
@@ -219,7 +224,9 @@ pub fn format_json_content(raw: &str) -> Result<String> {
 pub fn validate_save_content(format: SaveFileFormat, content: &str) -> Result<()> {
     match format {
         SaveFileFormat::Binary => {
-            bail!("Binary save files are read-only and cannot be saved via the text editor.");
+            bail!(
+                "Binary save files are read-only and cannot be saved via the text editor."
+            );
         }
         SaveFileFormat::Json => {
             serde_json::from_str::<Value>(content).context("Invalid JSON syntax")?;
@@ -251,8 +258,9 @@ pub fn save_edited_file(
             .and_then(|n| n.to_str())
             .context("Invalid save filename for backup")?;
         let bak = path.with_file_name(format!("{name}.sgm.bak"));
-        fs::copy(path, &bak)
-            .with_context(|| format!("Failed to create backup file {}", bak.display()))?;
+        fs::copy(path, &bak).with_context(|| {
+            format!("Failed to create backup file {}", bak.display())
+        })?;
         Some(bak)
     } else {
         None
@@ -296,14 +304,22 @@ mod tests {
         let file = tmp.path().join("settings.json");
         fs::write(&file, r#"{"vol":5}"#).unwrap();
 
-        let bak = save_edited_file(&file, SaveFileFormat::Json, r#"{"vol":9}"#, EditBackup::Create)
-            .unwrap()
-            .unwrap();
+        let bak = save_edited_file(
+            &file,
+            SaveFileFormat::Json,
+            r#"{"vol":9}"#,
+            EditBackup::Create,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(fs::read_to_string(&bak).unwrap(), r#"{"vol":5}"#);
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"vol":9}"#);
 
         // Invalid JSON fails before overwriting live file.
-        assert!(save_edited_file(&file, SaveFileFormat::Json, "{bad", EditBackup::Skip).is_err());
+        assert!(
+            save_edited_file(&file, SaveFileFormat::Json, "{bad", EditBackup::Skip)
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"vol":9}"#);
 
         // Symlinked save writes through to target without detaching the link.
@@ -313,7 +329,8 @@ mod tests {
             let link = tmp.path().join("link.txt");
             fs::write(&real, "old").unwrap();
             std::os::unix::fs::symlink(&real, &link).unwrap();
-            save_edited_file(&link, SaveFileFormat::PlainText, "new", EditBackup::Skip).unwrap();
+            save_edited_file(&link, SaveFileFormat::PlainText, "new", EditBackup::Skip)
+                .unwrap();
             assert!(link.is_symlink());
             assert_eq!(fs::read_to_string(&real).unwrap(), "new");
         }

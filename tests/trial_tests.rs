@@ -4,16 +4,18 @@
 use save_game_manager::config::default_config;
 use save_game_manager::git_ops::Revision;
 use save_game_manager::models::{
-    AppConfig, AuthMethod, GameEntry, GameId, Provider, RemoteMode, Secret, TrialRevert,
+    AppConfig, AuthMethod, GameEntry, GameId, Provider, RemoteMode, RemoteUrl, Secret,
+    TrialRevert,
 };
-use save_game_manager::profiles::{create_profile, switch_profile, ProfileStart};
+use save_game_manager::profiles::{ProfileStart, create_profile, switch_profile};
 use save_game_manager::safety::list_safety_backups;
 use save_game_manager::sync_engine::{
-    list_snapshots, rollback_game_to_commit, sync_games, SkipReason, SyncOptions,
+    SkipReason, SyncOptions, list_snapshots, rollback_game_to_commit, sync_games,
 };
 use save_game_manager::trial::{
-    apply_checkpoint, checkpoint_to_new_profile, checkpoint_trial, end_trial, settle_on_startup, start_trial,
-    trial_changes, trials_root, ChangeKind, TrialEnd, TrialOptions,
+    ChangeKind, RunningGuard, SettleScope, TrialEnd, TrialOptions, apply_checkpoint,
+    checkpoint_to_new_profile, checkpoint_trial, end_trial, settle_on_startup,
+    start_trial, trial_changes, trials_root,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -34,7 +36,11 @@ fn bare_remote(root: &Path) -> PathBuf {
         .arg(&path)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     path
 }
 
@@ -46,7 +52,7 @@ fn machine_with_remote(root: &Path, name: &str, remote: Option<&Path>) -> AppCon
         token: Secret::default(),
         github_username: String::new(),
     };
-    cfg.custom_remote_url = remote.map(|p| p.display().to_string());
+    cfg.custom_remote_url = remote.map(|p| RemoteUrl::new(p.display().to_string()));
     cfg.sync_enabled = true;
     cfg
 }
@@ -119,38 +125,81 @@ fn trial_reverts_to_the_state_before_it_began() {
     write(&dir.join("slot1.sav"), "v4 unsaved");
     write(&dir.join("new.sav"), "only in v4");
 
-    let n = start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    let n = start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     assert!(n >= 1);
     assert_eq!(read(&dir.join("slot1.sav")), "v1");
-    assert!(!dir.join("new.sav").exists(), "files the snapshot lacks are removed");
+    assert!(
+        !dir.join("new.sav").exists(),
+        "files the snapshot lacks are removed"
+    );
     assert!(!dir.join("bonus.sav").exists());
     assert!(cfg.games[0].trial.is_some());
-    assert_eq!(commit_count(&cfg), snapshots_before + 1, "only the pre-trial backup of v4 was added");
+    assert_eq!(
+        commit_count(&cfg),
+        snapshots_before + 1,
+        "only the pre-trial backup of v4 was added"
+    );
 
     // The game changes things during the trial.
     write(&dir.join("slot1.sav"), "v1 played");
 
-    let report = end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    let report = end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(!report.kept);
     assert_eq!(read(&dir.join("slot1.sav")), "v4 unsaved");
     assert_eq!(read(&dir.join("new.sav")), "only in v4");
-    assert_eq!(read(&dir.join("bonus.sav")), "extra", "files the trial removed are back");
+    assert_eq!(
+        read(&dir.join("bonus.sav")),
+        "extra",
+        "files the trial removed are back"
+    );
     assert!(cfg.games[0].trial.is_none());
-    assert_eq!(commit_count(&cfg), snapshots_before + 1, "the trial never became a snapshot");
-    let log: Vec<_> = list_snapshots(&cfg, &id(), "", 100).unwrap().into_iter().map(|c| c.message).collect();
+    assert_eq!(
+        commit_count(&cfg),
+        snapshots_before + 1,
+        "the trial never became a snapshot"
+    );
+    let log: Vec<_> = list_snapshots(&cfg, &id(), "", 100)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.message)
+        .collect();
     assert!(log.iter().all(|m| !m.contains("Rollback")), "{log:?}");
     assert!(
-        list_safety_backups(&cfg, &cfg.games[0]).iter().any(|b| b.reason.contains("reverting trial")),
+        list_safety_backups(&cfg, &cfg.games[0])
+            .iter()
+            .any(|b| b.reason.contains("reverting trial")),
         "the trial's files were zipped before reverting"
     );
-    assert!(!trials_root(&cfg).join("steam_trial_game").exists(), "untracked trial leaves nothing behind");
+    assert!(
+        !trials_root(&cfg).join("steam_trial_game").exists(),
+        "untracked trial leaves nothing behind"
+    );
 }
 
 #[test]
 fn trial_blocks_snapshots_and_other_replacements() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     let head_before = commit_count(&cfg);
 
     write(&dir.join("slot1.sav"), "v1 played");
@@ -158,22 +207,62 @@ fn trial_blocks_snapshots_and_other_replacements() {
     assert_eq!(out.skipped, vec![(id(), SkipReason::TrialActive)]);
     assert!(out.committed_sha.is_none());
     assert_eq!(commit_count(&cfg), head_before);
-    assert!(cfg.games[0].last_sync_status.as_deref().unwrap().starts_with("Trial:"));
+    assert!(
+        cfg.games[0]
+            .last_sync_status
+            .as_deref()
+            .unwrap()
+            .starts_with("Trial:")
+    );
 
-    assert!(start_trial(&mut cfg, &id(), &Revision::new(&hashes[1]), opts(TrialRevert::Manual, false)).is_err());
-    assert!(rollback_game_to_commit(&mut cfg, &id(), &Revision::new(&hashes[1]), RemoteMode::LocalOnly).is_err());
-    let profile = create_profile(&mut cfg, &id(), "Other", "", ProfileStart::Empty).unwrap();
+    assert!(
+        start_trial(
+            &mut cfg,
+            &id(),
+            &Revision::new(&hashes[1]),
+            opts(TrialRevert::Manual, false)
+        )
+        .is_err()
+    );
+    assert!(
+        rollback_game_to_commit(
+            &mut cfg,
+            &id(),
+            &Revision::new(&hashes[1]),
+            RemoteMode::LocalOnly
+        )
+        .is_err()
+    );
+    let profile =
+        create_profile(&mut cfg, &id(), "Other", "", ProfileStart::Empty).unwrap();
     assert!(switch_profile(&mut cfg, &id(), &profile, RemoteMode::LocalOnly).is_err());
-    assert_eq!(read(&dir.join("slot1.sav")), "v1 played", "nothing replaced the trial files");
+    assert_eq!(
+        read(&dir.join("slot1.sav")),
+        "v1 played",
+        "nothing replaced the trial files"
+    );
 }
 
 #[test]
 fn revert_rebaselines_so_the_next_sync_sees_nothing_to_do() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     write(&dir.join("slot1.sav"), "v1 played");
-    end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     let before = commit_count(&cfg);
     let out = sync(&mut cfg);
     assert_eq!(out.unchanged, vec![id()], "{out:?}");
@@ -187,7 +276,13 @@ fn revert_rebaselines_so_the_next_sync_sees_nothing_to_do() {
 fn tracking_records_checkpoints_and_the_exact_changes() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[1]), opts(TrialRevert::WhenGameCloses, true)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[1]),
+        opts(TrialRevert::WhenGameCloses, true),
+    )
+    .unwrap();
     assert_eq!(read(&dir.join("bonus.sav")), "extra");
 
     write(&dir.join("slot1.sav"), "v2 played a lot");
@@ -205,7 +300,14 @@ fn tracking_records_checkpoints_and_the_exact_changes() {
     assert_eq!(kind("slot1.sav"), Some(ChangeKind::Changed));
     assert_eq!(kind("bonus.sav"), Some(ChangeKind::Removed));
 
-    end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(cfg.games[0].trial.is_none());
     let finished = &cfg.games[0].trial_history;
     assert_eq!(finished.len(), 1);
@@ -226,11 +328,24 @@ fn tracking_records_checkpoints_and_the_exact_changes() {
 fn without_tracking_nothing_is_recorded() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[1]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[1]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     write(&dir.join("slot1.sav"), "changed");
     checkpoint_trial(&mut cfg, &id(), "game closed").unwrap();
     assert!(cfg.games[0].trial.as_ref().unwrap().checkpoints.is_empty());
-    end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(cfg.games[0].trial_history.is_empty());
 }
 
@@ -239,15 +354,32 @@ fn kept_trial_becomes_a_normal_snapshot_on_top() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
     let before = commit_count(&cfg);
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     write(&dir.join("slot1.sav"), "v1 continued");
-    let report = end_trial(&mut cfg, &id(), TrialEnd::Keep, true, RemoteMode::LocalOnly).unwrap();
+    let report = end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Keep,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(report.kept);
     assert!(cfg.games[0].trial.is_none());
     assert_eq!(read(&dir.join("slot1.sav")), "v1 continued");
     let log = list_snapshots(&cfg, &id(), "", 100).unwrap();
     assert_eq!(log.len(), before + 1);
-    assert!(log[0].message.contains("Kept trial of test snapshot"), "{}", log[0].message);
+    assert!(
+        log[0].message.contains("Kept trial of test snapshot"),
+        "{}",
+        log[0].message
+    );
     // Backups work again.
     write(&dir.join("slot1.sav"), "v1 later");
     assert_eq!(sync(&mut cfg).uploaded, vec![id()]);
@@ -257,11 +389,32 @@ fn kept_trial_becomes_a_normal_snapshot_on_top() {
 fn trial_result_can_be_saved_as_a_new_profile() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, true)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, true),
+    )
+    .unwrap();
     write(&dir.join("slot1.sav"), "v1 alt ending");
-    end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     let trial_id = cfg.games[0].trial_history[0].id.clone();
-    checkpoint_to_new_profile(&mut cfg, &id(), &trial_id, 1, "Alt ending", RemoteMode::LocalOnly).unwrap();
+    checkpoint_to_new_profile(
+        &mut cfg,
+        &id(),
+        &trial_id,
+        1,
+        "Alt ending",
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(cfg.games[0].profiles.len(), 1);
     assert_eq!(cfg.games[0].active_profile, "alt_ending");
     assert_eq!(read(&dir.join("slot1.sav")), "v1 alt ending");
@@ -278,29 +431,69 @@ fn startup_recovery_follows_the_rules() {
     let running: BTreeSet<GameId> = [id()].into();
 
     // Manual trials stay.
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
-    assert!(settle_on_startup(&mut cfg, &none, true).is_empty());
-    end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
+    assert!(
+        settle_on_startup(&mut cfg, &none, SettleScope::IncludeAppClose).is_empty()
+    );
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     // "When the game closes": waits until the game has been seen, then reverts when it is gone.
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::WhenGameCloses, false)).unwrap();
-    assert!(settle_on_startup(&mut cfg, &none, true).is_empty(), "game never started");
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::WhenGameCloses, false),
+    )
+    .unwrap();
+    assert!(
+        settle_on_startup(&mut cfg, &none, SettleScope::IncludeAppClose).is_empty(),
+        "game never started"
+    );
     cfg.games[0].trial.as_mut().unwrap().game_ran = true;
-    assert!(settle_on_startup(&mut cfg, &running, true).is_empty(), "still running");
+    assert!(
+        settle_on_startup(&mut cfg, &running, SettleScope::IncludeAppClose).is_empty(),
+        "still running"
+    );
     assert_eq!(read(&dir.join("slot1.sav")), "v1");
-    let done = settle_on_startup(&mut cfg, &none, true);
+    let done = settle_on_startup(&mut cfg, &none, SettleScope::IncludeAppClose);
     assert_eq!(done.len(), 1);
     assert!(done[0].1.is_ok());
     assert_eq!(read(&dir.join("slot1.sav")), "v3");
 
     // "When SaveVault closes": reverted at the next start, unless another window is open
     // (then only a deferred one is) or the game is running.
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::WhenAppCloses, false)).unwrap();
-    assert!(settle_on_startup(&mut cfg, &none, false).is_empty());
-    assert!(settle_on_startup(&mut cfg, &running, true).is_empty());
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::WhenAppCloses, false),
+    )
+    .unwrap();
+    assert!(settle_on_startup(&mut cfg, &none, SettleScope::GameCloseOnly).is_empty());
+    assert!(
+        settle_on_startup(&mut cfg, &running, SettleScope::IncludeAppClose).is_empty()
+    );
     cfg.games[0].trial.as_mut().unwrap().deferred = true;
-    assert!(settle_on_startup(&mut cfg, &running, true).is_empty());
-    assert_eq!(settle_on_startup(&mut cfg, &none, false).len(), 1);
+    assert!(
+        settle_on_startup(&mut cfg, &running, SettleScope::IncludeAppClose).is_empty()
+    );
+    assert_eq!(
+        settle_on_startup(&mut cfg, &none, SettleScope::GameCloseOnly).len(),
+        1
+    );
     assert_eq!(read(&dir.join("slot1.sav")), "v3");
     assert!(cfg.games[0].trial.is_none());
 }
@@ -310,9 +503,22 @@ fn revert_still_works_when_safety_backups_are_off() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
     cfg.safety_backups = false;
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     write(&dir.join("slot1.sav"), "x");
-    end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).unwrap();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(read(&dir.join("slot1.sav")), "v3");
 }
 
@@ -320,12 +526,36 @@ fn revert_still_works_when_safety_backups_are_off() {
 fn a_lost_origin_backup_refuses_to_wipe_the_saves() {
     let tmp = TempDir::new().unwrap();
     let (mut cfg, dir, hashes) = setup(tmp.path());
-    start_trial(&mut cfg, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     let trial_id = cfg.games[0].trial.as_ref().unwrap().id.clone();
-    fs::remove_file(trials_root(&cfg).join("steam_trial_game").join(&trial_id).join("origin.zip")).unwrap();
-    assert!(end_trial(&mut cfg, &id(), TrialEnd::Revert, true, RemoteMode::LocalOnly).is_err());
+    fs::remove_file(
+        trials_root(&cfg)
+            .join("steam_trial_game")
+            .join(&trial_id)
+            .join("origin.zip"),
+    )
+    .unwrap();
+    assert!(
+        end_trial(
+            &mut cfg,
+            &id(),
+            TrialEnd::Revert,
+            RunningGuard::IgnoreRunning,
+            RemoteMode::LocalOnly
+        )
+        .is_err()
+    );
     assert_eq!(read(&dir.join("slot1.sav")), "v1", "files untouched");
-    assert!(cfg.games[0].trial.is_some(), "trial still active so the player can keep it");
+    assert!(
+        cfg.games[0].trial.is_some(),
+        "trial still active so the player can keep it"
+    );
 }
 
 #[test]
@@ -335,7 +565,10 @@ fn old_configs_without_trial_fields_still_load() {
     let game: GameEntry = serde_json::from_str(json).unwrap();
     assert!(game.trial.is_none() && game.trial_history.is_empty());
     let back = serde_json::to_string(&game).unwrap();
-    assert!(!back.contains("trial"), "nothing is written for games without a trial");
+    assert!(
+        !back.contains("trial"),
+        "nothing is written for games without a trial"
+    );
 }
 
 #[test]
@@ -387,7 +620,13 @@ fn trial_blocks_cloud_sync_and_reverts_cleanly_before_downloading() {
         .collect();
     hashes.reverse();
 
-    start_trial(&mut a, &id(), &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut a,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     assert_eq!(read(&a_dir.join("slot1.sav")), "v1");
 
     // Machine B advances to v3 and pushes while Machine A is in a trial.
@@ -403,7 +642,14 @@ fn trial_blocks_cloud_sync_and_reverts_cleanly_before_downloading() {
     assert_eq!(read(&a_dir.join("slot1.sav")), "v1");
 
     // Reverting restores v2; the subsequent sync downloads v3 cleanly with no conflict.
-    end_trial(&mut a, &id(), TrialEnd::Revert, true, RemoteMode::PushAndPull).unwrap();
+    end_trial(
+        &mut a,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::PushAndPull,
+    )
+    .unwrap();
     assert_eq!(read(&a_dir.join("slot1.sav")), "v2");
 
     let out_after = sync_remote(&mut a);
@@ -444,11 +690,21 @@ fn cross_provider_siblings_do_not_receive_trial_files() {
 
     write(&steam_dir.join("slot.sav"), "v1");
     write(&gog_dir.join("slot.sav"), "v1");
-    sync_games(&mut cfg, &[steam_id.clone(), gog_id.clone()], SyncOptions::default()).unwrap();
+    sync_games(
+        &mut cfg,
+        &[steam_id.clone(), gog_id.clone()],
+        SyncOptions::default(),
+    )
+    .unwrap();
 
     write(&steam_dir.join("slot.sav"), "v2");
     write(&gog_dir.join("slot.sav"), "v2");
-    sync_games(&mut cfg, &[steam_id.clone(), gog_id.clone()], SyncOptions::default()).unwrap();
+    sync_games(
+        &mut cfg,
+        &[steam_id.clone(), gog_id.clone()],
+        SyncOptions::default(),
+    )
+    .unwrap();
 
     let mut hashes: Vec<String> = list_snapshots(&cfg, &steam_id, "", 50)
         .unwrap()
@@ -457,15 +713,33 @@ fn cross_provider_siblings_do_not_receive_trial_files() {
         .collect();
     hashes.reverse();
 
-    start_trial(&mut cfg, &steam_id, &Revision::new(&hashes[0]), opts(TrialRevert::Manual, false)).unwrap();
+    start_trial(
+        &mut cfg,
+        &steam_id,
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
     assert_eq!(read(&steam_dir.join("slot.sav")), "v1");
 
     // Edit Steam's trial save so its mtime is newer than GOG's v2 save.
     std::thread::sleep(std::time::Duration::from_millis(20));
     write(&steam_dir.join("slot.sav"), "v1 trial played");
 
-    let out = sync_games(&mut cfg, &[steam_id.clone(), gog_id.clone()], SyncOptions::default()).unwrap();
-    assert!(out.skipped.contains(&(steam_id, SkipReason::TrialActive)), "{out:?}");
-    assert_eq!(read(&gog_dir.join("slot.sav")), "v2", "GOG sibling must keep v2 during Steam's trial");
+    let out = sync_games(
+        &mut cfg,
+        &[steam_id.clone(), gog_id.clone()],
+        SyncOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        out.skipped.contains(&(steam_id, SkipReason::TrialActive)),
+        "{out:?}"
+    );
+    assert_eq!(
+        read(&gog_dir.join("slot.sav")),
+        "v2",
+        "GOG sibling must keep v2 during Steam's trial"
+    );
     assert_eq!(read(&steam_dir.join("slot.sav")), "v1 trial played");
 }

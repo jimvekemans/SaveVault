@@ -16,26 +16,31 @@ use crate::models::GameId;
 use kbm_ui::{KbmRebindScope, KbmRebindState, render_kbm_profile_editor};
 
 use crate::auth::{
-    RepoEnsureResult, ensure_remote_repo_exists, generate_ssh_keypair, public_key_path_for,
-    read_public_key_for_private_key, remote_url_for_auth, upload_ssh_public_key_to_github,
-    verify_github_token,
+    RepoEnsureResult, ensure_remote_repo_exists, generate_ssh_keypair,
+    public_key_path_for, read_public_key_for_private_key, remote_url_for_auth,
+    upload_ssh_public_key_to_github, verify_github_token,
 };
 use crate::autostart::{Autostart, MenuEntry, set_system_autostart};
 use crate::config::{default_config_path, load_config, save_config};
-use crate::detect::db::{Refresh, SaveDb, UpdateOutcome, default_db_dir, update_database};
+use crate::detect::db::{
+    Refresh, SaveDb, UpdateOutcome, default_db_dir, update_database,
+};
 use crate::detect::heuristics::{Candidate, learn_from_session};
 use crate::detect::mods::{ModDiff, diff_fingerprints, scan_mod_fingerprint};
 use crate::detect::template::{PathContext, tokenize_path};
 use crate::detect::{
-    AUTO_ENABLE_CONFIDENCE, Detection, ScanSummary, apply_detection, merge_scan_results,
-    scan_installed_games,
+    AUTO_ENABLE_CONFIDENCE, Detection, ScanSummary, apply_detection,
+    merge_scan_results, scan_installed_games,
 };
-use crate::git_ops::{Revision, init_or_open_local_repo, list_commits_for_path, unpushed_commit_count};
+use crate::git_ops::{
+    Revision, init_or_open_local_repo, list_commits_for_path, unpushed_commit_count,
+};
 use crate::logo::{APP_NAME, WINDOW_TITLE, build_app_icon, paint_logo_mark};
 use crate::models::{
-    AppConfig, AuthMethod, CommitInfo, ConflictPolicy, DetectionInfo, DetectionSource, GameEntry,
-    LargeFileWarning, LogEntry, LogLevel, ModSource, ModSourceKind, Platform, Provider, RootKind,
-    AccountSync, ProviderLibraryConfig, SaveRoot, Secret, StoreState, SyncRate, SyncSelectionMode, ThemeMode,
+    AccountSync, AppConfig, AuthMethod, CommitInfo, ConflictPolicy, DetectionInfo,
+    DetectionSource, GameEntry, LargeFileWarning, LogEntry, LogLevel, ModSource,
+    ModSourceKind, Platform, Provider, ProviderLibraryConfig, RemoteUrl, RootKind,
+    SaveRoot, Secret, StoreState, SyncRate, SyncSelectionMode, ThemeMode,
 };
 use crate::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, RepoInspection,
@@ -43,45 +48,45 @@ use crate::portability::{
     inspect_repository, prepare_external_repo, reinstate_full_structure,
 };
 use crate::profiles::{
-    ProfileStart, ProfileSummary, create_profile, delete_profile, profile_summaries, rename_profile,
-    switch_profile,
+    ProfileStart, ProfileSummary, create_profile, delete_profile, profile_summaries,
+    rename_profile, switch_profile,
 };
-use crate::providers::{default_library_paths, find_multi_provider_groups, slugify_game_name};
+use crate::providers::{
+    default_library_paths, find_multi_provider_groups, slugify_game_name,
+};
 use crate::safety::{
-    BackupInfo, SafetyBackup, create_safety_backup, list_safety_backups, restore_roots_zip,
-    safety_root, write_roots_zip,
+    BackupInfo, SafetyBackup, create_safety_backup, list_safety_backups,
+    restore_roots_zip, safety_root, write_roots_zip,
 };
-use crate::save_editor::{EditBackup, 
-    LoadedSaveFile, SaveFileFormat, format_json_content, inspect_save_file, save_edited_file,
-    validate_save_content,
-};
-use crate::sync_engine::{
-    GameHealth, GameTracking, LiveState, RestorePreview, SyncOptions, SyncOutcome,
-    HealthInputs, ProcessState, SkipReason, StorePause, delete_snapshot, game_health, games_due_periodic,
-    list_all_save_files, list_snapshots, live_state, preview_restore, pull_cloud_catalog,
-    purge_game_backups, remove_game_entry, SnapshotFolder, repo_subpath_for_game,
-    resolve_conflict_keep_local, resolve_conflict_use_cloud, rollback_game_to_commit,
-    set_save_state_label, sync_games,
-};
-use crate::theme::{
-    self, BadgeStyle, JizihubPalette, accent_button, danger_button, glass_frame_1, glass_frame_2,
-    glass_frame_3, horizontal_scroll_strip, outline_orange_button, paint_ambient_backdrop,
-    render_badge, split_header_row,
+use crate::save_editor::{
+    EditBackup, LoadedSaveFile, SaveFileFormat, format_json_content, inspect_save_file,
+    save_edited_file, validate_save_content,
 };
 use crate::steam_accounts::{SteamAccountId, display_name_of, gather_steam_accounts};
+use crate::sync_engine::{
+    GameHealth, GameStorageStats, GameTracking, HealthInputs, LiveState, ProcessState,
+    RestorePreview, SkipReason, SnapshotFolder, StorePause, SyncOptions, SyncOutcome,
+    compute_game_storage_stats, compute_snapshot_sizes, delete_snapshot, game_health,
+    games_due_periodic, human_bytes, list_all_save_files, list_snapshots, live_state,
+    preview_restore, pull_cloud_catalog, purge_game_backups, remove_game_entry,
+    repo_subpath_for_game, resolve_conflict_keep_local, resolve_conflict_use_cloud,
+    rollback_game_to_commit, set_save_state_label, sync_games,
+};
+use crate::theme::{
+    self, BadgeStyle, JizihubPalette, accent_button, danger_button, glass_frame_1,
+    glass_frame_2, glass_frame_3, horizontal_scroll_strip, outline_orange_button,
+    paint_ambient_backdrop, render_badge, split_header_row,
+};
 use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
 use anyhow::Result;
 use chrono::{Local, Utc};
 use eframe::egui;
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
-
-const LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 /// Wait after a game closes before snapshotting, so it (and Steam Cloud) finish writing.
 const POST_SESSION_DELAY: Duration = Duration::from_secs(10);
 
@@ -344,7 +349,10 @@ impl Default for ImportTabState {
             ext_selected_game_id: None,
             ext_selected_commit: None,
             ext_target_provider: Provider::Steam,
-            ext_target_save_dir: default_fallback.join("imported").display().to_string(),
+            ext_target_save_dir: default_fallback
+                .join("imported")
+                .display()
+                .to_string(),
             ext_custom_label: String::new(),
             online_source_path: String::new(),
             online_target_existing_id: None,
@@ -357,8 +365,10 @@ impl Default for ImportTabState {
     }
 }
 
+type SnapshotSizesResult = ((GameId, String), HashMap<String, u64>);
+
 /// Desktop GUI state for SaveVault.
-pub struct SaveGameManagerApp {
+pub struct SaveVaultApp {
     config: AppConfig,
     config_path: PathBuf,
     active_tab: AppTab,
@@ -377,6 +387,9 @@ pub struct SaveGameManagerApp {
     sync_label_input: String,
     commits: Vec<CommitInfo>,
     commits_loaded_for: Option<(GameId, String)>,
+    snapshot_sizes: HashMap<String, u64>,
+    snapshot_sizes_needed: Option<(GameId, String)>,
+    snapshot_sizes_rx: Option<Receiver<SnapshotSizesResult>>,
     commit_filter: String,
     editing_label_commit: Option<String>,
     editing_label_text: String,
@@ -412,6 +425,10 @@ pub struct SaveGameManagerApp {
     settings_highlight: Option<SettingsHighlight>,
     scroll_to_settings_highlight: bool,
     live_states: HashMap<GameId, LiveState>,
+    storage_stats: HashMap<GameId, GameStorageStats>,
+    storage_stats_loaded: bool,
+    storage_rx: Option<Receiver<HashMap<GameId, GameStorageStats>>>,
+    storage_refresh_needed: bool,
     running: BTreeSet<GameId>,
     add_game_draft: AddGameDraft,
 
@@ -439,8 +456,10 @@ pub struct SaveGameManagerApp {
     db_checked: bool,
     watcher: Option<WatcherHandle>,
     watch_rx: Option<Receiver<WatchEvent>>,
+    egui_ctx: egui::Context,
 
     ssh_pub_key_preview: String,
+    ssh_preview_rx: Option<Receiver<String>>,
     custom_minutes_buffer: u32,
     last_periodic_check: Instant,
     startup_sync_has_run: bool,
@@ -493,14 +512,33 @@ fn default_log_file_path() -> PathBuf {
     crate::config::default_data_dir().join("savevault.log")
 }
 
+/// Ensures an outbound browser URL uses HTTP(S) without control chars or shell metacharacters.
+pub(crate) fn validate_external_url(url: &str) -> Result<&str> {
+    if url.is_empty()
+        || (!url.starts_with("https://") && !url.starts_with("http://"))
+        || url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '"' | '`')
+        })
+    {
+        anyhow::bail!("Refusing unsafe external URL: {url}");
+    }
+    Ok(url)
+}
+
 fn open_external_url(url: &str) {
+    let Ok(safe_url) = validate_external_url(url) else {
+        crate::log::warn("ui", &format!("Blocked unsafe external URL: {url}"));
+        return;
+    };
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(safe_url).spawn();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let _ = std::process::Command::new("open").arg(safe_url).spawn();
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", "", url])
+        .args(["/c", "start", "", safe_url])
         .spawn();
 }
 
@@ -508,7 +546,9 @@ fn open_folder(path: &Path) {
     let target = if path.is_dir() {
         path.to_path_buf()
     } else {
-        path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.to_path_buf())
+        path.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.to_path_buf())
     };
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
@@ -518,11 +558,20 @@ fn open_folder(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(&target).spawn();
 }
 
-fn render_external_link(ui: &mut egui::Ui, pal: &JizihubPalette, label: &str, url: &str) {
+fn render_external_link(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    label: &str,
+    url: &str,
+) {
     let resp = ui
         .add(
-            egui::Button::new(egui::RichText::new(label).color(pal.accent_text).underline())
-                .frame(false),
+            egui::Button::new(
+                egui::RichText::new(label)
+                    .color(pal.accent_text)
+                    .underline(),
+            )
+            .frame(false),
         )
         .on_hover_text(url)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -537,7 +586,12 @@ fn detect_existing_ssh_keys() -> Vec<PathBuf> {
     };
     let ssh_dir = home.join(".ssh");
     let mut keys = Vec::new();
-    for candidate in ["id_ed25519", "id_rsa", "id_ecdsa", "save_game_manager_ed25519"] {
+    for candidate in [
+        "id_ed25519",
+        "id_rsa",
+        "id_ecdsa",
+        "save_game_manager_ed25519",
+    ] {
         let p = ssh_dir.join(candidate);
         if p.is_file() {
             keys.push(p);
@@ -561,33 +615,26 @@ fn relative_time(unix: i64) -> String {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-impl SaveGameManagerApp {
+impl SaveVaultApp {
     /// Initializes the GUI app, loads persisted settings, and starts background services.
     pub fn new(cc: &eframe::CreationContext<'_>, start_window: StartWindow) -> Self {
         let config_path = default_config_path();
         // A broken settings file is moved aside, never overwritten by the defaults below.
-        let (config, load_problem) = crate::config::load_config_or_archive(&config_path);
+        let (config, load_problem) =
+            crate::config::load_config_or_archive(&config_path);
         let config_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
         let is_err = load_problem.is_some();
         let load_msg = load_problem.unwrap_or_else(|| "Ready.".to_string());
 
-        let desktop_theme = if config.theme_mode.is_none() { theme::read_desktop_theme() } else { None };
-        let start_theme = theme::resolve_theme(config.theme_mode, cc.egui_ctx.system_theme().or(desktop_theme));
+        let desktop_theme = if config.theme_mode.is_none() {
+            theme::read_desktop_theme()
+        } else {
+            None
+        };
+        let start_theme = theme::resolve_theme(
+            config.theme_mode,
+            cc.egui_ctx.system_theme().or(desktop_theme),
+        );
         theme::apply_jizihub_theme(&cc.egui_ctx, start_theme);
 
         let initial_probes = crate::watcher::probes_for(&config.games);
@@ -610,13 +657,14 @@ impl SaveGameManagerApp {
         }
 
         let log_file_path = default_log_file_path();
-        if fs::metadata(&log_file_path).map(|m| m.len()).unwrap_or(0) > LOG_ROTATE_BYTES {
-            let _ = fs::rename(&log_file_path, log_file_path.with_extension("log.1"));
-        }
 
         let (watch_tx, watch_rx) = mpsc::channel();
         let wake_ctx = cc.egui_ctx.clone();
-        let watcher = spawn_watcher(&config, watch_tx, Box::new(move || wake_ctx.request_repaint()));
+        let watcher = spawn_watcher(
+            &config,
+            watch_tx,
+            Box::new(move || wake_ctx.request_repaint()),
+        );
 
         let discovered_steam_accounts =
             gather_steam_accounts(&config.provider_libraries);
@@ -639,6 +687,9 @@ impl SaveGameManagerApp {
             sync_label_input: String::new(),
             commits: Vec::new(),
             commits_loaded_for: None,
+            snapshot_sizes: HashMap::new(),
+            snapshot_sizes_needed: None,
+            snapshot_sizes_rx: None,
             commit_filter: String::new(),
             editing_label_commit: None,
             editing_label_text: String::new(),
@@ -671,6 +722,10 @@ impl SaveGameManagerApp {
             settings_highlight: None,
             scroll_to_settings_highlight: false,
             live_states: HashMap::new(),
+            storage_stats: HashMap::new(),
+            storage_stats_loaded: false,
+            storage_rx: None,
+            storage_refresh_needed: true,
             running: initial_running,
             add_game_draft: AddGameDraft::default(),
             import_state,
@@ -691,7 +746,9 @@ impl SaveGameManagerApp {
             db_checked: false,
             watcher: Some(watcher),
             watch_rx: Some(watch_rx),
+            egui_ctx: cc.egui_ctx.clone(),
             ssh_pub_key_preview: String::new(),
+            ssh_preview_rx: None,
             custom_minutes_buffer,
             last_periodic_check: Instant::now(),
             startup_sync_has_run: false,
@@ -702,7 +759,9 @@ impl SaveGameManagerApp {
             desktop_theme_read: Instant::now(),
             applied_theme,
             unpushed: 0,
-            background_lock: crate::instance::try_lock(crate::instance::BACKGROUND_OWNER),
+            background_lock: crate::instance::try_lock(
+                crate::instance::BACKGROUND_OWNER,
+            ),
             job_base_retroarch: HashMap::new(),
             job_lock: None,
             compact_keep_days: 90,
@@ -749,13 +808,24 @@ impl SaveGameManagerApp {
         }
 
         app.push_log(
-            if is_err { LogLevel::Error } else { LogLevel::Info },
+            if is_err {
+                LogLevel::Error
+            } else {
+                LogLevel::Info
+            },
             "startup",
-            format!("SaveVault {} started. {load_msg}", env!("CARGO_PKG_VERSION")),
+            format!(
+                "SaveVault {} started. {load_msg}",
+                env!("CARGO_PKG_VERSION")
+            ),
         );
         let git = crate::git_program::git_program();
         app.push_log(
-            if git.version().is_some() { LogLevel::Info } else { LogLevel::Error },
+            if git.version().is_some() {
+                LogLevel::Info
+            } else {
+                LogLevel::Error
+            },
             "startup",
             format!("Snapshots use {}.", git.describe()),
         );
@@ -792,7 +862,8 @@ impl SaveGameManagerApp {
             .filter(|g| {
                 g.enabled
                     && !g.is_placeholder()
-                    && g.effective_sync_rate(&self.config.global_sync_rate) == SyncRate::OnStartup
+                    && g.effective_sync_rate(&self.config.global_sync_rate)
+                        == SyncRate::OnStartup
             })
             .map(|g| g.id.clone())
             .collect()
@@ -802,8 +873,13 @@ impl SaveGameManagerApp {
         if let Err(err) = save_config(&self.config_path, &self.config) {
             self.set_status(format!("Failed to save settings: {err}"), true);
         } else {
-            self.config_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
-            let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
+            self.config_mtime = fs::metadata(&self.config_path)
+                .and_then(|m| m.modified())
+                .ok();
+            let _ = crate::retroarch::sync_kbm_registry_for_config(
+                &self.config_path,
+                &self.config,
+            );
         }
         if let Some(w) = &self.watcher {
             w.update_config(&self.config);
@@ -842,7 +918,10 @@ impl SaveGameManagerApp {
         self.kbm_dirty_game_id = Some(game_id.clone());
         if self.kbm_last_live_sync.elapsed() >= Duration::from_millis(150) {
             self.kbm_last_live_sync = Instant::now();
-            let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
+            let _ = crate::retroarch::sync_kbm_registry_for_config(
+                &self.config_path,
+                &self.config,
+            );
         }
     }
 
@@ -853,21 +932,33 @@ impl SaveGameManagerApp {
         if let Some(game) = self.config.games.iter().find(|g| g.id == game_id).cloned()
             && let Err(err) = crate::retroarch::apply_kbm_profile_to_retroarch(&game)
         {
-            self.set_status(format!("Saved in app, but RetroArch .cfg failed: {err}"), true);
+            self.set_status(
+                format!("Saved in app, but RetroArch .cfg failed: {err}"),
+                true,
+            );
         }
         self.persist_config();
         // Only a running game needs the bridge now; otherwise it is started with the game.
         if ensure_bridge && self.running.contains(game_id) {
             let reg_path = crate::retroarch::kbm_profiles_path_for(&self.config_path);
-            crate::retroarch::ensure_mkb_bridge_running(&reg_path, crate::retroarch::BridgeLifetime::EndsWithThisProcess);
+            crate::retroarch::ensure_mkb_bridge_running(
+                &reg_path,
+                crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+            );
         }
     }
 
     fn launch_retroarch_game_action(&mut self, game_id: &GameId) {
-        let Some(game) = self.config.games.iter().find(|g| g.id == game_id).cloned() else {
+        let Some(game) = self.config.games.iter().find(|g| g.id == game_id).cloned()
+        else {
             return;
         };
-        match crate::retroarch::launch_retroarch_game(&self.config_path, &self.config, &game, crate::retroarch::BridgeLifetime::EndsWithThisProcess) {
+        match crate::retroarch::launch_retroarch_game(
+            &self.config_path,
+            &self.config,
+            &game,
+            crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+        ) {
             Ok(pid) => {
                 self.set_status(
                     format!("Launched {} in RetroArch (PID {pid}).", game.name),
@@ -875,14 +966,22 @@ impl SaveGameManagerApp {
                 );
             }
             Err(err) => {
-                self.set_status(format!("Failed to launch {}: {err:#}", game.name), true);
+                self.set_status(
+                    format!("Failed to launch {}: {err:#}", game.name),
+                    true,
+                );
             }
         }
     }
 
-    fn push_log(&mut self, level: LogLevel, source: impl Into<String>, message: impl Into<String>) {
+    fn push_log(
+        &mut self,
+        level: LogLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+    ) {
         let source = source.into();
-        let message = message.into();
+        let clean_message = crate::config::scrub_credentials_in_text(&message.into());
         let ts_short = Local::now().format("%H:%M:%S").to_string();
         let ts_full = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -890,33 +989,30 @@ impl SaveGameManagerApp {
             timestamp: ts_short,
             level,
             source: source.clone(),
-            message: message.clone(),
+            message: clean_message.clone(),
         });
         if self.logs.len() > 2000 {
             let excess = self.logs.len() - 2000;
             self.logs.drain(0..excess);
         }
 
-        if let Some(parent) = self.log_file_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_file_path)
-        {
-            let _ = writeln!(file, "[{ts_full}] [{}] [{source}] {message}", level.label());
-        }
+        let line =
+            format!("[{ts_full}] [{}] [{source}] {clean_message}", level.label());
+        crate::log::write_gui_log_line(&self.log_file_path, &line);
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
-        let message = msg.into();
+        let clean = crate::config::scrub_credentials_in_text(&msg.into());
         self.push_log(
-            if is_error { LogLevel::Error } else { LogLevel::Info },
+            if is_error {
+                LogLevel::Error
+            } else {
+                LogLevel::Info
+            },
             "status",
-            message.clone(),
+            clean.clone(),
         );
-        self.status_message = message;
+        self.status_message = clean;
         self.is_error_status = is_error;
     }
 
@@ -961,15 +1057,47 @@ impl SaveGameManagerApp {
     }
 
     fn refresh_ssh_preview(&mut self) {
-        self.ssh_pub_key_preview = match &self.config.auth {
+        let key_path = match &self.config.auth {
             AuthMethod::ExistingSshKey {
                 private_key_path, ..
             }
             | AuthMethod::NewSshKey {
                 private_key_path, ..
-            } => read_public_key_for_private_key(private_key_path).unwrap_or_default(),
-            AuthMethod::PersonalAccessToken { .. } => String::new(),
+            } => private_key_path.clone(),
+            AuthMethod::PersonalAccessToken { .. } => {
+                self.ssh_pub_key_preview.clear();
+                self.ssh_preview_rx = None;
+                return;
+            }
         };
+        let (tx, rx) = mpsc::channel();
+        self.ssh_preview_rx = Some(rx);
+        let wake_ctx = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("savevault-ssh-preview".into())
+            .spawn(move || {
+                let pub_key =
+                    read_public_key_for_private_key(&key_path).unwrap_or_default();
+                if tx.send(pub_key).is_ok() {
+                    wake_ctx.request_repaint();
+                }
+            });
+    }
+
+    fn poll_ssh_preview(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ssh_preview_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(pub_key) => {
+                self.ssh_pub_key_preview = pub_key;
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.ssh_preview_rx = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
     }
 
     fn refresh_selected_game_files(&mut self) {
@@ -990,6 +1118,9 @@ impl SaveGameManagerApp {
 
     fn invalidate_game_caches(&mut self) {
         self.commits_loaded_for = None;
+        self.snapshot_sizes.clear();
+        self.snapshot_sizes_needed = None;
+        self.snapshot_sizes_rx = None;
         self.profile_cache = None;
         self.safety_cache = None;
         self.mods_cache = None;
@@ -1015,6 +1146,9 @@ impl SaveGameManagerApp {
         let Some(game) = self.selected_game().cloned() else {
             self.commits.clear();
             self.commits_loaded_for = None;
+            self.snapshot_sizes.clear();
+            self.snapshot_sizes_needed = None;
+            self.snapshot_sizes_rx = None;
             return;
         };
         let key = (game.id.clone(), game.active_profile.clone());
@@ -1022,10 +1156,16 @@ impl SaveGameManagerApp {
             Ok(list) => self.commits = list,
             Err(err) => {
                 self.commits.clear();
-                self.set_status(format!("Could not read the snapshot history: {err}"), true);
+                self.set_status(
+                    format!("Could not read the snapshot history: {err}"),
+                    true,
+                );
             }
         }
-        self.commits_loaded_for = Some(key);
+        self.commits_loaded_for = Some(key.clone());
+        self.snapshot_sizes.clear();
+        self.snapshot_sizes_rx = None;
+        self.snapshot_sizes_needed = (!self.commits.is_empty()).then_some(key);
     }
 
     // ---- Background jobs --------------------------------------------------------------
@@ -1043,7 +1183,9 @@ impl SaveGameManagerApp {
         // One job at a time across every SaveVault window: they share the repository.
         let Some(job_lock) = crate::instance::try_lock(crate::instance::JOB) else {
             self.set_status(
-                format!("{title}: another SaveVault window is busy. Try again in a moment."),
+                format!(
+                    "{title}: another SaveVault window is busy. Try again in a moment."
+                ),
                 true,
             );
             return false;
@@ -1088,7 +1230,8 @@ impl SaveGameManagerApp {
     /// when the owner exits.
     fn owns_background(&mut self) -> bool {
         if self.background_lock.is_none() {
-            self.background_lock = crate::instance::try_lock(crate::instance::BACKGROUND_OWNER);
+            self.background_lock =
+                crate::instance::try_lock(crate::instance::BACKGROUND_OWNER);
         }
         self.background_lock.is_some()
     }
@@ -1096,7 +1239,9 @@ impl SaveGameManagerApp {
     /// Replaces the in-memory config with the file on disk if another window saved it.
     /// Returns true when a reload happened.
     fn reload_config_if_changed_on_disk(&mut self) -> bool {
-        let disk_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
+        let disk_mtime = fs::metadata(&self.config_path)
+            .and_then(|m| m.modified())
+            .ok();
         if disk_mtime.is_none() || disk_mtime == self.config_mtime {
             return false;
         }
@@ -1118,7 +1263,9 @@ impl SaveGameManagerApp {
         let base = std::mem::take(&mut self.job_base_retroarch);
         for g in &mut job.games {
             if let Some(current) = self.config.games.iter().find(|c| c.id == g.id)
-                && base.get(&g.id).is_some_and(|before| *before != current.retroarch)
+                && base
+                    .get(&g.id)
+                    .is_some_and(|before| *before != current.retroarch)
             {
                 g.retroarch = current.retroarch.clone();
             }
@@ -1157,8 +1304,9 @@ impl SaveGameManagerApp {
                     source,
                     message,
                 }) => {
-                    self.push_log(level, source, message.clone());
-                    self.status_message = message;
+                    let clean = crate::config::scrub_credentials_in_text(&message);
+                    self.push_log(level, source, clean.clone());
+                    self.status_message = clean;
                     self.is_error_status = level == LogLevel::Error;
                 }
                 Ok(WorkerEvent::Done {
@@ -1188,6 +1336,7 @@ impl SaveGameManagerApp {
                     }
                     self.refresh_cloud_facts();
                     self.refresh_live_states();
+                    self.request_storage_refresh();
                     ctx.request_repaint();
                     break;
                 }
@@ -1227,13 +1376,96 @@ impl SaveGameManagerApp {
             .collect();
     }
 
+    pub(super) fn is_tracking_enabled(&self, game: &GameEntry) -> bool {
+        game.enabled
+            && !game.is_placeholder()
+            && self.config.store_state(game.provider) != StoreState::Off
+    }
+
+    pub(super) fn request_storage_refresh(&mut self) {
+        self.storage_refresh_needed = true;
+    }
+
+    fn poll_storage_stats(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.storage_rx.take() {
+            match rx.try_recv() {
+                Ok(stats) => {
+                    self.storage_stats = stats;
+                    self.storage_stats_loaded = true;
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.storage_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.storage_rx.is_none() && self.storage_refresh_needed {
+            self.storage_refresh_needed = false;
+            let (tx, rx) = mpsc::channel();
+            self.storage_rx = Some(rx);
+            let config = self.config.clone();
+            let wake_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("savevault-storage".into())
+                .spawn(move || {
+                    let stats = compute_game_storage_stats(&config);
+                    if tx.send(stats).is_ok() {
+                        wake_ctx.request_repaint();
+                    }
+                });
+        }
+    }
+
+    fn poll_snapshot_sizes(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.snapshot_sizes_rx.take() {
+            match rx.try_recv() {
+                Ok((key, sizes)) => {
+                    if self.commits_loaded_for.as_ref() == Some(&key) {
+                        self.snapshot_sizes = sizes;
+                        ctx.request_repaint();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.snapshot_sizes_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.snapshot_sizes_rx.is_none()
+            && let Some((game_id, profile_id)) = self.snapshot_sizes_needed.take()
+        {
+            let (tx, rx) = mpsc::channel();
+            self.snapshot_sizes_rx = Some(rx);
+            let config = self.config.clone();
+            let commits = self.commits.clone();
+            let wake_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("savevault-snap-sizes".into())
+                .spawn(move || {
+                    let sizes = compute_snapshot_sizes(
+                        &config,
+                        &game_id,
+                        &profile_id,
+                        &commits,
+                    );
+                    if tx.send(((game_id, profile_id), sizes)).is_ok() {
+                        wake_ctx.request_repaint();
+                    }
+                });
+        }
+    }
+
     pub(super) fn steam_account_display(&self, account: &SteamAccountId) -> String {
         let persona = display_name_of(&self.discovered_steam_accounts, account);
         self.config.format_steam_account(account, persona)
     }
 
     /// One Activity line per account folder a scan attached, saying whether it starts off.
-    fn log_added_account_folders(&mut self, added: &[crate::detect::AddedAccountFolder]) {
+    fn log_added_account_folders(
+        &mut self,
+        added: &[crate::detect::AddedAccountFolder],
+    ) {
         for folder in added {
             let game = self
                 .config
@@ -1262,11 +1494,9 @@ impl SaveGameManagerApp {
                     self.push_log(LogLevel::Info, "sync", note.clone());
                 }
                 for w in outcome.warnings {
-                    if !self
-                        .warnings
-                        .iter()
-                        .any(|e| e.file_path == w.file_path && e.game_name == w.game_name)
-                    {
+                    if !self.warnings.iter().any(|e| {
+                        e.file_path == w.file_path && e.game_name == w.game_name
+                    }) {
                         self.warnings.push(w);
                     }
                 }
@@ -1302,7 +1532,10 @@ impl SaveGameManagerApp {
                     parts.push(format!("{} need a look", summary.needs_review.len()));
                 }
                 if !self.untracked.is_empty() {
-                    parts.push(format!("{} installed game(s) are not protected yet", self.untracked.len()));
+                    parts.push(format!(
+                        "{} installed game(s) are not protected yet",
+                        self.untracked.len()
+                    ));
                 }
                 if !summary.account_folders_added.is_empty() {
                     parts.push(format!(
@@ -1311,7 +1544,11 @@ impl SaveGameManagerApp {
                     ));
                     self.log_added_account_folders(&summary.account_folders_added);
                 }
-                self.scan_banner = if parts.is_empty() { None } else { Some(parts.join(" · ")) };
+                self.scan_banner = if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" · "))
+                };
                 // Newly located games get their first snapshot / cloud restore right away.
                 let mut ids = summary.located.clone();
                 ids.extend(summary.added.iter().cloned());
@@ -1341,11 +1578,17 @@ impl SaveGameManagerApp {
             JobPayload::RepoEnsure(result, remote_url_opt) => match result {
                 RepoEnsureResult::AlreadyExists { remote_url }
                 | RepoEnsureResult::CreatedPrivate { remote_url } => {
-                    let _ = init_or_open_local_repo(&self.config.local_repo_path, Some(&remote_url));
+                    let _ = init_or_open_local_repo(
+                        &self.config.local_repo_path,
+                        Some(&remote_url),
+                    );
                 }
                 RepoEnsureResult::NeedsPatOrManual { .. } => {
                     if let Some(url) = remote_url_opt {
-                        let _ = init_or_open_local_repo(&self.config.local_repo_path, Some(&url));
+                        let _ = init_or_open_local_repo(
+                            &self.config.local_repo_path,
+                            Some(&url),
+                        );
                     }
                 }
             },
@@ -1366,7 +1609,8 @@ impl SaveGameManagerApp {
             JobPayload::Inspect(boxed) => {
                 let (inspection, commits_map) = *boxed;
                 let first_game = inspection.games.first().cloned();
-                self.import_state.ext_selected_game_id = first_game.as_ref().map(|g| g.id.clone());
+                self.import_state.ext_selected_game_id =
+                    first_game.as_ref().map(|g| g.id.clone());
                 self.import_state.ext_selected_commit = None;
                 if let Some(fg) = &first_game {
                     self.import_state.ext_target_provider = fg.provider;
@@ -1406,7 +1650,11 @@ impl SaveGameManagerApp {
                     self.push_log(
                         LogLevel::Success,
                         "detect",
-                        format!("Learned save location for {game_id}: {} ({})", c.path.display(), c.reason),
+                        format!(
+                            "Learned save location for {game_id}: {} ({})",
+                            c.path.display(),
+                            c.reason
+                        ),
                     );
                     self.alternatives.remove(&game_id);
                     self.pending.push(Pending::Sync {
@@ -1427,30 +1675,57 @@ impl SaveGameManagerApp {
             match event {
                 WatchEvent::LiveStates(states) => self.live_states = states,
                 WatchEvent::Session(SessionEvent::Started { game_id }) => {
-                    if let Some(name) = self.config.games.iter().find(|g| g.id == game_id).map(|g| g.name.clone()) {
-                        self.push_log(LogLevel::Info, "watch", format!("{name} started."));
+                    if let Some(name) = self
+                        .config
+                        .games
+                        .iter()
+                        .find(|g| g.id == game_id)
+                        .map(|g| g.name.clone())
+                    {
+                        self.push_log(
+                            LogLevel::Info,
+                            "watch",
+                            format!("{name} started."),
+                        );
                     }
                     // A RetroArch game with mouse look was started outside SaveVault: bring up
                     // the bridge for this session (it exits again with RetroArch).
                     let wants_bridge = self.config.games.iter().any(|g| {
-                        g.id == game_id && g.retroarch.as_ref().is_some_and(|m| m.kbm_enabled)
+                        g.id == game_id
+                            && g.retroarch.as_ref().is_some_and(|m| m.kbm_enabled)
                     });
                     if wants_bridge {
-                        let reg_path = crate::retroarch::kbm_profiles_path_for(&self.config_path);
-                        let _ = crate::retroarch::sync_kbm_registry_for_config(&self.config_path, &self.config);
-                        crate::retroarch::ensure_mkb_bridge_running(&reg_path, crate::retroarch::BridgeLifetime::EndsWithThisProcess);
+                        let reg_path =
+                            crate::retroarch::kbm_profiles_path_for(&self.config_path);
+                        let _ = crate::retroarch::sync_kbm_registry_for_config(
+                            &self.config_path,
+                            &self.config,
+                        );
+                        crate::retroarch::ensure_mkb_bridge_running(
+                            &reg_path,
+                            crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+                        );
                     }
                     self.mark_trial_game_ran(&game_id);
                     self.running.insert(game_id);
                 }
-                WatchEvent::Session(SessionEvent::Ended { game_id, started_at }) => {
+                WatchEvent::Session(SessionEvent::Ended {
+                    game_id,
+                    started_at,
+                }) => {
                     self.running.remove(&game_id);
-                    let Some(game) = self.config.games.iter_mut().find(|g| g.id == game_id) else {
+                    let Some(game) =
+                        self.config.games.iter_mut().find(|g| g.id == game_id)
+                    else {
                         continue;
                     };
                     game.sync_state.last_played_at = Some(Utc::now());
                     let game = game.clone();
-                    self.push_log(LogLevel::Info, "watch", format!("{} closed.", game.name));
+                    self.push_log(
+                        LogLevel::Info,
+                        "watch",
+                        format!("{} closed.", game.name),
+                    );
                     if game.trial.is_some() {
                         // A game in a trial is never snapshotted; its changes are recorded and,
                         // if asked, the saves from before the trial come back.
@@ -1464,7 +1739,8 @@ impl SaveGameManagerApp {
                     }
                     let unsure = game.is_placeholder()
                         || game.detection.as_ref().is_some_and(|d| {
-                            d.source != DetectionSource::Manual && d.confidence < AUTO_ENABLE_CONFIDENCE
+                            d.source != DetectionSource::Manual
+                                && d.confidence < AUTO_ENABLE_CONFIDENCE
                         });
                     let not_before = Instant::now() + POST_SESSION_DELAY;
                     if !self.owns_background() {
@@ -1475,7 +1751,11 @@ impl SaveGameManagerApp {
                             game_id,
                             since: started_at,
                         });
-                    } else if game.enabled && game.backup_on_exit.unwrap_or(self.config.backup_on_game_exit) {
+                    } else if game.enabled
+                        && game
+                            .backup_on_exit
+                            .unwrap_or(self.config.backup_on_game_exit)
+                    {
                         self.pending.push(Pending::Sync {
                             not_before,
                             ids: vec![game_id],
@@ -1509,10 +1789,16 @@ impl SaveGameManagerApp {
             Pending::SettleTrials => true,
         });
         match ready.map(|i| self.pending.remove(i)) {
-            Some(Pending::Sync { ids, title, .. }) => self.start_sync(ids, None, title, SyncKind::Automatic),
-            Some(Pending::Learn { game_id, since, .. }) => self.start_learn(game_id, since),
+            Some(Pending::Sync { ids, title, .. }) => {
+                self.start_sync(ids, None, title, SyncKind::Automatic)
+            }
+            Some(Pending::Learn { game_id, since, .. }) => {
+                self.start_learn(game_id, since)
+            }
             Some(Pending::Scan) => self.start_scan(true),
-            Some(Pending::Trial { game_id, .. }) => self.begin_trial_game_closed(game_id),
+            Some(Pending::Trial { game_id, .. }) => {
+                self.begin_trial_game_closed(game_id)
+            }
             Some(Pending::SettleTrials) => self.begin_settle_trials(),
             None => ctx.request_repaint_after(Duration::from_millis(500)),
         }
@@ -1535,12 +1821,23 @@ impl SaveGameManagerApp {
             .filter(|id| !self.running.contains(id))
             .collect();
         if !due.is_empty() {
-            self.start_sync(due, None, "Scheduled check".to_string(), SyncKind::Automatic);
+            self.start_sync(
+                due,
+                None,
+                "Scheduled check".to_string(),
+                SyncKind::Automatic,
+            );
         }
     }
 
     /// Snapshots `ids`. `automatic` passes leave running games for later.
-    fn start_sync(&mut self, ids: Vec<GameId>, label: Option<String>, title: String, kind: SyncKind) {
+    fn start_sync(
+        &mut self,
+        ids: Vec<GameId>,
+        label: Option<String>,
+        title: String,
+        kind: SyncKind,
+    ) {
         if ids.is_empty() {
             return;
         }
@@ -1554,8 +1851,16 @@ impl SaveGameManagerApp {
                     label: label.as_deref(),
                     remote,
                     progress: Some(&progress),
-                    running: if kind == SyncKind::Automatic { ctx.running.clone() } else { BTreeSet::new() },
-                    store_pause: if kind == SyncKind::OneGame { StorePause::Ignore } else { StorePause::Respect },
+                    running: if kind == SyncKind::Automatic {
+                        ctx.running.clone()
+                    } else {
+                        BTreeSet::new()
+                    },
+                    store_pause: if kind == SyncKind::OneGame {
+                        StorePause::Ignore
+                    } else {
+                        StorePause::Respect
+                    },
                     ..Default::default()
                 },
             )?;
@@ -1564,7 +1869,10 @@ impl SaveGameManagerApp {
                 parts.push(format!("{} saved", outcome.uploaded.len()));
             }
             if !outcome.downloaded.is_empty() {
-                parts.push(format!("{} updated from the cloud", outcome.downloaded.len()));
+                parts.push(format!(
+                    "{} updated from the cloud",
+                    outcome.downloaded.len()
+                ));
             }
             if !outcome.unchanged.is_empty() {
                 parts.push(format!("{} already up to date", outcome.unchanged.len()));
@@ -1606,16 +1914,17 @@ impl SaveGameManagerApp {
                 cfg.config_roots(),
             );
             let summary = merge_scan_results(cfg, scanned);
-            let message = if quiet && summary.added.is_empty() && summary.located.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "Found {} installed game(s): {} new, {} tracked in total.",
-                    summary.installed,
-                    summary.added.len(),
-                    cfg.games.len()
-                )
-            };
+            let message =
+                if quiet && summary.added.is_empty() && summary.located.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "Found {} installed game(s): {} new, {} tracked in total.",
+                        summary.installed,
+                        summary.added.len(),
+                        cfg.games.len()
+                    )
+                };
             Ok(JobOutput::with(message, JobPayload::Scan(summary)))
         });
     }
@@ -1656,7 +1965,10 @@ impl SaveGameManagerApp {
         });
         if !started && !self.busy {
             // Another window is busy: use the database already on disk instead of waiting.
-            self.db = SaveDb::load_from_dir(&default_db_dir()).ok().flatten().map(Arc::new);
+            self.db = SaveDb::load_from_dir(&default_db_dir())
+                .ok()
+                .flatten()
+                .map(Arc::new);
             self.db_checked = true;
         }
     }
@@ -1667,7 +1979,9 @@ impl SaveGameManagerApp {
             let outcome = update_database(&dir, Refresh::Now)?;
             let db = SaveDb::load_from_dir(&dir)?.map(Arc::new);
             let message = match outcome {
-                UpdateOutcome::Updated { games } => format!("Save location database updated: {games} games."),
+                UpdateOutcome::Updated { games } => {
+                    format!("Save location database updated: {games} games.")
+                }
                 _ => "Save location database is already current.".to_string(),
             };
             Ok(JobOutput::with(message, JobPayload::Db(db)))
@@ -1693,11 +2007,17 @@ impl SaveGameManagerApp {
                         database_title: None,
                     });
                     game.enabled = true;
-                    format!("Found where {} keeps its saves. It is now protected.", game.name)
+                    format!(
+                        "Found where {} keeps its saves. It is now protected.",
+                        game.name
+                    )
                 }
                 None => String::new(),
             };
-            Ok(JobOutput::with(message, JobPayload::Learned { game_id, found }))
+            Ok(JobOutput::with(
+                message,
+                JobPayload::Learned { game_id, found },
+            ))
         });
     }
 
@@ -1861,12 +2181,25 @@ impl SaveGameManagerApp {
                 machine: cfg.machine_name.clone(),
                 roots: Vec::new(),
             };
-            let n = write_roots_zip(&dst, &game.active_roots(), &game.exclude_globs, &cfg.global_exclude_globs, &info)?;
-            Ok(JobOutput::ok(format!("Exported {n} file(s) to {}.", dst.display())))
+            let n = write_roots_zip(
+                &dst,
+                &game.active_roots(),
+                &game.exclude_globs,
+                &cfg.global_exclude_globs,
+                &info,
+            )?;
+            Ok(JobOutput::ok(format!(
+                "Exported {n} file(s) to {}.",
+                dst.display()
+            )))
         });
     }
 
-    fn confirm_remove_game(&mut self, game_id: GameId, snapshot_folder: SnapshotFolder) {
+    fn confirm_remove_game(
+        &mut self,
+        game_id: GameId,
+        snapshot_folder: SnapshotFolder,
+    ) {
         self.pending_remove_game_id = None;
         let remote = self.config.remote_mode();
         self.run_job("Removing game", move |cfg, _| {
@@ -1894,7 +2227,12 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_delete_snapshot(&mut self, game_id: GameId, profile_id: String, commit_hash: String) {
+    fn start_delete_snapshot(
+        &mut self,
+        game_id: GameId,
+        profile_id: String,
+        commit_hash: String,
+    ) {
         let short = commit_hash[..commit_hash.len().min(7)].to_string();
         let remote = self.config.remote_mode();
         self.run_job(format!("Deleting snapshot {short}"), move |cfg, _| {
@@ -1993,7 +2331,9 @@ impl SaveGameManagerApp {
                         .iter()
                         .find(|g| {
                             !g.is_placeholder()
-                                && crate::detect::db::title_key_variants(&g.name).iter().any(|k| wanted.contains(k))
+                                && crate::detect::db::title_key_variants(&g.name)
+                                    .iter()
+                                    .any(|k| wanted.contains(k))
                         })
                         .map(|g| g.id.clone());
                     self.ludusavi_games.push((game, tracked));
@@ -2047,9 +2387,13 @@ impl SaveGameManagerApp {
             let added = pull_cloud_catalog(cfg)?;
             Ok(JobOutput::with(
                 if added.is_empty() {
-                    "Cloud checked. No games from other PCs are missing here.".to_string()
+                    "Cloud checked. No games from other PCs are missing here."
+                        .to_string()
                 } else {
-                    format!("{} game(s) saved on another PC were added to your list.", added.len())
+                    format!(
+                        "{} game(s) saved on another PC were added to your list.",
+                        added.len()
+                    )
                 },
                 JobPayload::Refresh,
             ))
@@ -2072,12 +2416,15 @@ impl SaveGameManagerApp {
 
     fn start_inspect_external(&mut self, source: String) {
         self.run_job("Inspecting shared repository", move |cfg, _| {
-            let cache_dir = crate::config::default_data_dir().join("external_repo_cache");
+            let cache_dir =
+                crate::config::default_data_dir().join("external_repo_cache");
             let repo_path = prepare_external_repo(&source, &cache_dir, &cfg.auth)?;
             let inspection = inspect_repository(&repo_path)?;
             let mut commits_map = HashMap::new();
             for g in &inspection.games {
-                let mut list = list_commits_for_path(&repo_path, Path::new(&g.repo_subpath)).unwrap_or_default();
+                let mut list =
+                    list_commits_for_path(&repo_path, Path::new(&g.repo_subpath))
+                        .unwrap_or_default();
                 for c in &mut list {
                     if c.label.is_none() {
                         c.label = inspection
@@ -2085,7 +2432,8 @@ impl SaveGameManagerApp {
                             .iter()
                             .find(|l| {
                                 l.game_id == g.id
-                                    && (l.commit_hash == c.commit_hash || c.commit_hash.starts_with(&l.commit_hash))
+                                    && (l.commit_hash == c.commit_hash
+                                        || c.commit_hash.starts_with(&l.commit_hash))
                             })
                             .map(|l| l.label.clone());
                     }
@@ -2100,42 +2448,62 @@ impl SaveGameManagerApp {
         });
     }
 
-    fn start_external_import(&mut self, ext_repo_path: PathBuf, req: ExternalImportRequest) {
+    fn start_external_import(
+        &mut self,
+        ext_repo_path: PathBuf,
+        req: ExternalImportRequest,
+    ) {
         let title = format!("Import {} from shared repo", req.source_game.name);
         let remote = self.config.remote_mode();
         self.run_job(title.clone(), move |cfg, _| {
-            let out = import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
-            Ok(JobOutput::with(format!("{title}: done."), JobPayload::Sync(out)))
+            let out =
+                import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
+            Ok(JobOutput::with(
+                format!("{title}: done."),
+                JobPayload::Sync(out),
+            ))
         });
     }
 
-    fn start_external_import_all(&mut self, ext_repo_path: PathBuf, inspection: RepoInspection) {
-        let fallback_root = PathBuf::from(self.import_state.reinstate_fallback_dir.trim());
+    fn start_external_import_all(
+        &mut self,
+        ext_repo_path: PathBuf,
+        inspection: RepoInspection,
+    ) {
+        let fallback_root =
+            PathBuf::from(self.import_state.reinstate_fallback_dir.trim());
         let remote = self.config.remote_mode();
-        self.run_job("Importing all games from shared repository", move |cfg, _| {
-            let mut imported = 0usize;
-            for entry in inspection.games {
-                let target_dir = cfg
-                    .games
-                    .iter()
-                    .find(|g| g.id == entry.id && !g.is_placeholder())
-                    .map(|g| g.save_dir.clone())
-                    .unwrap_or_else(|| fallback_root.join(entry.provider.slug()).join(&entry.game_slug));
-                let req = ExternalImportRequest {
-                    target_provider: entry.provider,
-                    target_save_dir: target_dir,
-                    custom_label: entry.active_save_label.clone(),
-                    source_game: entry,
-                    commit_hash: None,
-                };
-                import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
-                imported += 1;
-            }
-            Ok(JobOutput::with(
-                format!("Imported {imported} game(s) from the shared repository."),
-                JobPayload::Refresh,
-            ))
-        });
+        self.run_job(
+            "Importing all games from shared repository",
+            move |cfg, _| {
+                let mut imported = 0usize;
+                for entry in inspection.games {
+                    let target_dir = cfg
+                        .games
+                        .iter()
+                        .find(|g| g.id == entry.id && !g.is_placeholder())
+                        .map(|g| g.save_dir.clone())
+                        .unwrap_or_else(|| {
+                            fallback_root
+                                .join(entry.provider.slug())
+                                .join(&entry.game_slug)
+                        });
+                    let req = ExternalImportRequest {
+                        target_provider: entry.provider,
+                        target_save_dir: target_dir,
+                        custom_label: entry.active_save_label.clone(),
+                        source_game: entry,
+                        commit_hash: None,
+                    };
+                    import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
+                    imported += 1;
+                }
+                Ok(JobOutput::with(
+                    format!("Imported {imported} game(s) from the shared repository."),
+                    JobPayload::Refresh,
+                ))
+            },
+        );
     }
 
     fn start_online_import(&mut self, req: OnlineSaveImportRequest) {
@@ -2143,7 +2511,10 @@ impl SaveGameManagerApp {
         let remote = self.config.remote_mode();
         self.run_job(title.clone(), move |cfg, _| {
             let out = import_online_save(cfg, &req, remote)?;
-            Ok(JobOutput::with(format!("{title}: done."), JobPayload::Sync(out)))
+            Ok(JobOutput::with(
+                format!("{title}: done."),
+                JobPayload::Sync(out),
+            ))
         });
     }
 
@@ -2169,7 +2540,11 @@ impl SaveGameManagerApp {
         if let Some(custom) = self.config.custom_remote().map(str::to_string) {
             self.run_job("Testing the custom remote", move |cfg, _| {
                 init_or_open_local_repo(&cfg.local_repo_path, Some(&custom))?;
-                crate::git_ops::fetch_remote(&cfg.local_repo_path, &cfg.auth)?;
+                crate::git_ops::fetch_remote_with_url(
+                    &cfg.local_repo_path,
+                    &cfg.auth,
+                    Some(&custom),
+                )?;
                 Ok(JobOutput::ok(format!(
                     "Connected to {}.",
                     crate::config::redact_url_credentials(&custom)
@@ -2179,20 +2554,35 @@ impl SaveGameManagerApp {
         }
         let owner = self.config.auth.github_username().to_string();
         let repo_name = self.config.repo_name.clone();
-        self.run_job(format!("Checking GitHub repository '{repo_name}'"), move |cfg, _| {
-            let remote_url_opt = remote_url_for_auth(&owner, &repo_name, &cfg.auth);
-            let res = ensure_remote_repo_exists(&owner, &repo_name, cfg.auth.pat_token(), &cfg.auth)?;
-            let (message, is_error) = match &res {
-                RepoEnsureResult::AlreadyExists { remote_url } => (format!("Connected. Repository found: {remote_url}"), false),
-                RepoEnsureResult::CreatedPrivate { remote_url } => (format!("Created private GitHub repository: {remote_url}"), false),
-                RepoEnsureResult::NeedsPatOrManual { message, .. } => (message.clone(), true),
-            };
-            Ok(JobOutput {
-                message,
-                is_error,
-                payload: JobPayload::RepoEnsure(res, remote_url_opt),
-            })
-        });
+        self.run_job(
+            format!("Checking GitHub repository '{repo_name}'"),
+            move |cfg, _| {
+                let remote_url_opt = remote_url_for_auth(&owner, &repo_name, &cfg.auth);
+                let res = ensure_remote_repo_exists(
+                    &owner,
+                    &repo_name,
+                    cfg.auth.pat_token(),
+                    &cfg.auth,
+                )?;
+                let (message, is_error) = match &res {
+                    RepoEnsureResult::AlreadyExists { remote_url } => {
+                        (format!("Connected. Repository found: {remote_url}"), false)
+                    }
+                    RepoEnsureResult::CreatedPrivate { remote_url } => (
+                        format!("Created private GitHub repository: {remote_url}"),
+                        false,
+                    ),
+                    RepoEnsureResult::NeedsPatOrManual { message, .. } => {
+                        (message.clone(), true)
+                    }
+                };
+                Ok(JobOutput {
+                    message,
+                    is_error,
+                    payload: JobPayload::RepoEnsure(res, remote_url_opt),
+                })
+            },
+        );
     }
 
     // ---- Chrome ------------------------------------------------------------------------
@@ -2200,7 +2590,9 @@ impl SaveGameManagerApp {
     /// Re-reads the desktop's light/dark preference every 10 s while the theme follows the
     /// system, so switching the desktop's theme carries over without a restart.
     fn refresh_desktop_theme(&mut self) {
-        if self.config.theme_mode.is_some() || self.desktop_theme_read.elapsed() < Duration::from_secs(10) {
+        if self.config.theme_mode.is_some()
+            || self.desktop_theme_read.elapsed() < Duration::from_secs(10)
+        {
             return;
         }
         self.desktop_theme = theme::read_desktop_theme();
@@ -2209,7 +2601,12 @@ impl SaveGameManagerApp {
 
     /// The tab buttons in a strip that scrolls sideways (mouse wheel too) when it is wider than
     /// `width`. A tab chosen elsewhere (e.g. "Fix in Settings") is scrolled into view.
-    fn render_tab_strip(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette, width: f32) {
+    fn render_tab_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        width: f32,
+    ) {
         horizontal_scroll_strip(ui, "top_bar_tabs", width, true, |ui| {
             self.render_tab_buttons(ui, pal);
         });
@@ -2220,9 +2617,18 @@ impl SaveGameManagerApp {
             .config
             .games
             .iter()
-            .filter(|g| matches!(self.health_of(g), GameHealth::Conflict | GameHealth::NeedsReview))
+            .filter(|g| {
+                matches!(
+                    self.health_of(g),
+                    GameHealth::Conflict | GameHealth::NeedsReview
+                )
+            })
             .count();
-        let games_label = if attention > 0 { format!("Games ({attention} need you)") } else { "Games".to_string() };
+        let games_label = if attention > 0 {
+            format!("Games ({attention} need you)")
+        } else {
+            "Games".to_string()
+        };
         for (tab, label) in [
             (AppTab::Games, games_label.as_str()),
             (AppTab::Import, "Import & Restore"),
@@ -2231,10 +2637,25 @@ impl SaveGameManagerApp {
             (AppTab::Settings, "Settings"),
         ] {
             let active = self.active_tab == tab;
-            let text = egui::RichText::new(label).strong().color(if active { pal.accent_text } else { pal.text_2 });
+            let text = egui::RichText::new(label).strong().color(if active {
+                pal.accent_text
+            } else {
+                pal.text_2
+            });
             let btn = egui::Button::new(text)
-                .fill(if active { pal.accent_soft } else { egui::Color32::TRANSPARENT })
-                .stroke(egui::Stroke::new(1.0, if active { pal.accent_border } else { egui::Color32::TRANSPARENT }))
+                .fill(if active {
+                    pal.accent_soft
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if active {
+                        pal.accent_border
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    },
+                ))
                 .corner_radius(egui::CornerRadius::same(4));
             let response = ui.add(btn);
             if active && self.tab_in_view != Some(tab) {
@@ -2261,15 +2682,24 @@ impl SaveGameManagerApp {
         backup_clicked: &mut bool,
     ) {
         if accent_button(ui, pal, !busy && can_backup, "Back up everything")
-            .on_hover_text("Snapshot every tracked game now (only what changed is stored)")
+            .on_hover_text(
+                "Snapshot every tracked game now (only what changed is stored)",
+            )
             .clicked()
         {
             *backup_clicked = true;
         }
         if busy {
-            let text = egui::RichText::new(busy_title).small().color(pal.accent_text);
+            let text = egui::RichText::new(busy_title)
+                .small()
+                .color(pal.accent_text);
             let galley_w = egui::WidgetText::from(text.clone())
-                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small)
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Small,
+                )
                 .size()
                 .x;
             let max_w = ui.available_width().clamp(0.0, 180.0);
@@ -2497,7 +2927,13 @@ impl SaveGameManagerApp {
         let Some(target_id) = self.pending_remove_game_id.clone() else {
             return;
         };
-        let Some(game) = self.config.games.iter().find(|g| g.id == target_id).cloned() else {
+        let Some(game) = self
+            .config
+            .games
+            .iter()
+            .find(|g| g.id == target_id)
+            .cloned()
+        else {
             self.pending_remove_game_id = None;
             return;
         };
@@ -2557,14 +2993,22 @@ impl SaveGameManagerApp {
             });
 
         match choice {
-            Some(RemoveChoice::KeepBackups) => self.confirm_remove_game(target_id, SnapshotFolder::Keep),
-            Some(RemoveChoice::PurgeAll) => self.start_purge_game(target_id, GameTracking::RemoveGame),
+            Some(RemoveChoice::KeepBackups) => {
+                self.confirm_remove_game(target_id, SnapshotFolder::Keep)
+            }
+            Some(RemoveChoice::PurgeAll) => {
+                self.start_purge_game(target_id, GameTracking::RemoveGame)
+            }
             Some(RemoveChoice::Cancel) => self.pending_remove_game_id = None,
             None => {}
         }
     }
 
-    fn render_delete_snapshot_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+    fn render_delete_snapshot_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &JizihubPalette,
+    ) {
         let Some(dialog) = self.delete_snapshot_dialog.as_ref() else {
             return;
         };
@@ -2649,7 +3093,11 @@ impl SaveGameManagerApp {
 
         if confirm {
             if let Some(d) = self.delete_snapshot_dialog.take() {
-                self.start_delete_snapshot(d.game_id, d.profile_id, d.commit.commit_hash);
+                self.start_delete_snapshot(
+                    d.game_id,
+                    d.profile_id,
+                    d.commit.commit_hash,
+                );
             }
         } else if cancel {
             self.delete_snapshot_dialog = None;
@@ -2660,7 +3108,13 @@ impl SaveGameManagerApp {
         let Some(target_id) = self.purge_game_dialog.clone() else {
             return;
         };
-        let Some(game) = self.config.games.iter().find(|g| g.id == target_id).cloned() else {
+        let Some(game) = self
+            .config
+            .games
+            .iter()
+            .find(|g| g.id == target_id)
+            .cloned()
+        else {
             self.purge_game_dialog = None;
             return;
         };
@@ -2744,8 +3198,12 @@ impl SaveGameManagerApp {
             });
 
         match choice {
-            Some(PurgeChoice::KeepTracked) => self.start_purge_game(target_id, GameTracking::KeepTracked),
-            Some(PurgeChoice::RemoveGame) => self.start_purge_game(target_id, GameTracking::RemoveGame),
+            Some(PurgeChoice::KeepTracked) => {
+                self.start_purge_game(target_id, GameTracking::KeepTracked)
+            }
+            Some(PurgeChoice::RemoveGame) => {
+                self.start_purge_game(target_id, GameTracking::RemoveGame)
+            }
             Some(PurgeChoice::Cancel) => self.purge_game_dialog = None,
             None => {}
         }
@@ -2869,7 +3327,7 @@ impl SaveGameManagerApp {
     }
 }
 
-impl SaveGameManagerApp {
+impl SaveVaultApp {
     fn service_capture(&mut self, ctx: &egui::Context) {
         let Some(capture) = self.capture.as_mut() else {
             return;
@@ -2880,26 +3338,32 @@ impl SaveGameManagerApp {
             return;
         }
         // Wait for startup jobs to settle so the capture shows real content.
-        let settled = !self.busy && self.pending.is_empty() && capture.started.elapsed() > Duration::from_secs(4);
-        if !capture.requested && (settled || capture.started.elapsed() > Duration::from_secs(40)) {
+        let settled = !self.busy
+            && self.pending.is_empty()
+            && capture.started.elapsed() > Duration::from_secs(4);
+        if !capture.requested
+            && (settled || capture.started.elapsed() > Duration::from_secs(40))
+        {
             capture.requested = true;
             let path = capture.path.clone();
             let done = capture.done.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
-                move |image: Arc<egui::ColorImage>| {
-                    let mut data = format!("P6\n{} {}\n255\n", image.width(), image.height()).into_bytes();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                    let mut data =
+                        format!("P6\n{} {}\n255\n", image.width(), image.height())
+                            .into_bytes();
                     for px in &image.pixels {
                         data.extend_from_slice(&[px.r(), px.g(), px.b()]);
                     }
                     let _ = fs::write(&path, data);
                     done.store(true, std::sync::atomic::Ordering::Relaxed);
-                },
-            )));
+                }),
+            ));
         }
     }
 }
 
-impl eframe::App for SaveGameManagerApp {
+impl eframe::App for SaveVaultApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let pal = theme::palette(self.applied_theme.unwrap_or(ThemeMode::Light));
         egui::Rgba::from(pal.bg_canvas).to_array()
@@ -2914,6 +3378,9 @@ impl eframe::App for SaveGameManagerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
         self.poll_watcher();
+        self.poll_ssh_preview(ctx);
+        self.poll_storage_stats(ctx);
+        self.poll_snapshot_sizes(ctx);
         self.pump_pending(ctx);
         self.check_periodic_sync();
         self.service_close(ctx);
@@ -2925,7 +3392,10 @@ impl eframe::App for SaveGameManagerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Re-resolved every frame, so following the system reacts when its theme changes.
-        let shown_theme = theme::resolve_theme(self.config.theme_mode, ctx.system_theme().or(self.desktop_theme));
+        let shown_theme = theme::resolve_theme(
+            self.config.theme_mode,
+            ctx.system_theme().or(self.desktop_theme),
+        );
         if self.applied_theme != Some(shown_theme) {
             theme::apply_jizihub_theme(&ctx, shown_theme);
             self.applied_theme = Some(shown_theme);
@@ -3001,8 +3471,42 @@ pub fn run(start_window: StartWindow) -> Result<()> {
     eframe::run_native(
         APP_NAME,
         native_options,
-        Box::new(move |cc| Ok(Box::new(SaveGameManagerApp::new(cc, start_window)))),
+        Box::new(move |cc| Ok(Box::new(SaveVaultApp::new(cc, start_window)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to launch GUI: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn validate_external_url_allows_https_and_rejects_shell_metacharacters_and_non_http_schemes()
+     {
+        assert_eq!(
+            validate_external_url("https://github.com/settings/keys").unwrap(),
+            "https://github.com/settings/keys"
+        );
+        assert_eq!(
+            validate_external_url("http://127.0.0.1:8080/health").unwrap(),
+            "http://127.0.0.1:8080/health"
+        );
+        for unsafe_url in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://example.com/?a=1&calc.exe",
+            "https://example.com/|whoami",
+            "https://example.com/%PATH%",
+            "https://example.com/`id`",
+            "https://example.com/\nwhoami",
+            "https://example.com/with space",
+        ] {
+            assert!(
+                validate_external_url(unsafe_url).is_err(),
+                "expected URL to be rejected: {unsafe_url:?}"
+            );
+        }
+    }
 }

@@ -19,7 +19,9 @@ pub const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
 
 /// A Steam account as its canonical 32-bit AccountID (the `userdata/<id>` number). Made only by
 /// [`SteamAccountId::parse`], which also accepts a SteamID64, so both spellings compare equal.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct SteamAccountId(String);
 
@@ -98,13 +100,21 @@ impl DiscoveredSteamAccount {
 
     /// The name people know the account by: its persona, else its login name.
     pub fn display_name(&self) -> Option<&str> {
-        self.persona_name.as_deref().or(self.account_name.as_deref())
+        self.persona_name
+            .as_deref()
+            .or(self.account_name.as_deref())
     }
 }
 
 /// The Steam name of `account` among the accounts found on this PC.
-pub fn display_name_of<'a>(accounts: &'a [DiscoveredSteamAccount], account: &SteamAccountId) -> Option<&'a str> {
-    accounts.iter().find(|found| &found.account == account)?.display_name()
+pub fn display_name_of<'a>(
+    accounts: &'a [DiscoveredSteamAccount],
+    account: &SteamAccountId,
+) -> Option<&'a str> {
+    accounts
+        .iter()
+        .find(|found| &found.account == account)?
+        .display_name()
 }
 
 /// One account's save folder inside a game folder that keeps a folder per account.
@@ -136,12 +146,18 @@ pub fn parse_loginusers_vdf(raw: &str) -> Vec<DiscoveredSteamAccount> {
 }
 
 fn standardize_name(name: Option<&str>) -> Option<String> {
-    name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+    name.map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
 }
 
 /// Accounts in one Steam folder: `loginusers.vdf` (with names) plus every `userdata/<id>`.
-fn gather_accounts_in_steam_folder(steam_folder: &Path, found: &mut BTreeMap<SteamAccountId, DiscoveredSteamAccount>) {
-    let loginusers = fs::read_to_string(steam_folder.join("config/loginusers.vdf")).unwrap_or_default();
+fn gather_accounts_in_steam_folder(
+    steam_folder: &Path,
+    found: &mut BTreeMap<SteamAccountId, DiscoveredSteamAccount>,
+) {
+    let loginusers = fs::read_to_string(steam_folder.join("config/loginusers.vdf"))
+        .unwrap_or_default();
     for account in parse_loginusers_vdf(&loginusers) {
         let entry = found
             .entry(account.account.clone())
@@ -154,7 +170,9 @@ fn gather_accounts_in_steam_folder(steam_folder: &Path, found: &mut BTreeMap<Ste
         .flatten()
         .flatten()
         .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| SteamAccountId::parse(&entry.file_name().to_string_lossy()));
+        .filter_map(|entry| {
+            SteamAccountId::parse(&entry.file_name().to_string_lossy())
+        });
     for account in userdata_ids {
         found
             .entry(account.clone())
@@ -163,7 +181,9 @@ fn gather_accounts_in_steam_folder(steam_folder: &Path, found: &mut BTreeMap<Ste
 }
 
 /// Steam accounts on this PC, across all Steam library folders.
-pub fn gather_steam_accounts(libraries: &[ProviderLibraryConfig]) -> Vec<DiscoveredSteamAccount> {
+pub fn gather_steam_accounts(
+    libraries: &[ProviderLibraryConfig],
+) -> Vec<DiscoveredSteamAccount> {
     let mut found = BTreeMap::new();
     let steam_folders = libraries
         .iter()
@@ -176,7 +196,9 @@ pub fn gather_steam_accounts(libraries: &[ProviderLibraryConfig]) -> Vec<Discove
 }
 
 /// The accounts known in one Steam folder (used to recognise 32-bit ids in save paths).
-pub fn gather_known_steam_accounts(steam_folder: Option<&Path>) -> BTreeSet<SteamAccountId> {
+pub fn gather_known_steam_accounts(
+    steam_folder: Option<&Path>,
+) -> BTreeSet<SteamAccountId> {
     let mut found = BTreeMap::new();
     if let Some(folder) = steam_folder {
         gather_accounts_in_steam_folder(folder, &mut found);
@@ -186,7 +208,10 @@ pub fn gather_known_steam_accounts(steam_folder: Option<&Path>) -> BTreeSet<Stea
 
 /// The account a save path belongs to: inside `userdata/<id>/`, or a folder named after a
 /// SteamID64 or after an account known on this PC.
-pub fn extract_steam_account(path: &Path, known_accounts: &BTreeSet<SteamAccountId>) -> Option<SteamAccountId> {
+pub fn extract_steam_account(
+    path: &Path,
+    known_accounts: &BTreeSet<SteamAccountId>,
+) -> Option<SteamAccountId> {
     let folders: Vec<String> = path
         .components()
         .filter_map(|component| match component {
@@ -208,14 +233,20 @@ pub fn extract_steam_account(path: &Path, known_accounts: &BTreeSet<SteamAccount
 
 /// A folder name that is an account: a SteamID64, or the id of an account known on this PC.
 /// Other numbers (save slots, dates) are not accounts.
-fn recognise_account_folder(name: &str, known_accounts: &BTreeSet<SteamAccountId>) -> Option<SteamAccountId> {
+fn recognise_account_folder(
+    name: &str,
+    known_accounts: &BTreeSet<SteamAccountId>,
+) -> Option<SteamAccountId> {
     let account = SteamAccountId::parse(name)?;
     (is_steam_id64(name) || known_accounts.contains(&account)).then_some(account)
 }
 
 /// The per-account folders directly inside `folder`, when it holds two or more accounts
 /// (one account folder alone is just where that game keeps its saves).
-pub fn gather_steam_account_folders(folder: &Path, known_accounts: &BTreeSet<SteamAccountId>) -> Vec<SteamAccountFolder> {
+pub fn gather_steam_account_folders(
+    folder: &Path,
+    known_accounts: &BTreeSet<SteamAccountId>,
+) -> Vec<SteamAccountFolder> {
     let Ok(entries) = fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -230,8 +261,13 @@ pub fn gather_steam_account_folders(folder: &Path, known_accounts: &BTreeSet<Ste
         })
         .collect();
     account_folders.sort_by(|a, b| a.path.cmp(&b.path));
-    let distinct: BTreeSet<&SteamAccountId> = account_folders.iter().map(|f| &f.account).collect();
-    if distinct.len() >= 2 { account_folders } else { Vec::new() }
+    let distinct: BTreeSet<&SteamAccountId> =
+        account_folders.iter().map(|f| &f.account).collect();
+    if distinct.len() >= 2 {
+        account_folders
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -327,8 +363,14 @@ mod tests {
         assert_eq!(
             split,
             vec![
-                SteamAccountFolder { account: id("111"), path: multi64.join("76561197960265839") },
-                SteamAccountFolder { account: id("222"), path: multi64.join("76561197960265950") },
+                SteamAccountFolder {
+                    account: id("111"),
+                    path: multi64.join("76561197960265839")
+                },
+                SteamAccountFolder {
+                    account: id("222"),
+                    path: multi64.join("76561197960265950")
+                },
             ]
         );
 
@@ -344,25 +386,41 @@ mod tests {
     fn extracts_steam_account_id_from_userdata_and_steamid64_paths() {
         let known = BTreeSet::from([id("111")]);
         assert_eq!(
-            extract_steam_account(Path::new("/Steam/userdata/111/42/remote"), &BTreeSet::new()),
-            Some(id("111"))
-        );
-        assert_eq!(
             extract_steam_account(
-                Path::new("/prefix/drive_c/users/steamuser/AppData/Roaming/EldenRing/76561197960265839"),
+                Path::new("/Steam/userdata/111/42/remote"),
                 &BTreeSet::new()
             ),
             Some(id("111"))
         );
-        assert_eq!(extract_steam_account(Path::new("/saves/111"), &known), Some(id("111")));
-        assert_eq!(extract_steam_account(Path::new("/saves/20241101"), &known), None, "a date is not an account");
+        assert_eq!(
+            extract_steam_account(
+                Path::new(
+                    "/prefix/drive_c/users/steamuser/AppData/Roaming/EldenRing/76561197960265839"
+                ),
+                &BTreeSet::new()
+            ),
+            Some(id("111"))
+        );
+        assert_eq!(
+            extract_steam_account(Path::new("/saves/111"), &known),
+            Some(id("111"))
+        );
+        assert_eq!(
+            extract_steam_account(Path::new("/saves/20241101"), &known),
+            None,
+            "a date is not an account"
+        );
     }
 
     #[test]
     fn numbered_save_folders_are_not_split_into_accounts() {
         let tmp = TempDir::new().unwrap();
         let known = BTreeSet::from([id("111")]);
-        for names in [["20241101", "20241102"], ["10001", "10002"], ["111", "12345"]] {
+        for names in [
+            ["20241101", "20241102"],
+            ["10001", "10002"],
+            ["111", "12345"],
+        ] {
             let folder = tmp.path().join(names.join("_"));
             for name in names {
                 fs::create_dir_all(folder.join(name)).unwrap();

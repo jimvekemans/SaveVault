@@ -1,7 +1,6 @@
 use crate::models::{
-    AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform, Provider,
-    Secret,
-    SyncRate, default_retroarch_binary,
+    AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform,
+    Provider, RemoteUrl, Secret, SyncRate, default_retroarch_binary,
 };
 use crate::providers::{default_provider_libraries, scan_provider_libraries};
 use anyhow::{Context, Result};
@@ -64,7 +63,8 @@ pub fn default_config() -> AppConfig {
 /// Folder for SaveVault's own data (repository clone, safety backups, detection database).
 pub fn default_data_dir() -> PathBuf {
     // `SAVEVAULT_DATA_DIR` moves SaveVault's own data (used by the tests and portable setups).
-    if let Some(dir) = std::env::var_os("SAVEVAULT_DATA_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os("SAVEVAULT_DATA_DIR").filter(|d| !d.is_empty())
+    {
         return PathBuf::from(dir);
     }
     dirs::data_local_dir()
@@ -82,6 +82,42 @@ pub fn default_machine_name() -> String {
         .unwrap_or_else(|| "this-pc".to_string())
 }
 
+/// Typed errors returned when loading or saving SaveVault configuration and secrets.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("Failed to read config file {path}: {source}")]
+    ReadConfig {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Failed to parse config JSON {path}: {source}")]
+    ParseConfig {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{}", format_corrupt_secrets_message(.path, .archived.as_deref()))]
+    CorruptSecrets {
+        path: PathBuf,
+        archived: Option<PathBuf>,
+    },
+}
+
+fn format_corrupt_secrets_message(path: &Path, archived: Option<&Path>) -> String {
+    match archived {
+        Some(kept) => format!(
+            "Could not read credentials file {}. It was kept aside as {}. Re-enter your token or passphrase in Settings.",
+            path.display(),
+            kept.display()
+        ),
+        None => format!(
+            "Could not read credentials file {}. Re-enter your token or passphrase in Settings.",
+            path.display()
+        ),
+    }
+}
+
 /// Secrets are kept out of `config.json` in a sibling file readable only by the user.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct SecretStore {
@@ -89,7 +125,7 @@ struct SecretStore {
     github_token: Option<Secret>,
     /// A custom remote whose URL embeds a password or token (`https://user:secret@host/...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    custom_remote_url: Option<String>,
+    custom_remote_url: Option<RemoteUrl>,
 }
 
 /// True when `url` carries a password or token in its user-info part.
@@ -127,6 +163,101 @@ pub fn redact_url_credentials(url: &str) -> String {
     }
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let n_bytes = needle.as_bytes();
+    let h_bytes = haystack.as_bytes();
+    if h_bytes.len() < n_bytes.len() {
+        return None;
+    }
+    for i in 0..=(h_bytes.len() - n_bytes.len()) {
+        if haystack.is_char_boundary(i)
+            && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Replaces embedded credentials in any URL inside `text` with `***`.
+pub fn scrub_credentials_in_text(text: &str) -> String {
+    const SCHEMES: [&str; 4] = ["https://", "http://", "ssh://", "git://"];
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_match = SCHEMES
+            .iter()
+            .filter_map(|scheme| find_ascii_case_insensitive(rest, scheme))
+            .min();
+        let Some(rel_start) = next_match else {
+            out.push_str(rest);
+            break;
+        };
+        let abs_start = cursor + rel_start;
+        out.push_str(&text[cursor..abs_start]);
+        let after_start = &text[abs_start..];
+        let token_len = after_start
+            .char_indices()
+            .find(|&(_, ch)| {
+                ch.is_whitespace()
+                    || matches!(ch, '\'' | '"' | '<' | '>' | '(' | ')' | '[' | ']')
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(after_start.len());
+        let token = &after_start[..token_len];
+        let trimmed = token.trim_end_matches(['.', ',', ';', ':']);
+        if url_has_credentials(trimmed) {
+            out.push_str(&redact_url_credentials(trimmed));
+            out.push_str(&token[trimmed.len()..]);
+        } else {
+            out.push_str(token);
+        }
+        cursor = abs_start + token_len;
+    }
+    out
+}
+
+/// Splits embedded HTTP(S) basic-auth credentials from `url`, returning the credential-free URL
+/// and `(username, password)` when present. Non-HTTP(S) URLs are returned untouched.
+pub fn strip_http_url_credentials(url: &str) -> (String, Option<(String, String)>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), None);
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return (url.to_string(), None);
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    let Some((user_info, host)) = authority.rsplit_once('@') else {
+        return (url.to_string(), None);
+    };
+    if user_info.is_empty() {
+        return (url.to_string(), None);
+    }
+    let creds = match user_info.split_once(':') {
+        Some((user, pass)) => (user.to_string(), pass.to_string()),
+        None => (user_info.to_string(), String::new()),
+    };
+    (format!("{scheme}://{host}{suffix}"), Some(creds))
+}
+
+/// Returns the `scheme://host/` prefix for an HTTP(S) URL so git `http.<prefix>.extraheader`
+/// matches the remote without leaking path details.
+pub fn http_origin_prefix(url: &str) -> Option<String> {
+    let (clean, _) = strip_http_url_credentials(url);
+    let (scheme, rest) = clean.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..authority_end];
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}/"))
+}
+
 fn redact_config_json_secrets(raw: &str) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = value.as_object_mut()?;
@@ -140,7 +271,9 @@ fn redact_config_json_secrets(raw: &str) -> Option<String> {
     }
     if let Some(auth_obj) = obj.get_mut("auth").and_then(|v| v.as_object_mut()) {
         for variant in ["PersonalAccessToken", "ExistingSshKey", "NewSshKey"] {
-            if let Some(inner) = auth_obj.get_mut(variant).and_then(|v| v.as_object_mut()) {
+            if let Some(inner) =
+                auth_obj.get_mut(variant).and_then(|v| v.as_object_mut())
+            {
                 for field in ["token", "pat_for_api", "passphrase"] {
                     if let Some(val) = inner.get_mut(field)
                         && !val.is_null()
@@ -167,14 +300,18 @@ pub fn archive_unreadable(path: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
-fn secrets_path_for(config_path: &Path) -> PathBuf {
+pub fn secrets_path_for(config_path: &Path) -> PathBuf {
     config_path.with_file_name("secrets.json")
 }
 
 /// Removes credentials from `cfg`, returning them for separate storage.
 fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
     let mut store = SecretStore::default();
-    if cfg.custom_remote_url.as_deref().is_some_and(url_has_credentials) {
+    if cfg
+        .custom_remote_url
+        .as_ref()
+        .is_some_and(|u| url_has_credentials(u.expose()))
+    {
         store.custom_remote_url = cfg.custom_remote_url.take();
     }
     match &mut cfg.auth {
@@ -214,7 +351,8 @@ fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
                 *token = tok;
             }
         }
-        AuthMethod::ExistingSshKey { pat_for_api, .. } | AuthMethod::NewSshKey { pat_for_api, .. } => {
+        AuthMethod::ExistingSshKey { pat_for_api, .. }
+        | AuthMethod::NewSshKey { pat_for_api, .. } => {
             if pat_for_api.as_ref().is_none_or(Secret::is_blank) {
                 *pat_for_api = Some(tok);
             }
@@ -224,7 +362,12 @@ fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
 
 /// Writes `contents` to `path` atomically (temp file + rename) with user-only permissions.
 pub fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    crate::files::write_file_atomically(path, contents, crate::files::FileAccess::OwnerOnly)
+    crate::files::write_file_atomically(
+        path,
+        contents,
+        crate::files::FileAccess::OwnerOnly,
+    )?;
+    Ok(())
 }
 
 /// Brings a configuration written by an older version up to the current schema.
@@ -242,7 +385,11 @@ fn migrate_loaded_config(cfg: &mut AppConfig) -> bool {
     // Launchers added after the config was first written.
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     for lib in default_provider_libraries(Platform::current(), &home) {
-        if !cfg.provider_libraries.iter().any(|l| l.provider == lib.provider) {
+        if !cfg
+            .provider_libraries
+            .iter()
+            .any(|l| l.provider == lib.provider)
+        {
             cfg.provider_libraries.push(lib);
             changed = true;
         }
@@ -258,13 +405,19 @@ fn migrate_loaded_config(cfg: &mut AppConfig) -> bool {
             // Keyboard capture by the mouse-look bridge became opt-in. Profiles that already
             // use key combos keep working; an untouched default template moves to the new
             // single-key hotkeys so future games start without keyboard capture.
-            if cfg.default_kbm_profile.hotkeys == crate::kbm::keys::legacy_combo_default_hotkeys() {
-                cfg.default_kbm_profile.hotkeys = crate::kbm::keys::default_kbm_hotkeys();
+            if cfg.default_kbm_profile.hotkeys
+                == crate::kbm::keys::legacy_combo_default_hotkeys()
+            {
+                cfg.default_kbm_profile.hotkeys =
+                    crate::kbm::keys::default_kbm_hotkeys();
             }
             // Faugus Launcher support arrived with this version: add its folders to setups
             // that were created before it.
             if Platform::current() == Platform::Linux
-                && let Some(other) = cfg.provider_libraries.iter_mut().find(|l| l.provider == Provider::Other)
+                && let Some(other) = cfg
+                    .provider_libraries
+                    .iter_mut()
+                    .find(|l| l.provider == Provider::Other)
             {
                 for path in crate::providers::faugus_library_paths(&home) {
                     if !other.library_paths.contains(&path) {
@@ -272,9 +425,11 @@ fn migrate_loaded_config(cfg: &mut AppConfig) -> bool {
                     }
                 }
             }
-            cfg.default_kbm_profile.capture_keyboard = cfg.default_kbm_profile.has_combo_hotkeys();
+            cfg.default_kbm_profile.capture_keyboard =
+                cfg.default_kbm_profile.has_combo_hotkeys();
             for meta in cfg.games.iter_mut().filter_map(|g| g.retroarch.as_mut()) {
-                meta.kbm_profile.capture_keyboard = meta.kbm_profile.has_combo_hotkeys();
+                meta.kbm_profile.capture_keyboard =
+                    meta.kbm_profile.has_combo_hotkeys();
             }
         }
         cfg.schema_version = CONFIG_SCHEMA_VERSION;
@@ -315,10 +470,9 @@ fn repair_loaded_config(cfg: &mut AppConfig) -> bool {
         }
     }
 
-    let needs_rescan = cfg
-        .games
-        .iter()
-        .any(|g| !g.is_placeholder() && g.install_dir.as_deref() == Some(g.save_dir.as_path()));
+    let needs_rescan = cfg.games.iter().any(|g| {
+        !g.is_placeholder() && g.install_dir.as_deref() == Some(g.save_dir.as_path())
+    });
     if !needs_rescan {
         return changed;
     }
@@ -350,25 +504,47 @@ fn repair_loaded_config(cfg: &mut AppConfig) -> bool {
     changed
 }
 
-/// Loads `AppConfig` from `path`, returning `default_config()` if the file does not exist yet.
-///
-/// Older configurations are migrated in place; the pre-migration file is kept once as
-/// `config.json.v<old>.bak`.
-pub fn load_config(path: &Path) -> Result<AppConfig> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistMigrations {
+    Yes,
+    No,
+}
+
+fn load_config_inner(
+    path: &Path,
+    persist: PersistMigrations,
+) -> std::result::Result<(AppConfig, Option<ConfigError>), ConfigError> {
     if !path.exists() {
-        return Ok(default_config());
+        return Ok((default_config(), None));
     }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read config file {}", path.display()))?;
-    let mut cfg: AppConfig = serde_json::from_str(&raw)
-        .with_context(|| format!("Failed to parse config JSON {}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::ReadConfig {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut cfg: AppConfig =
+        serde_json::from_str(&raw).map_err(|source| ConfigError::ParseConfig {
+            path: path.to_path_buf(),
+            source,
+        })?;
     if cfg.repo_name.trim().is_empty() {
+        tracing::info!(
+            key = "repo_name",
+            "Normalized blank repo_name to default 'save_game_manager'"
+        );
         cfg.repo_name = "save_game_manager".to_string();
     }
     if cfg.lfs_warning_threshold_mb == 0 {
+        tracing::info!(
+            key = "lfs_warning_threshold_mb",
+            "Normalized zero lfs_warning_threshold_mb to default 95"
+        );
         cfg.lfs_warning_threshold_mb = 95;
     }
     if cfg.chunk_size_mb == 0 {
+        tracing::info!(
+            key = "chunk_size_mb",
+            "Normalized zero chunk_size_mb to default 45"
+        );
         cfg.chunk_size_mb = 45;
     }
 
@@ -379,57 +555,130 @@ pub fn load_config(path: &Path) -> Result<AppConfig> {
         take_secrets(&mut probe) != SecretStore::default()
     };
     let secrets_path = secrets_path_for(path);
+    let mut secrets_err = None;
     if secrets_path.exists() {
         match fs::read_to_string(&secrets_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<SecretStore>(&raw).ok())
         {
             Some(store) => put_secrets(&mut cfg, store),
-            // Keep the file: the next save would otherwise delete or replace it for good.
+            // Keep the corrupt file aside (in read-write mode) and surface an explicit error naming both paths.
             None => {
-                archive_unreadable(&secrets_path);
+                let archived = if persist == PersistMigrations::Yes {
+                    archive_unreadable(&secrets_path)
+                } else {
+                    None
+                };
+                secrets_err = Some(ConfigError::CorruptSecrets {
+                    path: secrets_path,
+                    archived,
+                });
             }
         }
     }
 
     let migrated = migrate_loaded_config(&mut cfg);
     let repaired = repair_loaded_config(&mut cfg);
-    if migrated || repaired || had_inline_secret {
+    if migrated {
+        tracing::info!(
+            old_schema,
+            new_schema = CONFIG_SCHEMA_VERSION,
+            path = %path.display(),
+            "Migrated loaded configuration schema"
+        );
+    }
+    if repaired {
+        tracing::info!(path = %path.display(), "Repaired legacy configuration entries");
+    }
+    if had_inline_secret {
+        tracing::info!(
+            path = %path.display(),
+            "Moved inline secrets out of config.json into secrets.json"
+        );
+    }
+    if persist == PersistMigrations::Yes
+        && secrets_err.is_none()
+        && (migrated || repaired || had_inline_secret)
+    {
         if old_schema < CONFIG_SCHEMA_VERSION {
             let backup = path.with_file_name(format!(
                 "{}.v{old_schema}.bak",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json")
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("config.json")
             ));
             if !backup.exists() {
-                if had_inline_secret {
+                let bak_res = if had_inline_secret {
                     if let Some(redacted) = redact_config_json_secrets(&raw) {
-                        let _ = write_private_atomic(&backup, redacted.as_bytes());
+                        write_private_atomic(&backup, redacted.as_bytes())
+                    } else {
+                        Ok(())
                     }
                 } else {
-                    let _ = write_private_atomic(&backup, raw.as_bytes());
+                    write_private_atomic(&backup, raw.as_bytes())
+                };
+                if let Err(err) = bak_res {
+                    tracing::warn!(
+                        backup = %backup.display(),
+                        error = %err,
+                        "Failed to write pre-migration config backup"
+                    );
                 }
             }
         }
-        let _ = save_config(path, &cfg);
+        if let Err(err) = save_config(path, &cfg) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to persist migrated configuration"
+            );
+        }
+    }
+    Ok((cfg, secrets_err))
+}
+
+/// Loads `AppConfig` from `path`, returning `default_config()` if the file does not exist yet.
+///
+/// Older configurations are migrated in place; the pre-migration file is kept once as
+/// `config.json.v<old>.bak`. Returns an error naming `secrets.json` if the secrets file exists
+/// but cannot be read or parsed.
+pub fn load_config(path: &Path) -> Result<AppConfig> {
+    let (cfg, secrets_err) = load_config_inner(path, PersistMigrations::Yes)?;
+    if let Some(err) = secrets_err {
+        return Err(err.into());
+    }
+    Ok(cfg)
+}
+
+/// Loads `AppConfig` and secrets without persisting migrations or archiving files on disk.
+///
+/// Used by dry-run (`--detect`, `--preview-file`) and read-only diagnostics (`--doctor`,
+/// `--explain-config`, `--status`).
+pub fn load_config_read_only(path: &Path) -> Result<AppConfig> {
+    let (cfg, secrets_err) = load_config_inner(path, PersistMigrations::No)?;
+    if let Some(err) = secrets_err {
+        return Err(err.into());
     }
     Ok(cfg)
 }
 
 /// Loads the configuration for the desktop app, which must start even when the file is broken.
 ///
-/// A config that exists but cannot be read is moved aside (never overwritten) and defaults are
-/// used. The second value is a message for the user when that happened.
+/// A broken `config.json` is moved aside (never overwritten) and defaults are used; if only
+/// `secrets.json` is broken, the valid settings and games list are preserved and the user is
+/// warned. The second value is a message for the user when that happened.
 pub fn load_config_or_archive(path: &Path) -> (AppConfig, Option<String>) {
-    match load_config(path) {
-        Ok(cfg) => (cfg, None),
+    match load_config_inner(path, PersistMigrations::Yes) {
+        Ok((cfg, None)) => (cfg, None),
+        Ok((cfg, Some(secrets_err))) => (cfg, Some(secrets_err.to_string())),
         Err(err) => {
             let kept = archive_unreadable(path);
             let note = match kept {
                 Some(kept) => format!(
-                    "Could not read your settings ({err:#}). The file was kept as {} and SaveVault started with defaults.",
+                    "Could not read your settings ({err}). The file was kept as {} and SaveVault started with defaults.",
                     kept.display()
                 ),
-                None => format!("Could not read your settings, using defaults: {err:#}"),
+                None => format!("Could not read your settings, using defaults: {err}"),
             };
             (default_config(), Some(note))
         }
@@ -441,7 +690,8 @@ pub fn load_config_or_archive(path: &Path) -> (AppConfig, Option<String>) {
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
     let mut public = config.clone();
     let secrets = take_secrets(&mut public);
-    let serialized = serde_json::to_string_pretty(&public).context("Failed to serialize config")?;
+    let serialized =
+        serde_json::to_string_pretty(&public).context("Failed to serialize config")?;
     write_private_atomic(path, serialized.as_bytes())
         .with_context(|| format!("Failed to write config file {}", path.display()))?;
 
@@ -451,7 +701,8 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
             let _ = fs::remove_file(&secrets_path);
         }
     } else {
-        let raw = serde_json::to_string_pretty(&secrets).context("Failed to serialize secrets")?;
+        let raw = serde_json::to_string_pretty(&secrets)
+            .context("Failed to serialize secrets")?;
         write_private_atomic(&secrets_path, raw.as_bytes())
             .with_context(|| format!("Failed to write {}", secrets_path.display()))?;
     }
@@ -496,7 +747,7 @@ mod tests {
         let loaded = load_config(&path).unwrap();
         assert_eq!(loaded.auth.pat_token(), Some("ghp_inline_secret"));
         assert_eq!(
-            loaded.custom_remote_url.as_deref(),
+            loaded.custom_remote(),
             Some("https://ghp_url_token@git.example.org/saves.git")
         );
 
@@ -511,11 +762,93 @@ mod tests {
         let fresh = default_config();
         assert_eq!(fresh.theme_mode, None);
         let written = serde_json::to_value(&fresh).unwrap();
-        assert!(written.get("theme_mode").is_none(), "older versions then use their own default");
+        assert!(
+            written.get("theme_mode").is_none(),
+            "older versions then use their own default"
+        );
 
         let mut old = serde_json::to_value(&fresh).unwrap();
         old["theme_mode"] = serde_json::json!("Dark");
         let read: AppConfig = serde_json::from_value(old).unwrap();
         assert_eq!(read.theme_mode, Some(crate::models::ThemeMode::Dark));
+    }
+
+    #[test]
+    fn remote_url_debug_and_display_redact_embedded_credentials() {
+        let url =
+            RemoteUrl::new("https://alice:s3cret-pass@git.example.org/team/saves.git");
+        let debug_str = format!("{url:?}");
+        let display_str = format!("{url}");
+        assert!(!debug_str.contains("s3cret-pass"), "{debug_str}");
+        assert!(!display_str.contains("s3cret-pass"), "{display_str}");
+        assert!(debug_str.contains("https://alice:***@git.example.org/team/saves.git"));
+        assert_eq!(
+            display_str,
+            "https://alice:***@git.example.org/team/saves.git"
+        );
+        assert_eq!(
+            url.expose(),
+            "https://alice:s3cret-pass@git.example.org/team/saves.git"
+        );
+    }
+
+    #[test]
+    fn scrub_credentials_in_text_redacts_multiple_urls_in_git_stderr() {
+        let raw = "fatal: unable to access 'https://u:tok1@git.example.org/r.git/': Failed\n\
+                   also tried ssh://bob:pass2@host.local:2222/repo.git and https://tok3@github.com/a/b.git.";
+        let scrubbed = scrub_credentials_in_text(raw);
+        assert!(!scrubbed.contains("tok1"), "{scrubbed}");
+        assert!(!scrubbed.contains("pass2"), "{scrubbed}");
+        assert!(!scrubbed.contains("tok3"), "{scrubbed}");
+        assert!(scrubbed.contains("'https://u:***@git.example.org/r.git/'"));
+        assert!(scrubbed.contains("ssh://bob:***@host.local:2222/repo.git"));
+        assert!(scrubbed.contains("https://***@github.com/a/b.git."));
+    }
+
+    #[test]
+    fn load_config_errors_naming_path_when_secrets_file_is_corrupt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut cfg = default_config();
+        cfg.custom_remote_url =
+            Some(RemoteUrl::new("https://me:secret@git.example.org/r.git"));
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let secrets_path = tmp.path().join("secrets.json");
+        fs::write(&secrets_path, "{corrupt json").unwrap();
+
+        let err = load_config(&cfg_path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("secrets.json"), "{msg}");
+        assert!(msg.contains("secrets.json.unreadable-"), "{msg}");
+        assert!(!secrets_path.exists());
+    }
+
+    #[test]
+    fn load_config_or_archive_preserves_games_when_only_secrets_file_is_corrupt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut cfg = default_config();
+        cfg.games.push(crate::models::GameEntry {
+            id: crate::models::GameId::new("steam:elden_ring"),
+            name: "Elden Ring".to_string(),
+            game_slug: "elden_ring".to_string(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("saves"),
+            ..Default::default()
+        });
+        save_config(&cfg_path, &cfg).unwrap();
+        fs::write(tmp.path().join("secrets.json"), "garbage").unwrap();
+
+        let (loaded, note) = load_config_or_archive(&cfg_path);
+        assert_eq!(
+            loaded.games.len(),
+            1,
+            "valid games list must not be discarded"
+        );
+        assert!(cfg_path.exists(), "valid config.json must not be archived");
+        let msg = note.expect("user should be warned about corrupt secrets");
+        assert!(msg.contains("secrets.json"), "{msg}");
+        assert!(msg.contains("secrets.json.unreadable-"), "{msg}");
     }
 }

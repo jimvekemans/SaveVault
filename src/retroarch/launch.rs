@@ -2,7 +2,9 @@
 
 use crate::models::{AppConfig, GameEntry};
 use crate::retroarch::cfg::apply_kbm_profile_to_retroarch;
-use crate::retroarch::registry::{kbm_profiles_path_for, write_kbm_profiles_registry_at};
+use crate::retroarch::registry::{
+    kbm_profiles_path_for, write_kbm_profiles_registry_at,
+};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -112,10 +114,15 @@ fn is_mkb_bridge_daemon_running() -> bool {
     };
     for entry in entries.flatten() {
         let pid_str = entry.file_name();
-        if !pid_str.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+        if !pid_str
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        {
             continue;
         }
-        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        let comm =
+            std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
         if comm.trim().starts_with("retroarch-mkb") {
             return true;
         }
@@ -200,7 +207,11 @@ pub fn parse_bridge_check(report: &str) -> BridgeSetup {
                 other.trim_start_matches("error:").trim()
             ));
         }
-        None => return BridgeSetup::Unavailable("The bridge did not report its status.".to_string()),
+        None => {
+            return BridgeSetup::Unavailable(
+                "The bridge did not report its status.".to_string(),
+            );
+        }
     }
     if count("mice_readable") == 0 {
         return BridgeSetup::NeedsSetup(if count("mice_denied") > 0 {
@@ -221,12 +232,19 @@ pub fn check_bridge_setup() -> BridgeSetup {
     }
     let Some(bin) = find_mkb_bridge_binary() else {
         return BridgeSetup::Unavailable(
-            "retroarch-mkb-bridge was not found next to SaveVault or on PATH.".to_string(),
+            "retroarch-mkb-bridge was not found next to SaveVault or on PATH."
+                .to_string(),
         );
     };
-    match Command::new(bin).arg("--check").stdin(Stdio::null()).output() {
+    match Command::new(bin)
+        .arg("--check")
+        .stdin(Stdio::null())
+        .output()
+    {
         Ok(out) => parse_bridge_check(&String::from_utf8_lossy(&out.stdout)),
-        Err(err) => BridgeSetup::Unavailable(format!("Could not run retroarch-mkb-bridge: {err}")),
+        Err(err) => BridgeSetup::Unavailable(format!(
+            "Could not run retroarch-mkb-bridge: {err}"
+        )),
     }
 }
 
@@ -287,7 +305,9 @@ pub fn launch_retroarch_game(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("Failed to launch RetroArch command '{}'", words.join(" ")))?;
+        .with_context(|| {
+            format!("Failed to launch RetroArch command '{}'", words.join(" "))
+        })?;
     let pid = child.id();
     reap_in_background(child);
     Ok(pid)

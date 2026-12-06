@@ -1,0 +1,16 @@
+# Break-it report: hardening cycle (2026-12-06)
+
+Same isolated temporary workspace setup as the happy-flow report, testing invalid arguments, corrupt config/secrets files, credential scrubbing, `NO_COLOR`, `--on-error` failure thresholds, symlink loops, and bridge argument validation against the compiled binaries (`target/debug/save_game_manager` and `target/debug/retroarch-mkb-bridge`).
+
+| Area | Attempt | What happened | Verdict |
+|---|---|---|---|
+| CLI usage errors (`save_game_manager`) | `--bogus-option`, `--sync` (missing game), `--config` (missing path), `--on-error stop-after=0 --sync-all`, `help bogus` | Rejected deterministically with usage diagnostics on stderr; exit 2 | Pass |
+| CLI usage errors (`retroarch-mkb-bridge`) | `--bogus-bridge`, `--ensure-playlist` (missing args) | Rejected deterministically with usage diagnostics on stderr; exit 2 | Pass |
+| Corrupt `config.json` | Malformed JSON (`{corrupt config`) followed by `--status` | Failed fast with parse error diagnostic naming path and did not emit corrupt state to stdout; exit 1 | Pass |
+| Corrupt `secrets.json` alongside valid `config.json` | Malformed `secrets.json` (`{not valid json`); tested both `--status` and `--sync-all` | Read-only `--status` failed with exit 1 without mutating disk; `--sync-all` failed with exit 1, preserved `config.json` untouched, and archived `secrets.json` as `secrets.json.unreadable-<timestamp>` | Pass |
+| Broad `secrets.json` permissions | `chmod 0644 secrets.json` then `--doctor --json` | Flagged `healthy: false`, `secrets_mode_owner_only: false` with actionable warning; exit 3 | Pass |
+| URL credential scrubbing & rotating JSONL log | `-v --check-git http://bob:SUPERSECRET_PASS_987@127.0.0.1:1/repo.git` | **Caught bug before fix:** command failed cleanly with redacted stderr, but did not write a failure entry to `savevault.jsonl`. Added `crate::log::error` on CLI runtime errors + test `check_git_failure_writes_scrubbed_owner_only_jsonl_log`; post-fix stderr and `<data_dir>/logs/savevault.jsonl` (`0o600`) contain `http://bob:***@127.0.0.1:1/repo.git` and never leak the password | Fixed |
+| Terminal color suppression | `NO_COLOR=1 ... --status` and `--no-color --status` against broken config | Both rendered diagnostic errors on stderr with zero ANSI escape sequences (`\x1b[`); exit 1 | Pass |
+| Bounded batch error policies | 3 tracked games with unreadable (`chmod 0000`) save file in game 2 under `--on-error abort --sync-all --json` and `--on-error stop-after=1 --sync-all --json` | Synced game 1, recorded error skip on game 2, stopped early with `not_attempted: ["other:g3"]`, `needs_attention: true`; exit 3 | Pass |
+| Symlink loop in save directory | Self-referential symlink `loop -> <save_dir>` inside save folder during `--sync symgame --json` | Safely backed up `real.sav` without looping; exit 0 | Pass |
+| Dry-run immutability under legacy config | `--detect --preview-file` against a config missing default `provider_libraries` (`repair`/`migrate` trigger) | **Caught bug before fix:** `PreviewConfigStore::load` called `load_config()`, persisting normalized fields to `config.json`. Added `load_config_read_only` + `ConfigStore::load_read_only` + test `preview_config_store_load_does_not_mutate_legacy_config_on_disk`; post-fix `config.json` stayed byte-identical | Fixed |

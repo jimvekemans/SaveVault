@@ -5,6 +5,7 @@ use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, Provider};
 use crate::sync_engine::{LiveState, live_state};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -49,7 +50,10 @@ pub fn probes_for(games: &[GameEntry]) -> Vec<GameProbe> {
                 .then(|| g.app_id.clone())
                 .flatten()
                 .filter(|id| !id.is_empty());
-            if install_dir.is_none() && steam_app_id.is_none() && retroarch_rom.is_none() {
+            if install_dir.is_none()
+                && steam_app_id.is_none()
+                && retroarch_rom.is_none()
+            {
                 return None;
             }
             Some(GameProbe {
@@ -120,7 +124,8 @@ fn process_matches(probe: &GameProbe, args: &[String]) -> bool {
         }
         // …or an executable inside it is being launched through Wine / a wrapper.
         if looks_like_executable(arg)
-            && (arg.starts_with(&prefix) || (tail.len() >= 4 && arg.contains(&tail_needle)))
+            && (arg.starts_with(&prefix)
+                || (tail.len() >= 4 && arg.contains(&tail_needle)))
         {
             return true;
         }
@@ -129,7 +134,10 @@ fn process_matches(probe: &GameProbe, args: &[String]) -> bool {
 }
 
 /// Returns the ids of games that have a matching process in `cmdlines`.
-pub fn running_games(probes: &[GameProbe], cmdlines: &[Vec<String>]) -> BTreeSet<GameId> {
+pub fn running_games(
+    probes: &[GameProbe],
+    cmdlines: &[Vec<String>],
+) -> BTreeSet<GameId> {
     let mut out = BTreeSet::new();
     for args in cmdlines {
         if args.is_empty() {
@@ -190,8 +198,13 @@ impl ProcessLister {
 /// A play session boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
-    Started { game_id: GameId },
-    Ended { game_id: GameId, started_at: SystemTime },
+    Started {
+        game_id: GameId,
+    },
+    Ended {
+        game_id: GameId,
+        started_at: SystemTime,
+    },
 }
 
 /// Turns successive "which games are running" observations into start / end events.
@@ -215,14 +228,20 @@ impl SessionTracker {
         self.active.keys().cloned().collect()
     }
 
-    pub fn update(&mut self, running: &BTreeSet<GameId>, now: SystemTime) -> Vec<SessionEvent> {
+    pub fn update(
+        &mut self,
+        running: &BTreeSet<GameId>,
+        now: SystemTime,
+    ) -> Vec<SessionEvent> {
         let mut events = Vec::new();
         for id in running {
             match self.active.get_mut(id) {
                 Some(slot) => slot.1 = 0,
                 None => {
                     self.active.insert(id.clone(), (now, 0));
-                    events.push(SessionEvent::Started { game_id: id.clone() });
+                    events.push(SessionEvent::Started {
+                        game_id: id.clone(),
+                    });
                 }
             }
         }
@@ -238,7 +257,10 @@ impl SessionTracker {
         }
         for (id, started_at) in ended {
             self.active.remove(&id);
-            events.push(SessionEvent::Ended { game_id: id, started_at });
+            events.push(SessionEvent::Ended {
+                game_id: id,
+                started_at,
+            });
         }
         events
     }
@@ -255,7 +277,7 @@ pub enum WatchEvent {
 /// Handle to the background watcher thread.
 pub struct WatcherHandle {
     shared: Arc<Mutex<AppConfig>>,
-    stop: Arc<Mutex<bool>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl WatcherHandle {
@@ -269,9 +291,7 @@ impl WatcherHandle {
 
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
-        if let Ok(mut stop) = self.stop.lock() {
-            *stop = true;
-        }
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -282,7 +302,7 @@ pub fn spawn_watcher(
     wake: Box<dyn Fn() + Send>,
 ) -> WatcherHandle {
     let shared = Arc::new(Mutex::new(config.clone()));
-    let stop = Arc::new(Mutex::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let handle = WatcherHandle {
         shared: shared.clone(),
         stop: stop.clone(),
@@ -298,7 +318,7 @@ pub fn spawn_watcher(
             let mut last_files: Option<Instant> = None;
 
             loop {
-                if stop.lock().map(|s| *s).unwrap_or(true) {
+                if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let config = match shared.lock() {
@@ -384,14 +404,30 @@ mod tests {
     #[test]
     fn recognises_steam_launcher_proton_and_native_processes() {
         let probes = vec![
-            probe("steam:elden_ring", Some("1245620"), Some("/mnt/T7/SteamLibrary/steamapps/common/ELDEN RING")),
+            probe(
+                "steam:elden_ring",
+                Some("1245620"),
+                Some("/mnt/T7/SteamLibrary/steamapps/common/ELDEN RING"),
+            ),
             probe("gog:cyberpunk", None, Some("/mnt/T7/Cyberpunk 2077")),
             probe("other:native", None, Some("/home/u/Games/Native Game")),
         ];
         let procs = vec![
-            args(&["/usr/bin/dolphin", "/mnt/T7/SteamLibrary/steamapps/common/ELDEN RING"]),
-            args(&["/home/u/.steam/ubuntu12_32/reaper", "SteamLaunch", "AppId=1245620", "--", "proton"]),
-            args(&[r"Z:\mnt\T7\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe", "-skipStartScreen"]),
+            args(&[
+                "/usr/bin/dolphin",
+                "/mnt/T7/SteamLibrary/steamapps/common/ELDEN RING",
+            ]),
+            args(&[
+                "/home/u/.steam/ubuntu12_32/reaper",
+                "SteamLaunch",
+                "AppId=1245620",
+                "--",
+                "proton",
+            ]),
+            args(&[
+                r"Z:\mnt\T7\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
+                "-skipStartScreen",
+            ]),
             args(&["/home/u/Games/Native Game/game.x86_64"]),
             args(&["/usr/bin/firefox"]),
         ];
@@ -403,11 +439,17 @@ mod tests {
         assert!(only_dolphin.is_empty());
 
         // Different AppId with the same prefix must not match.
-        let other = running_games(&probes[..1], &[args(&["reaper", "SteamLaunch", "AppId=12456200"])]);
+        let other = running_games(
+            &probes[..1],
+            &[args(&["reaper", "SteamLaunch", "AppId=12456200"])],
+        );
         assert!(other.is_empty());
 
         // Wine drive letters other than Z: still match on the install folder name.
-        let s_drive = running_games(&probes[..1], &[args(&[r"S:\common\ELDEN RING\Game\eldenring.exe"])]);
+        let s_drive = running_games(
+            &probes[..1],
+            &[args(&[r"S:\common\ELDEN RING\Game\eldenring.exe"])],
+        );
         assert_eq!(s_drive.len(), 1);
     }
 
@@ -470,7 +512,10 @@ mod tests {
         assert_eq!(probes.len(), 2);
         assert_eq!(probes[0].steam_app_id.as_deref(), Some("10"));
         assert_eq!(probes[1].install_dir.as_deref(), Some("/games/Some Game"));
-        assert_eq!(probes[1].steam_app_id, None, "GOG ids are not Steam launcher ids");
+        assert_eq!(
+            probes[1].steam_app_id, None,
+            "GOG ids are not Steam launcher ids"
+        );
     }
 
     #[test]
@@ -480,7 +525,12 @@ mod tests {
         let on: BTreeSet<GameId> = [GameId::new("g")].into();
         let off = BTreeSet::new();
 
-        assert_eq!(t.update(&on, t0), vec![SessionEvent::Started { game_id: "g".into() }]);
+        assert_eq!(
+            t.update(&on, t0),
+            vec![SessionEvent::Started {
+                game_id: "g".into()
+            }]
+        );
         assert!(t.update(&on, t0).is_empty());
         assert!(t.update(&off, t0).is_empty(), "first miss is tolerated");
         assert!(t.update(&on, t0).is_empty(), "came back: same session");
@@ -488,7 +538,10 @@ mod tests {
         assert!(t.update(&off, t0).is_empty());
         assert_eq!(
             t.update(&off, t0),
-            vec![SessionEvent::Ended { game_id: "g".into(), started_at: t0 }]
+            vec![SessionEvent::Ended {
+                game_id: "g".into(),
+                started_at: t0
+            }]
         );
         assert!(t.running_ids().is_empty());
     }

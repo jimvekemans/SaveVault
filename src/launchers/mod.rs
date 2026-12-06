@@ -6,7 +6,9 @@ pub mod humble;
 pub mod rockstar;
 
 use crate::models::{GameEntry, Platform, Provider};
-use crate::providers::{make_game_entry, normalize_prefix_dir, resolve_generic_save_dir};
+use crate::providers::{
+    make_game_entry, normalize_prefix_dir, resolve_generic_save_dir,
+};
 use std::path::{Path, PathBuf};
 
 /// One Windows file system to look in: the real `C:\`, or a Wine prefix's `drive_c`.
@@ -57,7 +59,11 @@ pub struct LauncherInstall {
 
 impl LauncherInstall {
     /// A tracked-game record; its save location is filled in by detection afterwards.
-    pub fn new(provider: Provider, title: impl Into<String>, install_dir: PathBuf) -> Self {
+    pub fn new(
+        provider: Provider,
+        title: impl Into<String>,
+        install_dir: PathBuf,
+    ) -> Self {
         LauncherInstall {
             provider,
             title: title.into(),
@@ -68,7 +74,13 @@ impl LauncherInstall {
 
     pub fn into_game_entry(self) -> GameEntry {
         let save_dir = resolve_generic_save_dir(&self.install_dir);
-        let mut entry = make_game_entry(self.provider, self.title, None, Some(self.install_dir), save_dir);
+        let mut entry = make_game_entry(
+            self.provider,
+            self.title,
+            None,
+            Some(self.install_dir),
+            save_dir,
+        );
         entry.prefix_dir = self.wine_prefix;
         entry
     }
@@ -103,7 +115,10 @@ pub(crate) fn drive_of(folder: &Path) -> WindowsDrive {
 
 /// An install folder a launcher wrote down, located on this computer: Windows paths through
 /// `drive`, macOS paths as they are.
-pub(crate) fn locate_install_dir(written_path: &str, drive: &WindowsDrive) -> Option<PathBuf> {
+pub(crate) fn locate_install_dir(
+    written_path: &str,
+    drive: &WindowsDrive,
+) -> Option<PathBuf> {
     let written_path = written_path.trim();
     if written_path.starts_with('/') {
         return Some(PathBuf::from(written_path));
@@ -123,7 +138,11 @@ pub(crate) fn gather_user_profiles(drive: &WindowsDrive) -> Vec<PathBuf> {
 }
 
 /// Every Windows file system on this computer: `C:\` on Windows, otherwise the Wine prefixes.
-pub fn gather_windows_drives(platform: Platform, found_games: &[GameEntry], home: &Path) -> Vec<WindowsDrive> {
+pub fn gather_windows_drives(
+    platform: Platform,
+    found_games: &[GameEntry],
+    home: &Path,
+) -> Vec<WindowsDrive> {
     if platform == Platform::Windows {
         return vec![WindowsDrive {
             drive_c: PathBuf::from(r"C:\"),
@@ -142,7 +161,9 @@ pub fn gather_windows_drives(platform: Platform, found_games: &[GameEntry], home
 /// Wine prefixes of games other launchers found, plus `~/.wine` and the prefixes in `~/Games`
 /// (where Lutris installs launchers such as Battle.net). Each listed once.
 pub fn gather_wine_prefixes(found_games: &[GameEntry], home: &Path) -> Vec<PathBuf> {
-    let from_games = found_games.iter().filter_map(|game| game.prefix_dir.clone());
+    let from_games = found_games
+        .iter()
+        .filter_map(|game| game.prefix_dir.clone());
     let default_prefix = std::iter::once(home.join(".wine"));
     let games_folder = std::fs::read_dir(home.join("Games"))
         .into_iter()
@@ -157,10 +178,16 @@ pub fn gather_wine_prefixes(found_games: &[GameEntry], home: &Path) -> Vec<PathB
 }
 
 /// Keeps the first spelling of each folder; two spellings of one real folder count once.
-pub(crate) fn standardize_unique_folders(folders: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn standardize_unique_folders(
+    folders: impl Iterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
     let mut seen = std::collections::BTreeSet::new();
     folders
-        .filter(|folder| seen.insert(std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone())))
+        .filter(|folder| {
+            seen.insert(
+                std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone()),
+            )
+        })
         .collect()
 }
 
@@ -186,7 +213,8 @@ mod tests {
 
     #[test]
     fn windows_drive_is_c_on_windows() {
-        let drives = gather_windows_drives(Platform::Windows, &[], Path::new("/nowhere"));
+        let drives =
+            gather_windows_drives(Platform::Windows, &[], Path::new("/nowhere"));
         assert_eq!(
             drives,
             vec![WindowsDrive {
@@ -248,8 +276,14 @@ mod tests {
             wine_prefix: Some(PathBuf::from("/p")),
         };
         let expected = PathBuf::from("/p/drive_c/Program Files (x86)/Diablo IV");
-        assert_eq!(drive.resolve(r"C:\Program Files (x86)\Diablo IV"), Some(expected.clone()));
-        assert_eq!(drive.resolve("c:/Program Files (x86)/Diablo IV/"), Some(expected));
+        assert_eq!(
+            drive.resolve(r"C:\Program Files (x86)\Diablo IV"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            drive.resolve("c:/Program Files (x86)/Diablo IV/"),
+            Some(expected)
+        );
     }
 
     // Wine paths use `/`; on Windows `D:` would start a drive path instead.
@@ -260,7 +294,10 @@ mod tests {
             drive_c: PathBuf::from("/p/drive_c"),
             wine_prefix: Some(PathBuf::from("/p")),
         };
-        assert_eq!(drive.resolve(r"D:\Games\Overwatch"), Some(PathBuf::from("/p/dosdevices/d:/Games/Overwatch")));
+        assert_eq!(
+            drive.resolve(r"D:\Games\Overwatch"),
+            Some(PathBuf::from("/p/dosdevices/d:/Games/Overwatch"))
+        );
         assert_eq!(drive.resolve("relative/path"), None);
         assert_eq!(drive.resolve(""), None);
     }
@@ -271,7 +308,10 @@ mod tests {
             drive_c: PathBuf::from(r"C:\"),
             wine_prefix: None,
         };
-        assert_eq!(drive.resolve(r"D:\Games\Overwatch"), Some(PathBuf::from(r"D:\Games\Overwatch")));
+        assert_eq!(
+            drive.resolve(r"D:\Games\Overwatch"),
+            Some(PathBuf::from(r"D:\Games\Overwatch"))
+        );
     }
 
     // Needs a case-sensitive filesystem (Linux, where Wine prefixes live); on macOS and

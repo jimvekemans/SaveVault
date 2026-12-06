@@ -63,7 +63,9 @@ pub const HISTORY_FILE: &str = "sgm_history.json";
 const SYNC_BASE_REF: &str = "refs/savevault/sync-base";
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub struct HistoryMarker {
     #[serde(default)]
     pub generation: u64,
@@ -163,10 +165,38 @@ pub fn apply_auth_to_git_command(cmd: &mut Command, auth: &AuthMethod) {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
                 cmd.env("GIT_CONFIG_COUNT", "1");
                 cmd.env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader");
-                cmd.env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {encoded}"));
+                cmd.env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Basic {encoded}"),
+                );
             }
         }
     }
+}
+
+/// Applies credentials for a remote operation, preferring HTTP Basic auth extracted from
+/// `custom_remote` (so credentials are never persisted to `.git/config`) before falling back
+/// to `auth`.
+pub fn apply_remote_auth(
+    cmd: &mut Command,
+    auth: &AuthMethod,
+    custom_remote: Option<&str>,
+) {
+    if let Some(url) = custom_remote
+        && let (_, Some((user, pass))) = crate::config::strip_http_url_credentials(url)
+        && let Some(prefix) = crate::config::http_origin_prefix(url)
+    {
+        let raw = format!("{user}:{pass}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", format!("http.{prefix}.extraheader"));
+        cmd.env(
+            "GIT_CONFIG_VALUE_0",
+            format!("Authorization: Basic {encoded}"),
+        );
+        return;
+    }
+    apply_auth_to_git_command(cmd, auth);
 }
 
 fn run_git_checked(mut cmd: Command, desc: &str) -> Result<String> {
@@ -174,8 +204,12 @@ fn run_git_checked(mut cmd: Command, desc: &str) -> Result<String> {
         .output()
         .with_context(|| format!("Failed to run git ({desc}). Is git installed?"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = crate::config::scrub_credentials_in_text(
+            &String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = crate::config::scrub_credentials_in_text(
+            &String::from_utf8_lossy(&out.stdout),
+        );
         bail!("git {desc} failed: {} {}", stderr.trim(), stdout.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
@@ -207,9 +241,13 @@ pub fn git_available() -> bool {
 
 /// Initializes a local git repository at `repo_path` if needed, configures local identity,
 /// writes `.gitattributes`, and optionally sets `remote origin`.
-pub fn init_or_open_local_repo(repo_path: &Path, remote_url: Option<&str>) -> Result<()> {
-    fs::create_dir_all(repo_path)
-        .with_context(|| format!("Failed to create local repo dir {}", repo_path.display()))?;
+pub fn init_or_open_local_repo(
+    repo_path: &Path,
+    remote_url: Option<&str>,
+) -> Result<()> {
+    fs::create_dir_all(repo_path).with_context(|| {
+        format!("Failed to create local repo dir {}", repo_path.display())
+    })?;
 
     if !repo_path.join(".git").exists() {
         let mut init = git_command();
@@ -236,26 +274,36 @@ pub fn init_or_open_local_repo(repo_path: &Path, remote_url: Option<&str>) -> Re
     let gitattributes_path = repo_path.join(".gitattributes");
     let current = fs::read_to_string(&gitattributes_path).ok();
     if current.is_none() || current.as_deref() == Some(GITATTRIBUTES_LEGACY) {
-        fs::write(&gitattributes_path, GITATTRIBUTES)?;
+        crate::files::write_file_atomically(
+            &gitattributes_path,
+            GITATTRIBUTES.as_bytes(),
+            crate::files::FileAccess::KeepExisting,
+        )?;
     }
 
     if let Some(url) = remote_url {
+        let (stored_url, _) = crate::config::strip_http_url_credentials(url);
+        let has_non_http_creds = crate::config::url_has_credentials(&stored_url);
+        #[cfg(unix)]
+        if has_non_http_creds && repo_path.join(".git/config").exists() {
+            restrict_git_config_to_owner(repo_path);
+        }
         match git_out(repo_path, &["remote", "get-url", "origin"]) {
             Some(current) => {
-                if current != url {
+                if current != stored_url {
                     let mut cmd = git_base(repo_path);
-                    cmd.args(["remote", "set-url", "origin", url]);
+                    cmd.args(["remote", "set-url", "origin", &stored_url]);
                     run_git_checked(cmd, "remote set-url origin")?;
                 }
             }
             None => {
                 let mut cmd = git_base(repo_path);
-                cmd.args(["remote", "add", "origin", url]);
+                cmd.args(["remote", "add", "origin", &stored_url]);
                 run_git_checked(cmd, "remote add origin")?;
             }
         }
         #[cfg(unix)]
-        if crate::config::url_has_credentials(url) {
+        if has_non_http_creds {
             restrict_git_config_to_owner(repo_path);
         }
     }
@@ -264,7 +312,10 @@ pub fn init_or_open_local_repo(repo_path: &Path, remote_url: Option<&str>) -> Re
 }
 
 /// Stages all changes in `repo_path` and creates a commit if anything changed.
-pub fn commit_all_if_changed(repo_path: &Path, message: &str) -> Result<Option<String>> {
+pub fn commit_all_if_changed(
+    repo_path: &Path,
+    message: &str,
+) -> Result<Option<String>> {
     let mut add = git_base(repo_path);
     add.args(["add", "-A"]);
     run_git_checked(add, "add -A")?;
@@ -320,12 +371,16 @@ fn has_head_commit(repo_path: &Path) -> bool {
 
 /// Full hash of `HEAD`, if the repository has any commit.
 pub fn head_commit(repo_path: &Path) -> Option<String> {
-    git_out(repo_path, &["rev-parse", "--verify", "-q", "HEAD"]).filter(|s| !s.is_empty())
+    git_out(repo_path, &["rev-parse", "--verify", "-q", "HEAD"])
+        .filter(|s| !s.is_empty())
 }
 
 fn rev_parse(repo_path: &Path, rev: &str) -> Option<String> {
-    git_out(repo_path, &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])
-        .filter(|s| !s.is_empty())
+    git_out(
+        repo_path,
+        &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")],
+    )
+    .filter(|s| !s.is_empty())
 }
 
 /// Resolves a commit hash or revision expression to its full 40-char commit hash.
@@ -353,15 +408,31 @@ pub fn unpushed_commit_count(repo_path: &Path) -> usize {
             0
         };
     }
-    git_out(repo_path, &["rev-list", "--count", &format!("{remote_ref}..HEAD")])
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    git_out(
+        repo_path,
+        &["rev-list", "--count", &format!("{remote_ref}..HEAD")],
+    )
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(0)
 }
 
 /// Pushes the active branch of `repo_path` to `origin` using `auth`.
 pub fn push_to_remote(repo_path: &Path, auth: &AuthMethod) -> Result<()> {
+    push_to_remote_with_url(repo_path, auth, None)
+}
+
+/// Pushes the active branch of `repo_path` to `origin`, passing `custom_remote` HTTP
+/// credentials via environment config instead of `.git/config`.
+pub fn push_to_remote_with_url(
+    repo_path: &Path,
+    auth: &AuthMethod,
+    custom_remote: Option<&str>,
+) -> Result<()> {
     if !has_origin_remote(repo_path) {
-        bail!("No 'origin' remote is configured for {}", repo_path.display());
+        bail!(
+            "No 'origin' remote is configured for {}",
+            repo_path.display()
+        );
     }
     if !has_head_commit(repo_path) {
         return Ok(());
@@ -372,10 +443,11 @@ pub fn push_to_remote(repo_path: &Path, auth: &AuthMethod) -> Result<()> {
     // After compacting here, the remote still holds the old history and has to be replaced.
     // The lease makes that fail if another PC uploaded something this PC has not seen yet.
     let replace_remote = remote.as_deref().is_some_and(|remote_sha| {
-        history_generation(repo_path, "HEAD") > history_generation(repo_path, remote_sha)
+        history_generation(repo_path, "HEAD")
+            > history_generation(repo_path, remote_sha)
     });
     let mut cmd = git_base(repo_path);
-    apply_auth_to_git_command(&mut cmd, auth);
+    apply_remote_auth(&mut cmd, auth, custom_remote);
     cmd.args(["push", "-q", "-u"]);
     if let (true, Some(remote_sha)) = (replace_remote, remote.as_deref()) {
         cmd.arg(format!("--force-with-lease={branch}:{remote_sha}"));
@@ -403,11 +475,21 @@ pub fn is_non_fast_forward_error(message: &str) -> bool {
 
 /// Fetches `origin`. Returns true when the remote has the current branch.
 pub fn fetch_remote(repo_path: &Path, auth: &AuthMethod) -> Result<bool> {
+    fetch_remote_with_url(repo_path, auth, None)
+}
+
+/// Fetches `origin`, passing `custom_remote` HTTP credentials via environment config instead of
+/// `.git/config`. Returns true when the remote has the current branch.
+pub fn fetch_remote_with_url(
+    repo_path: &Path,
+    auth: &AuthMethod,
+    custom_remote: Option<&str>,
+) -> Result<bool> {
     if !has_origin_remote(repo_path) {
         return Ok(false);
     }
     let mut fetch = git_base(repo_path);
-    apply_auth_to_git_command(&mut fetch, auth);
+    apply_remote_auth(&mut fetch, auth, custom_remote);
     fetch.args(["fetch", "-q", "--prune", "origin"]);
     run_git_checked(fetch, "fetch origin")?;
     let branch = current_branch(repo_path)?;
@@ -453,7 +535,8 @@ pub fn unit_of_path(path: &str) -> Option<String> {
     if comps.len() < 2 {
         return None;
     }
-    let provider_layout = comps.len() >= 3 && Provider::all().iter().any(|p| p.slug() == comps[0]);
+    let provider_layout =
+        comps.len() >= 3 && Provider::all().iter().any(|p| p.slug() == comps[0]);
     let game_len = if provider_layout { 2 } else { 1 };
     let mut unit = comps[..game_len].join("/");
     if comps.len() > game_len + 2 && comps[game_len] == PROFILES_DIR {
@@ -462,7 +545,11 @@ pub fn unit_of_path(path: &str) -> Option<String> {
     Some(unit)
 }
 
-fn diff_name_status(repo_path: &Path, from: &str, to: &str) -> Result<Vec<(char, String)>> {
+fn diff_name_status(
+    repo_path: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(char, String)>> {
     let mut cmd = git_base(repo_path);
     cmd.args(["diff", "--name-status", "--no-renames", "-z", from, to]);
     let raw = run_git_checked(cmd, "diff --name-status")?;
@@ -493,7 +580,8 @@ pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOu
     let outcome = match head_commit(repo_path) {
         Some(head)
             if head != theirs
-                && history_generation(repo_path, &head) != history_generation(repo_path, &theirs) =>
+                && history_generation(repo_path, &head)
+                    != history_generation(repo_path, &theirs) =>
         {
             integrate_across_compaction(repo_path, machine, &branch, &head, &theirs)?
         }
@@ -518,14 +606,20 @@ fn integrate_across_compaction(
 ) -> Result<IntegrationOutcome> {
     reset_working_tree(repo_path)?;
 
-    let adopt_theirs = history_generation(repo_path, theirs) > history_generation(repo_path, head);
+    let adopt_theirs =
+        history_generation(repo_path, theirs) > history_generation(repo_path, head);
     let base = gather_compaction_base(repo_path, branch, head, theirs);
 
     let their_changes = diff_name_status(repo_path, &base, theirs)?;
     let our_units = gather_changed_units(repo_path, &base, head)?;
 
     let plan = prepare_their_change_plan(their_changes, &our_units);
-    let sides = IntegrationSides { repo_path, machine, head, theirs };
+    let sides = IntegrationSides {
+        repo_path,
+        machine,
+        head,
+        theirs,
+    };
     let conflicts = gather_unit_conflicts(&sides, &plan.conflict_units);
 
     let kind = if adopt_theirs {
@@ -540,7 +634,10 @@ fn integrate_across_compaction(
     })
 }
 
-fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
+fn integrate_shared_history(
+    repo_path: &Path,
+    machine: &str,
+) -> Result<IntegrationOutcome> {
     let branch = current_branch(repo_path)?;
     let remote_ref = format!("origin/{branch}");
     let Some(theirs) = rev_parse(repo_path, &remote_ref) else {
@@ -559,7 +656,8 @@ fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<Integrati
     // The working tree is derived data; make sure it matches HEAD before moving it.
     reset_working_tree(repo_path)?;
 
-    let base = git_out(repo_path, &["merge-base", &head, &theirs]).filter(|s| !s.is_empty());
+    let base =
+        git_out(repo_path, &["merge-base", &head, &theirs]).filter(|s| !s.is_empty());
 
     if base.as_deref() == Some(theirs.as_str()) {
         return Ok(IntegrationOutcome {
@@ -573,7 +671,12 @@ fn integrate_shared_history(repo_path: &Path, machine: &str) -> Result<Integrati
     }
 
     // Diverged (or unrelated histories): combine per profile folder.
-    let sides = IntegrationSides { repo_path, machine, head: &head, theirs: &theirs };
+    let sides = IntegrationSides {
+        repo_path,
+        machine,
+        head: &head,
+        theirs: &theirs,
+    };
     merge_diverged_history(&sides, base)
 }
 
@@ -607,16 +710,27 @@ fn reset_working_tree(repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn gather_compaction_base(repo_path: &Path, branch: &str, head: &str, theirs: &str) -> String {
+fn gather_compaction_base(
+    repo_path: &Path,
+    branch: &str,
+    head: &str,
+    theirs: &str,
+) -> String {
     // The last remote state this repository took in. Repositories that synced before this was
     // recorded fall back to where the remote branch pointed before the fetch.
     sync_base(repo_path)
         .or_else(|| rev_parse(repo_path, &format!("origin/{branch}@{{1}}")))
-        .or_else(|| git_out(repo_path, &["merge-base", head, theirs]).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            git_out(repo_path, &["merge-base", head, theirs]).filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| EMPTY_TREE.to_string())
 }
 
-fn gather_changed_units(repo_path: &Path, base: &str, rev: &str) -> Result<BTreeSet<String>> {
+fn gather_changed_units(
+    repo_path: &Path,
+    base: &str,
+    rev: &str,
+) -> Result<BTreeSet<String>> {
     Ok(diff_name_status(repo_path, base, rev)?
         .iter()
         .filter_map(|(_, p)| unit_of_path(p))
@@ -647,7 +761,10 @@ fn prepare_their_change_plan(
 }
 
 /// A profile both sides changed identically is not a conflict.
-fn gather_unit_conflicts(sides: &IntegrationSides, conflict_units: &BTreeSet<String>) -> Vec<UnitConflict> {
+fn gather_unit_conflicts(
+    sides: &IntegrationSides,
+    conflict_units: &BTreeSet<String>,
+) -> Vec<UnitConflict> {
     let mut conflicts = Vec::new();
     for unit in conflict_units {
         let same = git_base(sides.repo_path)
@@ -665,7 +782,12 @@ fn gather_unit_conflicts(sides: &IntegrationSides, conflict_units: &BTreeSet<Str
     conflicts
 }
 
-fn checkout_paths_from(repo_path: &Path, rev: &str, paths: &[String], step_desc: &str) -> Result<()> {
+fn checkout_paths_from(
+    repo_path: &Path,
+    rev: &str,
+    paths: &[String],
+    step_desc: &str,
+) -> Result<()> {
     for chunk in paths.chunks(100) {
         let mut co = git_base(repo_path);
         co.args(["checkout", "-q", rev, "--"]);
@@ -675,7 +797,11 @@ fn checkout_paths_from(repo_path: &Path, rev: &str, paths: &[String], step_desc:
     Ok(())
 }
 
-fn remove_tracked_paths(repo_path: &Path, paths: &[String], step_desc: &str) -> Result<()> {
+fn remove_tracked_paths(
+    repo_path: &Path,
+    paths: &[String],
+    step_desc: &str,
+) -> Result<()> {
     for chunk in paths.chunks(100) {
         let mut rm = git_base(repo_path);
         rm.args(["rm", "-q", "-f", "--ignore-unmatch", "--"]);
@@ -708,7 +834,10 @@ fn adopt_compacted_history(
     Ok(kind)
 }
 
-fn carry_over_local_units(sides: &IntegrationSides, our_units: &BTreeSet<String>) -> Result<()> {
+fn carry_over_local_units(
+    sides: &IntegrationSides,
+    our_units: &BTreeSet<String>,
+) -> Result<()> {
     let mut ours_take = Vec::new();
     let mut ours_remove = Vec::new();
     for (status, path) in diff_name_status(sides.repo_path, sides.theirs, sides.head)? {
@@ -725,12 +854,18 @@ fn carry_over_local_units(sides: &IntegrationSides, our_units: &BTreeSet<String>
     remove_tracked_paths(sides.repo_path, &ours_remove, "rm files")?;
     commit_all_if_changed(
         sides.repo_path,
-        &format!("Carry over this PC's saves after the history was compacted\n\nMachine: {}", sides.machine),
+        &format!(
+            "Carry over this PC's saves after the history was compacted\n\nMachine: {}",
+            sides.machine
+        ),
     )?;
     Ok(())
 }
 
-fn snapshot_remote_saves(sides: &IntegrationSides, plan: &TheirChangePlan) -> Result<IntegrationKind> {
+fn snapshot_remote_saves(
+    sides: &IntegrationSides,
+    plan: &TheirChangePlan,
+) -> Result<IntegrationKind> {
     // This PC compacted; the remote still has the old history plus something new. Take the
     // new saves as an ordinary snapshot; the next upload replaces the remote history.
     if plan.take.is_empty() && plan.remove.is_empty() {
@@ -745,7 +880,11 @@ fn snapshot_remote_saves(sides: &IntegrationSides, plan: &TheirChangePlan) -> Re
     Ok(IntegrationKind::Merged)
 }
 
-fn adopt_remote_history(repo_path: &Path, branch: &str, remote_ref: &str) -> Result<IntegrationOutcome> {
+fn adopt_remote_history(
+    repo_path: &Path,
+    branch: &str,
+    remote_ref: &str,
+) -> Result<IntegrationOutcome> {
     let mut co = git_base(repo_path);
     co.args(["checkout", "-q", "-f", "-B", branch, remote_ref]);
     run_git_checked(co, "checkout remote branch")?;
@@ -759,19 +898,29 @@ fn adopt_remote_history(repo_path: &Path, branch: &str, remote_ref: &str) -> Res
     })
 }
 
-fn fast_forward_to_remote(repo_path: &Path, head: &str, theirs: &str) -> Result<IntegrationOutcome> {
+fn fast_forward_to_remote(
+    repo_path: &Path,
+    head: &str,
+    theirs: &str,
+) -> Result<IntegrationOutcome> {
     let changed = diff_name_status(repo_path, head, theirs)?;
     let mut ff = git_base(repo_path);
     ff.args(["merge", "-q", "--ff-only", theirs]);
     run_git_checked(ff, "merge --ff-only")?;
     Ok(IntegrationOutcome {
         kind: IntegrationKind::FastForward,
-        updated_units: changed.iter().filter_map(|(_, p)| unit_of_path(p)).collect(),
+        updated_units: changed
+            .iter()
+            .filter_map(|(_, p)| unit_of_path(p))
+            .collect(),
         conflicts: Vec::new(),
     })
 }
 
-fn merge_diverged_history(sides: &IntegrationSides, base: Option<String>) -> Result<IntegrationOutcome> {
+fn merge_diverged_history(
+    sides: &IntegrationSides,
+    base: Option<String>,
+) -> Result<IntegrationOutcome> {
     let base_rev = base.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
     let their_changes = diff_name_status(sides.repo_path, &base_rev, sides.theirs)?;
     let our_units = gather_changed_units(sides.repo_path, &base_rev, sides.head)?;
@@ -799,14 +948,25 @@ fn merge_diverged_history(sides: &IntegrationSides, base: Option<String>) -> Res
 fn restrict_git_config_to_owner(repo_path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let git_config = repo_path.join(".git/config");
-    if let Err(err) = fs::set_permissions(&git_config, fs::Permissions::from_mode(0o600)) {
-        eprintln!("SaveVault: could not make {} private: {err}", git_config.display());
+    if let Err(err) =
+        fs::set_permissions(&git_config, fs::Permissions::from_mode(0o600))
+    {
+        tracing::warn!(
+            path = %git_config.display(),
+            error = %err,
+            "Could not restrict .git/config permissions to owner"
+        );
     }
 }
 
 /// Takes their changes to games this side did not touch, and commits the merge.
 fn finish_cloud_merge(sides: &IntegrationSides, plan: &TheirChangePlan) -> Result<()> {
-    checkout_paths_from(sides.repo_path, sides.theirs, &plan.take, "checkout remote files")?;
+    checkout_paths_from(
+        sides.repo_path,
+        sides.theirs,
+        &plan.take,
+        "checkout remote files",
+    )?;
     remove_tracked_paths(sides.repo_path, &plan.remove, "rm remote-deleted files")?;
     commit_cloud_merge(sides.repo_path, sides.machine)
 }
@@ -844,7 +1004,17 @@ fn commit_cloud_merge(repo_path: &Path, machine: &str) -> Result<()> {
 
 /// Fetches and integrates `origin` into `repo_path` (see [`integrate_remote`]).
 pub fn pull_from_remote(repo_path: &Path, auth: &AuthMethod) -> Result<()> {
-    if !fetch_remote(repo_path, auth)? {
+    pull_from_remote_with_url(repo_path, auth, None)
+}
+
+/// Fetches and integrates `origin` into `repo_path`, using `custom_remote` HTTP credentials
+/// when present.
+pub fn pull_from_remote_with_url(
+    repo_path: &Path,
+    auth: &AuthMethod,
+    custom_remote: Option<&str>,
+) -> Result<()> {
+    if !fetch_remote_with_url(repo_path, auth, custom_remote)? {
         return Ok(());
     }
     integrate_remote(repo_path, "import")?;
@@ -891,13 +1061,20 @@ pub fn list_commits_for_paths(
             continue;
         };
         let mut parts = header.splitn(6, '\x1f');
-        let (Some(commit_hash), Some(short_hash), Some(timestamp), Some(unix), Some(message)) = (
+        let (
+            Some(commit_hash),
+            Some(short_hash),
+            Some(timestamp),
+            Some(unix),
+            Some(message),
+        ) = (
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
-        ) else {
+        )
+        else {
             continue;
         };
         let body = parts.next().unwrap_or("");
@@ -916,6 +1093,7 @@ pub fn list_commits_for_paths(
             label: extract_label_from_commit_message(message),
             machine: parse_machine_trailer(body),
             unix_time: unix.trim().parse().unwrap_or(0),
+            size_bytes: None,
         });
     }
 
@@ -923,8 +1101,243 @@ pub fn list_commits_for_paths(
 }
 
 /// Lists recent commits that affected `relative_subpath` in `repo_path`.
-pub fn list_commits_for_path(repo_path: &Path, relative_subpath: &Path) -> Result<Vec<CommitInfo>> {
-    list_commits_for_paths(repo_path, &[relative_subpath.to_path_buf()], DEFAULT_HISTORY_LIMIT)
+pub fn list_commits_for_path(
+    repo_path: &Path,
+    relative_subpath: &Path,
+) -> Result<Vec<CommitInfo>> {
+    list_commits_for_paths(
+        repo_path,
+        &[relative_subpath.to_path_buf()],
+        DEFAULT_HISTORY_LIMIT,
+    )
+}
+
+/// Storage and history counts for one repository subpath prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathHistoryStats {
+    pub disk_bytes: u64,
+    pub commit_count: usize,
+}
+
+/// Computes compressed git blob disk usage (`objectsize:disk` across reachable objects in
+/// `HEAD`) and distinct commit counts for each normalized repository subpath prefix.
+pub fn history_stats_by_prefix(
+    repo_path: &Path,
+    prefixes: &[String],
+) -> Result<HashMap<String, PathHistoryStats>> {
+    if prefixes.is_empty()
+        || !repo_path.join(".git").exists()
+        || !has_head_commit(repo_path)
+    {
+        return Ok(HashMap::new());
+    }
+
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in prefixes {
+        let norm = raw.trim_end_matches('/').to_string();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            unique.push(norm);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    // Longest-first ensures nested prefixes match the most specific entry.
+    unique.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let matchers: Vec<(&str, String)> = unique
+        .iter()
+        .map(|p| (p.as_str(), format!("{p}/")))
+        .collect();
+    let match_prefix = |path: &str| -> Option<usize> {
+        matchers.iter().position(|(exact, slash)| {
+            path == *exact || path.starts_with(slash.as_str())
+        })
+    };
+
+    let mut stats = vec![PathHistoryStats::default(); unique.len()];
+
+    // Pass 1: unique reachable blob objects -> batched `objectsize:disk`.
+    let mut rev_list = git_base(repo_path);
+    rev_list.args(["rev-list", "--objects", "HEAD"]);
+    let rev_raw = run_git_checked(rev_list, "rev-list --objects")?;
+    let mut object_refs: Vec<(&str, usize)> = Vec::new();
+    for line in rev_raw.lines() {
+        if let Some((oid, path)) = line.split_once(' ')
+            && let Some(idx) = match_prefix(path.trim())
+        {
+            object_refs.push((oid, idx));
+        }
+    }
+
+    if !object_refs.is_empty() {
+        use std::io::{BufRead, BufReader, BufWriter};
+        let mut cmd = git_base(repo_path);
+        cmd.args(["cat-file", "--batch-check=%(objecttype) %(objectsize:disk)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .context("Failed to run git cat-file --batch-check")?;
+        let mut stdin = child.stdin.take().context("git cat-file missing stdin")?;
+        let stdout = child.stdout.take().context("git cat-file missing stdout")?;
+        let reader = BufReader::new(stdout);
+
+        let object_slice = object_refs.as_slice();
+        let pipe_res: Result<()> = std::thread::scope(|s| {
+            let writer = s.spawn(move || -> std::io::Result<()> {
+                let mut buf = BufWriter::new(&mut stdin);
+                for (oid, _) in object_slice {
+                    writeln!(buf, "{oid}")?;
+                }
+                buf.flush()?;
+                drop(buf);
+                drop(stdin);
+                Ok(())
+            });
+
+            for (row, line) in reader.lines().enumerate() {
+                let line = line?;
+                if let Some(&(_, prefix_idx)) = object_refs.get(row)
+                    && let Some(rest) = line.strip_prefix("blob ")
+                    && let Ok(bytes) = rest.trim().parse::<u64>()
+                {
+                    stats[prefix_idx].disk_bytes =
+                        stats[prefix_idx].disk_bytes.saturating_add(bytes);
+                }
+            }
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("git cat-file writer thread panicked"))?
+                .context("Failed while streaming object ids to git cat-file")?;
+            Ok(())
+        });
+        let status = child.wait()?;
+        pipe_res?;
+        if !status.success() {
+            bail!("git cat-file --batch-check failed with {status}");
+        }
+    }
+
+    // Pass 2: count distinct commits touching each prefix.
+    let mut log_cmd = git_base(repo_path);
+    log_cmd.args([
+        "log",
+        "--format=%x1e%H",
+        "--name-only",
+        "--no-renames",
+        "HEAD",
+    ]);
+    let log_raw = run_git_checked(log_cmd, "log --name-only")?;
+    let mut touched: HashSet<usize> = HashSet::new();
+    for record in log_raw.split('\x1e') {
+        let mut lines = record.lines();
+        if lines.next().is_none() {
+            continue;
+        }
+        touched.clear();
+        for path in lines {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(idx) = match_prefix(trimmed) {
+                touched.insert(idx);
+            }
+        }
+        for &idx in &touched {
+            stats[idx].commit_count += 1;
+        }
+    }
+
+    Ok(unique.into_iter().zip(stats).collect())
+}
+
+/// Whether [`tree_size_bytes_at`] and [`tree_sizes_for_commits`] include non-main profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeScope {
+    WholeSubtree,
+    ExcludeProfiles,
+}
+
+/// Sums the uncompressed size (bytes) of save blobs stored under `subpath` at `commit_hash`,
+/// excluding internal snapshot metadata, chunk manifests, and (under
+/// [`TreeScope::ExcludeProfiles`]) `@sgm_profiles/`.
+pub fn tree_size_bytes_at(
+    repo_path: &Path,
+    commit_hash: &str,
+    subpath: &Path,
+    scope: TreeScope,
+) -> Result<u64> {
+    if !repo_path.join(".git").exists() || !has_head_commit(repo_path) {
+        return Ok(0);
+    }
+    let norm_subpath = normalize_rel_path(subpath)
+        .trim_end_matches('/')
+        .to_string();
+    let profiles_exact = if norm_subpath.is_empty() {
+        PROFILES_DIR.to_string()
+    } else {
+        format!("{norm_subpath}/{PROFILES_DIR}")
+    };
+    let profiles_prefix = format!("{profiles_exact}/");
+
+    let mut cmd = git_base(repo_path);
+    cmd.args(["ls-tree", "-r", "-l", commit_hash]);
+    if !norm_subpath.is_empty() {
+        cmd.args(["--", &norm_subpath]);
+    }
+    let raw = run_git_checked(cmd, "ls-tree -r -l")?;
+
+    let mut total = 0u64;
+    for line in raw.lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if scope == TreeScope::ExcludeProfiles
+            && (path == profiles_exact || path.starts_with(&profiles_prefix))
+        {
+            continue;
+        }
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        if file_name == SNAPSHOT_META_FILE
+            || crate::chunker::is_manifest_file_name(file_name)
+        {
+            continue;
+        }
+        let mut cols = meta.split_whitespace();
+        let (_mode, Some(obj_type), _oid, Some(size_str)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if obj_type != "blob" {
+            continue;
+        }
+        if let Ok(bytes) = size_str.parse::<u64>() {
+            total = total.saturating_add(bytes);
+        }
+    }
+    Ok(total)
+}
+
+/// Computes `tree_size_bytes_at` for each commit in `commit_hashes`, skipping any commit
+/// that fails to resolve.
+pub fn tree_sizes_for_commits(
+    repo_path: &Path,
+    commit_hashes: &[String],
+    subpath: &Path,
+    scope: TreeScope,
+) -> HashMap<String, u64> {
+    let mut out = HashMap::with_capacity(commit_hashes.len());
+    for hash in commit_hashes {
+        if let Ok(bytes) = tree_size_bytes_at(repo_path, hash, subpath, scope) {
+            out.insert(hash.clone(), bytes);
+        }
+    }
+    out
 }
 
 /// Extracts an embedded `[Label: ...]` tag from a git commit message if present.
@@ -980,7 +1393,11 @@ pub fn path_exists_at(repo_path: &Path, rev: &str, relative_path: &Path) -> bool
 }
 
 /// Reads one file as it was at `rev`.
-pub fn read_file_at(repo_path: &Path, rev: &str, relative_path: &Path) -> Option<Vec<u8>> {
+pub fn read_file_at(
+    repo_path: &Path,
+    rev: &str,
+    relative_path: &Path,
+) -> Option<Vec<u8>> {
     let spec = format!("{rev}:{}", normalize_rel_path(relative_path));
     git_base(repo_path)
         .args(["cat-file", "blob", &spec])
@@ -994,7 +1411,12 @@ pub fn read_file_at(repo_path: &Path, rev: &str, relative_path: &Path) -> Option
 /// Extracts `relative_path` as it was at `rev` into `dst_dir` (which receives the
 /// *contents* of that folder), without touching the working tree or the index.
 /// Returns false when the path does not exist at `rev`.
-pub fn extract_path_at(repo_path: &Path, rev: &str, relative_path: &Path, dst_dir: &Path) -> Result<bool> {
+pub fn extract_path_at(
+    repo_path: &Path,
+    rev: &str,
+    relative_path: &Path,
+    dst_dir: &Path,
+) -> Result<bool> {
     if rev_parse(repo_path, rev).is_none() {
         bail!("Snapshot {rev} does not exist in this repository.");
     }
@@ -1009,7 +1431,10 @@ pub fn extract_path_at(repo_path: &Path, rev: &str, relative_path: &Path, dst_di
         .stderr(Stdio::piped())
         .spawn()
         .context("Failed to run git archive")?;
-    let stdout = child.stdout.take().context("git archive produced no output")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("git archive produced no output")?;
     // Collect stderr on its own thread. Reading the two pipes one after the other can deadlock:
     // git blocks writing whichever pipe is full while this side waits on the other one.
     let stderr_reader = child.stderr.take().map(|mut pipe| {
@@ -1063,7 +1488,9 @@ pub fn extract_path_at(repo_path: &Path, rev: &str, relative_path: &Path, dst_di
     // Drain it, or git blocks on a full pipe (pipes can be as small as 4 KiB) and never exits.
     let _ = std::io::copy(&mut archive.into_inner(), &mut std::io::sink());
     let status = child.wait()?;
-    let stderr = stderr_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
     if let Some(e) = unpack_err {
         return Err(e.context("Failed to unpack snapshot"));
     }
@@ -1094,7 +1521,10 @@ mod tests {
 
     #[test]
     fn unit_mapping_handles_layouts_and_profiles() {
-        assert_eq!(unit_of_path("steam/elden_ring/ER0000.sl2").as_deref(), Some("steam/elden_ring"));
+        assert_eq!(
+            unit_of_path("steam/elden_ring/ER0000.sl2").as_deref(),
+            Some("steam/elden_ring")
+        );
         assert_eq!(
             unit_of_path("steam/elden_ring/@sgm_profiles/mage/ER0000.sl2").as_deref(),
             Some("steam/elden_ring/@sgm_profiles/mage")
@@ -1103,7 +1533,10 @@ mod tests {
             unit_of_path("steam/elden_ring/@sgm_roots/config/a.xml").as_deref(),
             Some("steam/elden_ring")
         );
-        assert_eq!(unit_of_path("elden_ring/sub/ER0000.sl2").as_deref(), Some("elden_ring"));
+        assert_eq!(
+            unit_of_path("elden_ring/sub/ER0000.sl2").as_deref(),
+            Some("elden_ring")
+        );
         assert_eq!(
             unit_of_path("elden_ring/@sgm_profiles/mage/x").as_deref(),
             Some("elden_ring/@sgm_profiles/mage")
@@ -1114,13 +1547,18 @@ mod tests {
 
     #[test]
     fn machine_trailer_and_label_are_parsed() {
-        assert_eq!(parse_machine_trailer("\nMachine: desk\n").as_deref(), Some("desk"));
+        assert_eq!(
+            parse_machine_trailer("\nMachine: desk\n").as_deref(),
+            Some("desk")
+        );
         assert_eq!(parse_machine_trailer("no trailer"), None);
         assert_eq!(
             extract_label_from_commit_message("Sync x [Label: Before boss]").as_deref(),
             Some("Before boss")
         );
-        assert!(is_non_fast_forward_error("! [rejected] main -> main (fetch first)"));
+        assert!(is_non_fast_forward_error(
+            "! [rejected] main -> main (fetch first)"
+        ));
     }
 
     #[test]
@@ -1185,19 +1623,26 @@ mod tests {
         };
         assert!(main_prof.matches_path("steam/elden_ring/ER0000.sl2"));
         assert!(main_prof.matches_path("steam/elden_ring/@sgm_roots/cfg/a.ini"));
-        assert!(!main_prof.matches_path("steam/elden_ring/@sgm_profiles/mage/ER0000.sl2"));
+        assert!(
+            !main_prof.matches_path("steam/elden_ring/@sgm_profiles/mage/ER0000.sl2")
+        );
 
         let mage_prof = HistoryScope::Profile {
             game_dir: PathBuf::from("steam/elden_ring"),
             profile_id: "mage".to_string(),
         };
-        assert!(mage_prof.matches_path("steam/elden_ring/@sgm_profiles/mage/ER0000.sl2"));
-        assert!(!mage_prof.matches_path("steam/elden_ring/@sgm_profiles/mage_2/ER0000.sl2"));
+        assert!(
+            mage_prof.matches_path("steam/elden_ring/@sgm_profiles/mage/ER0000.sl2")
+        );
+        assert!(
+            !mage_prof.matches_path("steam/elden_ring/@sgm_profiles/mage_2/ER0000.sl2")
+        );
         assert!(!mage_prof.matches_path("steam/elden_ring/ER0000.sl2"));
     }
 
     #[test]
-    fn delete_snapshot_from_history_handles_middle_multigame_latest_only_and_profiles() {
+    fn delete_snapshot_from_history_handles_middle_multigame_latest_only_and_profiles()
+    {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         init_or_open_local_repo(&repo, None).unwrap();
@@ -1236,7 +1681,10 @@ mod tests {
         assert!(!rep.emitted_remap.contains_key(&c2));
         assert!(rep.emitted_remap.contains_key(&c3));
         assert!(rep.emitted_remap.contains_key(&c4));
-        assert!(!git_blob_exists(&repo, &blob_v2), "deleted snapshot blob must be pruned");
+        assert!(
+            !git_blob_exists(&repo, &blob_v2),
+            "deleted snapshot blob must be pruned"
+        );
         assert!(!git_blob_exists(&repo, &format!("{c2}^{{commit}}")));
         assert_eq!(fs::read(game_a.join("slot.sav")).unwrap(), b"alpha-v3");
         assert_eq!(fs::read(game_b.join("slot.sav")).unwrap(), b"beta-v2");
@@ -1245,8 +1693,12 @@ mod tests {
         // 2. Delete multi-game commit (remapped c4) for alpha main profile only: beta-v2 survives!
         let c4_new = rep.emitted_remap[&c4].clone();
         let blob_a_v3 = hash_file_blob(&repo, &game_a.join("slot.sav"));
-        let rep2 = delete_snapshot_from_history(&repo, &c4_new, &main_scope, "pc").unwrap();
-        assert!(rep2.emitted_remap.contains_key(&c4_new), "beta-v2 change keeps the commit alive");
+        let rep2 =
+            delete_snapshot_from_history(&repo, &c4_new, &main_scope, "pc").unwrap();
+        assert!(
+            rep2.emitted_remap.contains_key(&c4_new),
+            "beta-v2 change keeps the commit alive"
+        );
         assert!(!git_blob_exists(&repo, &blob_a_v3));
         assert_eq!(fs::read(game_a.join("slot.sav")).unwrap(), b"alpha-v1");
         assert_eq!(fs::read(game_b.join("slot.sav")).unwrap(), b"beta-v2");
@@ -1255,7 +1707,10 @@ mod tests {
         // 3. Delete the remaining (now only) snapshot of alpha main profile (remapped c1).
         let c1_cur = rep2.emitted_remap[&rep.emitted_remap[&c1]].clone();
         delete_snapshot_from_history(&repo, &c1_cur, &main_scope, "pc").unwrap();
-        assert!(!game_a.join("slot.sav").exists(), "main profile files removed from repo");
+        assert!(
+            !game_a.join("slot.sav").exists(),
+            "main profile files removed from repo"
+        );
         assert_eq!(fs::read(game_b.join("slot.sav")).unwrap(), b"beta-v2");
         assert_eq!(fs::read(game_a_prof.join("slot.sav")).unwrap(), b"mage-v1");
     }
@@ -1275,8 +1730,13 @@ mod tests {
         let blob1 = hash_file_blob(&repo, &game_a.join("slot.sav"));
         commit_all_if_changed(&repo, "alpha 1").unwrap();
 
-        fs::write(game_a.join(PROFILES_DIR).join("alt/slot.sav"), b"alpha-secret-alt").unwrap();
-        let blob_alt = hash_file_blob(&repo, &game_a.join(PROFILES_DIR).join("alt/slot.sav"));
+        fs::write(
+            game_a.join(PROFILES_DIR).join("alt/slot.sav"),
+            b"alpha-secret-alt",
+        )
+        .unwrap();
+        let blob_alt =
+            hash_file_blob(&repo, &game_a.join(PROFILES_DIR).join("alt/slot.sav"));
         commit_all_if_changed(&repo, "alpha alt").unwrap();
 
         fs::write(game_b.join("slot.sav"), b"beta-keep").unwrap();
@@ -1293,7 +1753,172 @@ mod tests {
         assert!(!git_blob_exists(&repo, &blob_alt));
 
         // Purging again finds nothing and does not rewrite history.
-        assert!(purge_path_from_history(&repo, &scope_a, "pc").unwrap().is_none());
+        assert!(
+            purge_path_from_history(&repo, &scope_a, "pc")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn git_error_output_never_leaks_custom_remote_credentials() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        let mut cmd = git_base(&repo);
+        cmd.args([
+            "ls-remote",
+            "https://alice:TOPSECRET_TOKEN_XYZ@127.0.0.1:1/nonexistent.git",
+        ]);
+        let err = run_git_checked(cmd, "ls-remote test")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("TOPSECRET_TOKEN_XYZ"),
+            "leaked secret in error: {err}"
+        );
+    }
+
+    #[test]
+    fn http_custom_remote_with_credentials_does_not_write_password_to_git_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(
+            &repo,
+            Some("https://alice:TOPSECRET_PASS@git.example.org/team/saves.git"),
+        )
+        .unwrap();
+        let git_config = fs::read_to_string(repo.join(".git/config")).unwrap();
+        assert!(!git_config.contains("TOPSECRET_PASS"), "{git_config}");
+        assert!(
+            git_config.contains("https://git.example.org/team/saves.git"),
+            "{git_config}"
+        );
+
+        let mut cmd = git_base(&repo);
+        apply_remote_auth(
+            &mut cmd,
+            &AuthMethod::default(),
+            Some("https://alice:TOPSECRET_PASS@git.example.org/team/saves.git"),
+        );
+        let envs: HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("http.https://git.example.org/.extraheader")
+        );
+        let expected_b64 =
+            base64::engine::general_purpose::STANDARD.encode("alice:TOPSECRET_PASS");
+        assert_eq!(
+            envs.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some(format!("Authorization: Basic {expected_b64}").as_str())
+        );
+    }
+
+    #[test]
+    fn tree_size_bytes_at_respects_tree_scope_exclude_profiles_vs_whole_subtree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        let game = repo.join("steam/alpha");
+        let prof = game.join(PROFILES_DIR).join("alt");
+        fs::create_dir_all(&prof).unwrap();
+        fs::write(game.join("main.sav"), vec![b'1'; 100]).unwrap();
+        fs::write(prof.join("alt.sav"), vec![b'2'; 250]).unwrap();
+        let commit = commit_all_if_changed(&repo, "init").unwrap().unwrap();
+
+        let main_only = tree_size_bytes_at(
+            &repo,
+            &commit,
+            Path::new("steam/alpha"),
+            TreeScope::ExcludeProfiles,
+        )
+        .unwrap();
+        assert_eq!(main_only, 100);
+
+        let whole = tree_size_bytes_at(
+            &repo,
+            &commit,
+            Path::new("steam/alpha"),
+            TreeScope::WholeSubtree,
+        )
+        .unwrap();
+        assert_eq!(whole, 350);
+    }
+
+    #[test]
+    fn history_stats_by_prefix_handles_many_objects_without_stderr_deadlock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        let game = repo.join("steam/many");
+        fs::create_dir_all(&game).unwrap();
+        for i in 0..300 {
+            fs::write(
+                game.join(format!("slot_{i:03}.sav")),
+                format!("payload-{i}"),
+            )
+            .unwrap();
+        }
+        commit_all_if_changed(&repo, "many saves").unwrap();
+        let stats =
+            history_stats_by_prefix(&repo, &["steam/many".to_string()]).unwrap();
+        let entry = &stats["steam/many"];
+        assert_eq!(entry.commit_count, 1);
+        assert!(entry.disk_bytes > 0);
+    }
+
+    #[test]
+    fn apply_remote_auth_transmits_basic_header_over_http() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0
+                    || line == "\r\n"
+                    || line == "\n"
+                {
+                    break;
+                }
+                headers.push(line);
+            }
+            let mut inner = reader.into_inner();
+            let _ =
+                inner.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            headers.join("")
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let cred_url =
+            format!("http://alice:HTTP_BASIC_TEST_TOKEN@{addr}/team/saves.git");
+        init_or_open_local_repo(&repo, Some(&cred_url)).unwrap();
+        let _ = fetch_remote_with_url(&repo, &AuthMethod::default(), Some(&cred_url));
+
+        let received = handle.join().unwrap();
+        let expected_b64 = base64::engine::general_purpose::STANDARD
+            .encode("alice:HTTP_BASIC_TEST_TOKEN");
+        assert!(
+            received.to_ascii_lowercase().contains(
+                &format!("authorization: basic {expected_b64}").to_ascii_lowercase()
+            ),
+            "expected Authorization header in HTTP request, got:\n{received}"
+        );
     }
 }
 
@@ -1355,7 +1980,12 @@ fn read_commits(repo_path: &Path, range: &[&str]) -> Result<Vec<RawCommit>> {
 }
 
 /// Creates a commit with `tree_hash`, `original`'s message, author and dates on top of `parents`.
-fn recommit_tree(repo_path: &Path, tree_hash: &str, original: &RawCommit, parents: &[String]) -> Result<String> {
+fn recommit_tree(
+    repo_path: &Path,
+    tree_hash: &str,
+    original: &RawCommit,
+    parents: &[String],
+) -> Result<String> {
     let mut cmd = git_base(repo_path);
     cmd.arg("commit-tree").arg(tree_hash);
     for parent in parents {
@@ -1372,7 +2002,11 @@ fn recommit_tree(repo_path: &Path, tree_hash: &str, original: &RawCommit, parent
 }
 
 /// Creates a commit with `original`'s tree, message, author and dates on top of `parents`.
-fn recommit(repo_path: &Path, original: &RawCommit, parents: &[String]) -> Result<String> {
+fn recommit(
+    repo_path: &Path,
+    original: &RawCommit,
+    parents: &[String],
+) -> Result<String> {
     recommit_tree(repo_path, &original.tree, original, parents)
 }
 
@@ -1401,7 +2035,11 @@ fn finalize_history_rewrite(
         compacted_by: Some(machine.to_string()),
         kept_since: old_marker.kept_since,
     };
-    fs::write(repo_path.join(HISTORY_FILE), serde_json::to_string_pretty(&marker)?)?;
+    crate::files::write_file_atomically(
+        &repo_path.join(HISTORY_FILE),
+        serde_json::to_string_pretty(&marker)?.as_bytes(),
+        crate::files::FileAccess::KeepExisting,
+    )?;
     let msg = if machine.trim().is_empty() {
         subject.to_string()
     } else {
@@ -1442,7 +2080,11 @@ pub fn compact_history(
     let base = run_git_checked(first_parent, "log --first-parent")?
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .find(|(_, time)| time.trim().parse::<i64>().is_ok_and(|t| t < cutoff.timestamp()))
+        .find(|(_, time)| {
+            time.trim()
+                .parse::<i64>()
+                .is_ok_and(|t| t < cutoff.timestamp())
+        })
         .map(|(hash, _)| hash.to_string());
     let Some(base) = base else {
         return Ok(None);
@@ -1467,20 +2109,29 @@ pub fn compact_history(
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
     let mut bundle_cmd = git_base(repo_path);
-    bundle_cmd.args(["bundle", "create", "-q"]).arg(&bundle).arg("HEAD");
+    bundle_cmd
+        .args(["bundle", "create", "-q"])
+        .arg(&bundle)
+        .arg("HEAD");
     run_git_checked(bundle_cmd, "bundle create")?;
     if fs::metadata(&bundle).map(|m| m.len()).unwrap_or(0) == 0 {
-        bail!("The safety copy of the history could not be written; nothing was changed.");
+        bail!(
+            "The safety copy of the history could not be written; nothing was changed."
+        );
     }
 
-    let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut remap: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut tip: Option<String> = None;
     for commit in pinned {
         let new = recommit(repo_path, commit, tip.as_slice())?;
         remap.insert(commit.hash.clone(), new.clone());
         tip = Some(new);
     }
-    let base_commit = old.iter().find(|c| c.hash == base).context("base snapshot vanished")?;
+    let base_commit = old
+        .iter()
+        .find(|c| c.hash == base)
+        .context("base snapshot vanished")?;
     let new_base = recommit(repo_path, base_commit, tip.as_slice())?;
     remap.insert(base.clone(), new_base.clone());
 
@@ -1488,7 +2139,10 @@ pub fn compact_history(
         let mut parents: Vec<String> = Vec::new();
         for parent in &commit.parents {
             // A parent that was folded away is now represented by the new starting snapshot.
-            let mapped = remap.get(parent).cloned().unwrap_or_else(|| new_base.clone());
+            let mapped = remap
+                .get(parent)
+                .cloned()
+                .unwrap_or_else(|| new_base.clone());
             if !parents.contains(&mapped) {
                 parents.push(mapped);
             }
@@ -1496,7 +2150,10 @@ pub fn compact_history(
         let new = recommit(repo_path, commit, &parents)?;
         remap.insert(commit.hash.clone(), new);
     }
-    let new_head = remap.get(&head).cloned().context("new history has no tip")?;
+    let new_head = remap
+        .get(&head)
+        .cloned()
+        .context("new history has no tip")?;
 
     let generation = history_generation(repo_path, &head) + 1;
     let mut move_branch = git_base(repo_path);
@@ -1508,7 +2165,11 @@ pub fn compact_history(
         compacted_by: Some(machine.to_string()),
         kept_since: Some(cutoff),
     };
-    fs::write(repo_path.join(HISTORY_FILE), serde_json::to_string_pretty(&marker)?)?;
+    crate::files::write_file_atomically(
+        &repo_path.join(HISTORY_FILE),
+        serde_json::to_string_pretty(&marker)?.as_bytes(),
+        crate::files::FileAccess::KeepExisting,
+    )?;
     commit_all_if_changed(
         repo_path,
         &format!(
@@ -1538,14 +2199,20 @@ pub enum HistoryScope {
     /// An entire game folder (`<provider>/<slug>` or `<slug>`), including all profiles and roots.
     Subtree(PathBuf),
     /// A single profile of a game (`""` = main profile, excluding `@sgm_profiles/`).
-    Profile { game_dir: PathBuf, profile_id: String },
+    Profile {
+        game_dir: PathBuf,
+        profile_id: String,
+    },
 }
 
 impl HistoryScope {
     fn ls_tree_prefix(&self) -> String {
         match self {
             HistoryScope::Subtree(dir) => normalize_rel_path(dir),
-            HistoryScope::Profile { game_dir, profile_id } => {
+            HistoryScope::Profile {
+                game_dir,
+                profile_id,
+            } => {
                 let g = normalize_rel_path(game_dir);
                 if profile_id.is_empty() {
                     g
@@ -1561,9 +2228,13 @@ impl HistoryScope {
         match self {
             HistoryScope::Subtree(dir) => {
                 let norm = normalize_rel_path(dir);
-                !norm.is_empty() && (path == norm || path.starts_with(&format!("{norm}/")))
+                !norm.is_empty()
+                    && (path == norm || path.starts_with(&format!("{norm}/")))
             }
-            HistoryScope::Profile { game_dir, profile_id } => {
+            HistoryScope::Profile {
+                game_dir,
+                profile_id,
+            } => {
                 let g = normalize_rel_path(game_dir);
                 if g.is_empty() {
                     return false;
@@ -1605,7 +2276,11 @@ fn raw_path_bytes(record: &[u8]) -> &[u8] {
 /// Lists `(path, raw ls-tree record)` for entries at `rev` inside `scope`.
 /// Passes only the positive prefix to `git ls-tree` (since `:(exclude)` is unsupported there)
 /// and filters `@sgm_profiles/` in Rust.
-fn ls_tree_scope(repo_path: &Path, rev: &str, scope: &HistoryScope) -> Result<Vec<TreeRecord>> {
+fn ls_tree_scope(
+    repo_path: &Path,
+    rev: &str,
+    scope: &HistoryScope,
+) -> Result<Vec<TreeRecord>> {
     let prefix = scope.ls_tree_prefix();
     if prefix.is_empty() {
         return Ok(Vec::new());
@@ -1683,15 +2358,24 @@ fn build_tree_with_scope_replaced(
             .stderr(Stdio::piped())
             .spawn()
             .context("Failed to run git update-index")?;
-        let mut stdin = child.stdin.take().context("git update-index has no stdin")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("git update-index has no stdin")?;
         let writer = std::thread::spawn(move || stdin.write_all(&input));
         let out = child.wait_with_output()?;
-        let write_res = writer.join().map_err(|_| anyhow::anyhow!("update-index writer panicked"))?;
+        let write_res = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("update-index writer panicked"))?;
         write_res.context("Failed to write index entries to git update-index")?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
-            bail!("git update-index failed: {} {}", stderr.trim(), stdout.trim());
+            bail!(
+                "git update-index failed: {} {}",
+                stderr.trim(),
+                stdout.trim()
+            );
         }
     }
 
@@ -1701,7 +2385,10 @@ fn build_tree_with_scope_replaced(
     Ok(run_git_checked(write_cmd, "write-tree")?.trim().to_string())
 }
 
-fn remap_parents(parents: &[String], parent_remap: &HashMap<String, String>) -> Vec<String> {
+fn remap_parents(
+    parents: &[String],
+    parent_remap: &HashMap<String, String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for p in parents {
         if let Some(mapped) = parent_remap.get(p)
@@ -1713,44 +2400,86 @@ fn remap_parents(parents: &[String], parent_remap: &HashMap<String, String>) -> 
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_or_collapse_commit(
-    repo_path: &Path,
-    c: &RawCommit,
-    new_parents: &[String],
-    new_tree: String,
-    changed_in_rewrite: bool,
-    orig_tree_of: &HashMap<String, String>,
-    new_tree_of: &mut HashMap<String, String>,
-    emitted_remap: &mut HashMap<String, String>,
-    parent_remap: &mut HashMap<String, String>,
-    rewritten_commits: &mut usize,
-    dropped_commits: &mut usize,
-) -> Result<()> {
-    if c.parents.is_empty() && new_tree == EMPTY_TREE {
-        *dropped_commits += 1;
-        return Ok(());
-    }
-    if new_parents.len() == 1
-        && new_tree_of.get(&new_parents[0]).map(String::as_str) == Some(new_tree.as_str())
-    {
-        let orig_p1_diff = c
-            .parents
-            .first()
-            .and_then(|p| orig_tree_of.get(p))
-            .is_some_and(|t| t != &c.tree);
-        if changed_in_rewrite || orig_p1_diff {
-            parent_remap.insert(c.hash.clone(), new_parents[0].clone());
-            *dropped_commits += 1;
-            return Ok(());
+struct RewriteTracker {
+    orig_tree_of: HashMap<String, String>,
+    new_tree_of: HashMap<String, String>,
+    emitted_remap: HashMap<String, String>,
+    parent_remap: HashMap<String, String>,
+    rewritten_commits: usize,
+    dropped_commits: usize,
+}
+
+impl RewriteTracker {
+    fn new() -> Self {
+        Self {
+            orig_tree_of: HashMap::new(),
+            new_tree_of: HashMap::new(),
+            emitted_remap: HashMap::new(),
+            parent_remap: HashMap::new(),
+            rewritten_commits: 0,
+            dropped_commits: 0,
         }
     }
-    let emitted = recommit_tree(repo_path, &new_tree, c, new_parents)?;
-    new_tree_of.insert(emitted.clone(), new_tree);
-    emitted_remap.insert(c.hash.clone(), emitted.clone());
-    parent_remap.insert(c.hash.clone(), emitted);
-    *rewritten_commits += 1;
-    Ok(())
+
+    fn record_original(&mut self, commit: &RawCommit) {
+        self.orig_tree_of
+            .insert(commit.hash.clone(), commit.tree.clone());
+    }
+
+    fn keep_unchanged(&mut self, commit: &RawCommit) {
+        self.new_tree_of
+            .insert(commit.hash.clone(), commit.tree.clone());
+        self.emitted_remap
+            .insert(commit.hash.clone(), commit.hash.clone());
+        self.parent_remap
+            .insert(commit.hash.clone(), commit.hash.clone());
+    }
+
+    fn emit_or_collapse(
+        &mut self,
+        repo_path: &Path,
+        c: &RawCommit,
+        new_parents: &[String],
+        new_tree: String,
+        changed_in_rewrite: bool,
+    ) -> Result<()> {
+        if c.parents.is_empty() && new_tree == EMPTY_TREE {
+            self.dropped_commits += 1;
+            return Ok(());
+        }
+        if new_parents.len() == 1
+            && self.new_tree_of.get(&new_parents[0]).map(String::as_str)
+                == Some(new_tree.as_str())
+        {
+            let orig_p1_diff = c
+                .parents
+                .first()
+                .and_then(|p| self.orig_tree_of.get(p))
+                .is_some_and(|t| t != &c.tree);
+            if changed_in_rewrite || orig_p1_diff {
+                self.parent_remap
+                    .insert(c.hash.clone(), new_parents[0].clone());
+                self.dropped_commits += 1;
+                return Ok(());
+            }
+        }
+        let emitted = recommit_tree(repo_path, &new_tree, c, new_parents)?;
+        self.new_tree_of.insert(emitted.clone(), new_tree);
+        self.emitted_remap.insert(c.hash.clone(), emitted.clone());
+        self.parent_remap.insert(c.hash.clone(), emitted);
+        self.rewritten_commits += 1;
+        Ok(())
+    }
+
+    fn into_report(self, generation: u64) -> HistoryRewriteReport {
+        HistoryRewriteReport {
+            rewritten_commits: self.rewritten_commits,
+            dropped_commits: self.dropped_commits,
+            generation,
+            emitted_remap: self.emitted_remap,
+            parent_remap: self.parent_remap,
+        }
+    }
 }
 
 fn resolve_rewritten_head(
@@ -1782,13 +2511,16 @@ pub fn delete_snapshot_from_history(
     let head = head_commit(repo_path).context("Repository has no snapshots yet.")?;
     reset_working_tree(repo_path)?;
 
-    let target_hash = rev_parse(repo_path, target_rev)
-        .with_context(|| format!("Snapshot {target_rev} does not exist in this repository."))?;
+    let target_hash = rev_parse(repo_path, target_rev).with_context(|| {
+        format!("Snapshot {target_rev} does not exist in this repository.")
+    })?;
     let commits = read_commits(repo_path, &["HEAD"])?;
     let target_commit = commits
         .iter()
         .find(|c| c.hash == target_hash)
-        .with_context(|| format!("Snapshot {target_rev} is not on the active branch."))?;
+        .with_context(|| {
+            format!("Snapshot {target_rev} is not on the active branch.")
+        })?;
 
     let target_entries = ls_tree_scope(repo_path, &target_hash, scope)?;
     let before_entries = match target_commit.parents.first() {
@@ -1805,24 +2537,21 @@ pub fn delete_snapshot_from_history(
 
     let mut affected: HashSet<String> = HashSet::new();
     let mut scope_cache: HashMap<String, Vec<TreeRecord>> = HashMap::new();
-    let mut orig_tree_of: HashMap<String, String> = HashMap::new();
-    let mut new_tree_of: HashMap<String, String> = HashMap::new();
-    let mut emitted_remap: HashMap<String, String> = HashMap::new();
-    let mut parent_remap: HashMap<String, String> = HashMap::new();
-    let mut rewritten_commits = 0usize;
-    let mut dropped_commits = 0usize;
+    let mut tracker = RewriteTracker::new();
 
     for c in &commits {
-        orig_tree_of.insert(c.hash.clone(), c.tree.clone());
+        tracker.record_original(c);
         let is_affected = if c.hash == target_hash {
             scope_cache.insert(c.hash.clone(), target_entries.clone());
             true
         } else if c.parents.iter().any(|p| affected.contains(p)) {
-            let c_entries = cached_scope_entries(repo_path, &c.hash, scope, &mut scope_cache)?;
+            let c_entries =
+                cached_scope_entries(repo_path, &c.hash, scope, &mut scope_cache)?;
             let mut any_eq_affected = false;
             let mut all_eq_are_affected = true;
             for p in &c.parents {
-                let p_entries = cached_scope_entries(repo_path, p, scope, &mut scope_cache)?;
+                let p_entries =
+                    cached_scope_entries(repo_path, p, scope, &mut scope_cache)?;
                 if p_entries == c_entries {
                     if affected.contains(p) {
                         any_eq_affected = true;
@@ -1840,16 +2569,15 @@ pub fn delete_snapshot_from_history(
             affected.insert(c.hash.clone());
         }
 
-        let new_parents = remap_parents(&c.parents, &parent_remap);
+        let new_parents = remap_parents(&c.parents, &tracker.parent_remap);
         if !is_affected && new_parents == c.parents {
-            new_tree_of.insert(c.hash.clone(), c.tree.clone());
-            emitted_remap.insert(c.hash.clone(), c.hash.clone());
-            parent_remap.insert(c.hash.clone(), c.hash.clone());
+            tracker.keep_unchanged(c);
             continue;
         }
 
         let new_tree = if is_affected {
-            let c_entries = cached_scope_entries(repo_path, &c.hash, scope, &mut scope_cache)?;
+            let c_entries =
+                cached_scope_entries(repo_path, &c.hash, scope, &mut scope_cache)?;
             build_tree_with_scope_replaced(
                 repo_path,
                 &tmp_index,
@@ -1862,36 +2590,17 @@ pub fn delete_snapshot_from_history(
             c.tree.clone()
         };
 
-        emit_or_collapse_commit(
-            repo_path,
-            c,
-            &new_parents,
-            new_tree,
-            is_affected,
-            &orig_tree_of,
-            &mut new_tree_of,
-            &mut emitted_remap,
-            &mut parent_remap,
-            &mut rewritten_commits,
-            &mut dropped_commits,
-        )?;
+        tracker.emit_or_collapse(repo_path, c, &new_parents, new_tree, is_affected)?;
     }
 
-    let new_head = resolve_rewritten_head(repo_path, &commits, &head, &parent_remap)?;
+    let new_head =
+        resolve_rewritten_head(repo_path, &commits, &head, &tracker.parent_remap)?;
     let short = &target_hash[..target_hash.len().min(7)];
-    let subject = format!(
-        "Delete snapshot {short} for {}",
-        scope.ls_tree_prefix()
-    );
-    let generation = finalize_history_rewrite(repo_path, &head, &new_head, machine, &subject)?;
+    let subject = format!("Delete snapshot {short} for {}", scope.ls_tree_prefix());
+    let generation =
+        finalize_history_rewrite(repo_path, &head, &new_head, machine, &subject)?;
 
-    Ok(HistoryRewriteReport {
-        rewritten_commits,
-        dropped_commits,
-        generation,
-        emitted_remap,
-        parent_remap,
-    })
+    Ok(tracker.into_report(generation))
 }
 
 /// Permanently strips every commit entry matching `scope` across the entire git history.
@@ -1913,7 +2622,10 @@ pub fn purge_path_from_history(
     }
     let mut check_cmd = git_base(repo_path);
     check_cmd.args(["log", "-n", "1", "--format=%H", "HEAD", "--", &prefix]);
-    if run_git_checked(check_cmd, "log check scope")?.trim().is_empty() {
+    if run_git_checked(check_cmd, "log check scope")?
+        .trim()
+        .is_empty()
+    {
         return Ok(None);
     }
 
@@ -1922,22 +2634,15 @@ pub fn purge_path_from_history(
     let tmp_index = tmp_dir.path().join("index");
     let zero_oid = "0".repeat(head.len().max(40));
 
-    let mut orig_tree_of: HashMap<String, String> = HashMap::new();
-    let mut new_tree_of: HashMap<String, String> = HashMap::new();
-    let mut emitted_remap: HashMap<String, String> = HashMap::new();
-    let mut parent_remap: HashMap<String, String> = HashMap::new();
-    let mut rewritten_commits = 0usize;
-    let mut dropped_commits = 0usize;
+    let mut tracker = RewriteTracker::new();
 
     for c in &commits {
-        orig_tree_of.insert(c.hash.clone(), c.tree.clone());
+        tracker.record_original(c);
         let c_entries = ls_tree_scope(repo_path, &c.hash, scope)?;
-        let new_parents = remap_parents(&c.parents, &parent_remap);
+        let new_parents = remap_parents(&c.parents, &tracker.parent_remap);
 
         if c_entries.is_empty() && new_parents == c.parents {
-            new_tree_of.insert(c.hash.clone(), c.tree.clone());
-            emitted_remap.insert(c.hash.clone(), c.hash.clone());
-            parent_remap.insert(c.hash.clone(), c.hash.clone());
+            tracker.keep_unchanged(c);
             continue;
         }
 
@@ -1954,34 +2659,24 @@ pub fn purge_path_from_history(
             )?
         };
 
-        emit_or_collapse_commit(
+        tracker.emit_or_collapse(
             repo_path,
             c,
             &new_parents,
             new_tree,
             !c_entries.is_empty(),
-            &orig_tree_of,
-            &mut new_tree_of,
-            &mut emitted_remap,
-            &mut parent_remap,
-            &mut rewritten_commits,
-            &mut dropped_commits,
         )?;
     }
 
-    if rewritten_commits == 0 && dropped_commits == 0 {
+    if tracker.rewritten_commits == 0 && tracker.dropped_commits == 0 {
         return Ok(None);
     }
 
-    let new_head = resolve_rewritten_head(repo_path, &commits, &head, &parent_remap)?;
+    let new_head =
+        resolve_rewritten_head(repo_path, &commits, &head, &tracker.parent_remap)?;
     let subject = format!("Purge {} from save history", prefix);
-    let generation = finalize_history_rewrite(repo_path, &head, &new_head, machine, &subject)?;
+    let generation =
+        finalize_history_rewrite(repo_path, &head, &new_head, machine, &subject)?;
 
-    Ok(Some(HistoryRewriteReport {
-        rewritten_commits,
-        dropped_commits,
-        generation,
-        emitted_remap,
-        parent_remap,
-    }))
+    Ok(Some(tracker.into_report(generation)))
 }

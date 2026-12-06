@@ -5,19 +5,20 @@ use save_game_manager::auth::{
     remote_url_for_auth,
 };
 use save_game_manager::chunker::{is_manifest_file_name, sha256_file};
-use save_game_manager::models::{GameId, RemoteMode, RepoLayout, Secret};
 use save_game_manager::config::{default_config, load_config, save_config};
 use save_game_manager::git_ops::{Revision, list_commits_for_path};
 use save_game_manager::models::{
-    AppConfig, AuthMethod, GameEntry, Platform, Provider, ProviderLibraryConfig, SyncRate,
-    SyncSelectionMode, ThemeMode,
+    AppConfig, AuthMethod, GameEntry, Platform, Provider, ProviderLibraryConfig,
+    SyncRate, SyncSelectionMode, ThemeMode,
 };
+use save_game_manager::models::{GameId, RemoteMode, RepoLayout, Secret};
 use save_game_manager::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, import_game_from_external_repo,
     import_online_save, inspect_repository, reinstate_full_structure,
 };
 use save_game_manager::providers::{
-    default_library_paths, find_multi_provider_groups, scan_provider_libraries, slugify_game_name,
+    default_library_paths, find_multi_provider_groups, scan_provider_libraries,
+    slugify_game_name,
 };
 use save_game_manager::sync_engine::{
     REPO_METADATA_FILE, games_due_on_startup, games_due_periodic, label_for_commit,
@@ -136,21 +137,32 @@ fn test_sync_rate_defaults_and_scheduling() {
     assert_eq!(cfg.repo_name, "save_game_manager");
     assert!(cfg.separate_folder_per_provider);
 
-    let g_startup = make_game(Provider::Steam, "Hades", tmp.path().join("hades"), false);
-    let mut g_manual = make_game(Provider::Gog, "Witcher 3", tmp.path().join("w3"), false);
+    let g_startup =
+        make_game(Provider::Steam, "Hades", tmp.path().join("hades"), false);
+    let mut g_manual =
+        make_game(Provider::Gog, "Witcher 3", tmp.path().join("w3"), false);
     g_manual.sync_rate_override = Some(SyncRate::Manual);
 
-    let mut g_periodic_due =
-        make_game(Provider::EpicGames, "Control", tmp.path().join("ctrl"), false);
+    let mut g_periodic_due = make_game(
+        Provider::EpicGames,
+        "Control",
+        tmp.path().join("ctrl"),
+        false,
+    );
     g_periodic_due.sync_rate_override = Some(SyncRate::EveryMinutes(15));
     g_periodic_due.last_synced_at = Some(Utc::now() - Duration::minutes(20));
 
-    let mut g_periodic_fresh =
-        make_game(Provider::Steam, "Celeste", tmp.path().join("celeste"), false);
+    let mut g_periodic_fresh = make_game(
+        Provider::Steam,
+        "Celeste",
+        tmp.path().join("celeste"),
+        false,
+    );
     g_periodic_fresh.sync_rate_override = Some(SyncRate::EveryMinutes(15));
     g_periodic_fresh.last_synced_at = Some(Utc::now() - Duration::minutes(2));
 
-    let mut g_disabled = make_game(Provider::Steam, "Disabled", tmp.path().join("dis"), false);
+    let mut g_disabled =
+        make_game(Provider::Steam, "Disabled", tmp.path().join("dis"), false);
     g_disabled.enabled = false;
 
     assert_eq!(
@@ -190,16 +202,38 @@ fn test_cross_provider_save_sync() {
     let steam_saves = tmp.path().join("saves_steam");
     let epic_saves = tmp.path().join("saves_epic");
 
-    write_with_mtime(&epic_saves.join("slot1.sav"), b"epic-older-save", 1_700_000_100);
-    write_with_mtime(&steam_saves.join("slot1.sav"), b"steam-newer-save", 1_700_000_200);
-    write_with_mtime(&steam_saves.join("slot2.sav"), b"steam-slot2", 1_700_000_200);
+    write_with_mtime(
+        &epic_saves.join("slot1.sav"),
+        b"epic-older-save",
+        1_700_000_100,
+    );
+    write_with_mtime(
+        &steam_saves.join("slot1.sav"),
+        b"steam-newer-save",
+        1_700_000_200,
+    );
+    write_with_mtime(
+        &steam_saves.join("slot2.sav"),
+        b"steam-slot2",
+        1_700_000_200,
+    );
 
     cfg.games = vec![
         make_game(Provider::Steam, "Metro Exodus", steam_saves.clone(), true),
-        make_game(Provider::EpicGames, "Metro Exodus", epic_saves.clone(), true),
+        make_game(
+            Provider::EpicGames,
+            "Metro Exodus",
+            epic_saves.clone(),
+            true,
+        ),
     ];
 
-    let outcome = sync_game_in_config(&mut cfg, &GameId::new("steam:metro_exodus"), RemoteMode::LocalOnly).unwrap();
+    let outcome = sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:metro_exodus"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(outcome.synced_games, 2);
     assert!(outcome.committed_sha.is_some());
 
@@ -219,13 +253,26 @@ fn test_cross_provider_save_sync() {
         b"steam-newer-save"
     );
     assert_eq!(
-        fs::read(cfg.local_repo_path.join("epic_games/metro_exodus/slot1.sav")).unwrap(),
+        fs::read(
+            cfg.local_repo_path
+                .join("epic_games/metro_exodus/slot1.sav")
+        )
+        .unwrap(),
         b"steam-newer-save"
     );
 
     // Now simulate saving newer progress on Epic Games and syncing from Epic.
-    write_with_mtime(&epic_saves.join("slot1.sav"), b"epic-newest-save", 1_700_000_500);
-    sync_game_in_config(&mut cfg, &GameId::new("epic_games:metro_exodus"), RemoteMode::LocalOnly).unwrap();
+    write_with_mtime(
+        &epic_saves.join("slot1.sav"),
+        b"epic-newest-save",
+        1_700_000_500,
+    );
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("epic_games:metro_exodus"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     assert_eq!(
         fs::read(steam_saves.join("slot1.sav")).unwrap(),
@@ -255,11 +302,21 @@ fn test_large_file_warning_split_and_reassembly() {
     fs::write(&big_file, &payload).unwrap();
     let original_sha = sha256_file(&big_file).unwrap();
 
-    cfg.games = vec![make_game(Provider::Gog, "Huge RPG", save_dir.clone(), false)];
+    cfg.games = vec![make_game(
+        Provider::Gog,
+        "Huge RPG",
+        save_dir.clone(),
+        false,
+    )];
 
     // 1. Test warning when split_large_saves is disabled.
     cfg.split_large_saves = false;
-    let warn_only = sync_game_in_config(&mut cfg, &GameId::new("gog:huge_rpg"), RemoteMode::LocalOnly).unwrap();
+    let warn_only = sync_game_in_config(
+        &mut cfg,
+        &GameId::new("gog:huge_rpg"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(warn_only.warnings.len(), 1);
     assert!(!warn_only.warnings[0].split_applied);
     assert!(
@@ -270,7 +327,12 @@ fn test_large_file_warning_split_and_reassembly() {
 
     // 2. Test splitting when split_large_saves is enabled.
     cfg.split_large_saves = true;
-    let split_outcome = sync_game_in_config(&mut cfg, &GameId::new("gog:huge_rpg"), RemoteMode::LocalOnly).unwrap();
+    let split_outcome = sync_game_in_config(
+        &mut cfg,
+        &GameId::new("gog:huge_rpg"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(split_outcome.warnings.len(), 1);
     assert!(split_outcome.warnings[0].split_applied);
 
@@ -296,10 +358,21 @@ fn test_large_file_warning_split_and_reassembly() {
     let split_commit = commits_after_split[0].commit_hash.clone();
 
     fs::write(&big_file, b"corrupted-tiny-save").unwrap();
-    sync_game_in_config(&mut cfg, &GameId::new("gog:huge_rpg"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("gog:huge_rpg"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_ne!(sha256_file(&big_file).unwrap(), original_sha);
 
-    rollback_game_to_commit(&mut cfg, &GameId::new("gog:huge_rpg"), &Revision::new(&split_commit), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("gog:huge_rpg"),
+        &Revision::new(&split_commit),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(sha256_file(&big_file).unwrap(), original_sha);
     assert_eq!(fs::read(&big_file).unwrap().len(), payload.len());
 }
@@ -416,7 +489,12 @@ fn test_platform_provider_defaults_and_library_discovery() {
         .find(|g| g.provider == Provider::EpicGames)
         .unwrap();
     // Case-insensitive: macOS finds the folder under whichever spelling it tries first.
-    let epic_folder = epic_entry.save_dir.file_name().unwrap().to_string_lossy().to_lowercase();
+    let epic_folder = epic_entry
+        .save_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase();
     assert_eq!(epic_folder, "saves");
 
     let groups = find_multi_provider_groups(&discovered);
@@ -448,7 +526,12 @@ fn test_entire_folder_vs_selected_files_sync_and_rollback() {
     cfg.games = vec![game];
 
     // Sync v1 with only selected files.
-    sync_game_in_config(&mut cfg, &GameId::new("steam:indie_quest"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:indie_quest"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     let repo_dir = cfg.local_repo_path.join("steam/indie_quest");
     assert!(repo_dir.join("slot1.sav").is_file());
@@ -457,15 +540,27 @@ fn test_entire_folder_vs_selected_files_sync_and_rollback() {
     assert!(!repo_dir.join("logs/debug.log").exists());
 
     let v1_commits =
-        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/indie_quest")).unwrap();
+        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/indie_quest"))
+            .unwrap();
     let v1_hash = v1_commits[0].commit_hash.clone();
 
     // Modify both selected and unselected files, sync v2, then rollback to v1.
     fs::write(save_dir.join("slot1.sav"), b"v2-slot1").unwrap();
     fs::write(save_dir.join("logs/debug.log"), b"keep-local-log").unwrap();
-    sync_game_in_config(&mut cfg, &GameId::new("steam:indie_quest"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:indie_quest"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
-    rollback_game_to_commit(&mut cfg, &GameId::new("steam:indie_quest"), &Revision::new(&v1_hash), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("steam:indie_quest"),
+        &Revision::new(&v1_hash),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(fs::read(save_dir.join("slot1.sav")).unwrap(), b"v1-slot1");
     assert_eq!(
         fs::read(save_dir.join("logs/debug.log")).unwrap(),
@@ -474,7 +569,12 @@ fn test_entire_folder_vs_selected_files_sync_and_rollback() {
 
     // Switch to EntireFolder and verify unselected files are now synced too.
     cfg.games[0].sync_selection = SyncSelectionMode::EntireFolder;
-    sync_game_in_config(&mut cfg, &GameId::new("steam:indie_quest"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:indie_quest"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(repo_dir.join("profile.sav").is_file());
     assert!(repo_dir.join("logs/debug.log").is_file());
 }
@@ -527,33 +627,63 @@ fn test_git_commit_history_and_rollback_workflow() {
     fs::write(save_dir.join("state.sav"), b"level_1").unwrap();
     fs::write(save_dir.join("extra.sav"), b"bonus_items").unwrap();
 
-    cfg.games = vec![make_game(Provider::Steam, "Action Hero", save_dir.clone(), false)];
-    sync_game_in_config(&mut cfg, &GameId::new("steam:action_hero"), RemoteMode::LocalOnly).unwrap();
+    cfg.games = vec![make_game(
+        Provider::Steam,
+        "Action Hero",
+        save_dir.clone(),
+        false,
+    )];
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:action_hero"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     // Update save to v2: modify state.sav, remove extra.sav, add boss.sav.
     fs::write(save_dir.join("state.sav"), b"level_2").unwrap();
     fs::remove_file(save_dir.join("extra.sav")).unwrap();
     fs::write(save_dir.join("boss.sav"), b"boss_checkpoint").unwrap();
-    sync_game_in_config(&mut cfg, &GameId::new("steam:action_hero"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:action_hero"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     let commits =
-        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/action_hero")).unwrap();
+        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/action_hero"))
+            .unwrap();
     assert_eq!(commits.len(), 2);
     assert!(!commits[0].changed_files.is_empty());
 
     // commits[0] is newest (v2), commits[1] is v1.
     let v1_commit = commits[1].commit_hash.clone();
-    let restored = rollback_game_to_commit(&mut cfg, &GameId::new("steam:action_hero"), &Revision::new(&v1_commit), RemoteMode::LocalOnly).unwrap();
+    let restored = rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("steam:action_hero"),
+        &Revision::new(&v1_commit),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(restored, 2);
 
     assert_eq!(fs::read(save_dir.join("state.sav")).unwrap(), b"level_1");
-    assert_eq!(fs::read(save_dir.join("extra.sav")).unwrap(), b"bonus_items");
+    assert_eq!(
+        fs::read(save_dir.join("extra.sav")).unwrap(),
+        b"bonus_items"
+    );
     assert!(!save_dir.join("boss.sav").exists());
 
     let commits_after =
-        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/action_hero")).unwrap();
+        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/action_hero"))
+            .unwrap();
     assert_eq!(commits_after.len(), 3);
-    assert!(commits_after[0].message.starts_with("Rollback steam/action_hero"));
+    assert!(
+        commits_after[0]
+            .message
+            .starts_with("Rollback steam/action_hero")
+    );
 }
 
 #[test]
@@ -587,21 +717,49 @@ fn test_cross_provider_rollback_and_legendary_discovery() {
 
     cfg.games = vec![
         make_game(Provider::Steam, "Metro Exodus", steam_saves.clone(), true),
-        make_game(Provider::EpicGames, "Metro Exodus", epic_saves.clone(), true),
+        make_game(
+            Provider::EpicGames,
+            "Metro Exodus",
+            epic_saves.clone(),
+            true,
+        ),
     ];
 
-    sync_game_in_config(&mut cfg, &GameId::new("steam:metro_exodus"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("steam:metro_exodus"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     let v1_commits =
-        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/metro_exodus")).unwrap();
+        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/metro_exodus"))
+            .unwrap();
     let v1_hash = v1_commits[0].commit_hash.clone();
 
     write_with_mtime(&epic_saves.join("save.dat"), b"v2-shared", 1_700_000_300);
-    sync_game_in_config(&mut cfg, &GameId::new("epic_games:metro_exodus"), RemoteMode::LocalOnly).unwrap();
-    assert_eq!(fs::read(steam_saves.join("save.dat")).unwrap(), b"v2-shared");
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("epic_games:metro_exodus"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(steam_saves.join("save.dat")).unwrap(),
+        b"v2-shared"
+    );
 
     // Rolling back Steam should also restore Epic's local save and repo folder.
-    rollback_game_to_commit(&mut cfg, &GameId::new("steam:metro_exodus"), &Revision::new(&v1_hash), RemoteMode::LocalOnly).unwrap();
-    assert_eq!(fs::read(steam_saves.join("save.dat")).unwrap(), b"v1-shared");
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("steam:metro_exodus"),
+        &Revision::new(&v1_hash),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(steam_saves.join("save.dat")).unwrap(),
+        b"v1-shared"
+    );
     assert_eq!(fs::read(epic_saves.join("save.dat")).unwrap(), b"v1-shared");
     assert_eq!(
         fs::read(cfg.local_repo_path.join("epic_games/metro_exodus/save.dat")).unwrap(),
@@ -641,10 +799,20 @@ fn test_save_state_labels_on_sync_and_commits() {
     fs::create_dir_all(&save_dir).unwrap();
     fs::write(save_dir.join("ER0000.sl2"), b"state-before-malenia").unwrap();
 
-    cfg.games = vec![make_game(Provider::Steam, "Elden Ring", save_dir.clone(), false)];
+    cfg.games = vec![make_game(
+        Provider::Steam,
+        "Elden Ring",
+        save_dir.clone(),
+        false,
+    )];
 
-    let first = sync_game_with_label(&mut cfg, &GameId::new("steam:elden_ring"), Some("Before Malenia"), RemoteMode::LocalOnly)
-        .unwrap();
+    let first = sync_game_with_label(
+        &mut cfg,
+        &GameId::new("steam:elden_ring"),
+        Some("Before Malenia"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     let c1 = first.committed_sha.expect("expected first commit hash");
     assert_eq!(
         cfg.games[0].active_save_label.as_deref(),
@@ -652,31 +820,55 @@ fn test_save_state_labels_on_sync_and_commits() {
     );
 
     fs::write(save_dir.join("ER0000.sl2"), b"state-ng-plus").unwrap();
-    let second = sync_game_with_label(&mut cfg, &GameId::new("steam:elden_ring"), Some("NG+ Start"), RemoteMode::LocalOnly)
-        .unwrap();
+    let second = sync_game_with_label(
+        &mut cfg,
+        &GameId::new("steam:elden_ring"),
+        Some("NG+ Start"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     let c2 = second.committed_sha.expect("expected second commit hash");
     assert_eq!(cfg.games[0].active_save_label.as_deref(), Some("NG+ Start"));
 
     let commits =
-        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/elden_ring")).unwrap();
+        list_commits_for_path(&cfg.local_repo_path, Path::new("steam/elden_ring"))
+            .unwrap();
     assert_eq!(commits.len(), 2);
     assert_eq!(commits[0].label.as_deref(), Some("NG+ Start"));
     assert_eq!(commits[1].label.as_deref(), Some("Before Malenia"));
 
     // Relabel the older commit explicitly and verify config + repo metadata manifest update.
-    set_save_state_label(&mut cfg, &GameId::new("steam:elden_ring"), &Revision::new(&c1), "Malenia Prep v2").unwrap();
+    set_save_state_label(
+        &mut cfg,
+        &GameId::new("steam:elden_ring"),
+        &Revision::new(&c1),
+        "Malenia Prep v2",
+    )
+    .unwrap();
     assert_eq!(
-        label_for_commit(&cfg, &GameId::new("steam:elden_ring"), &Revision::new(&c1), None).as_deref(),
+        label_for_commit(
+            &cfg,
+            &GameId::new("steam:elden_ring"),
+            &Revision::new(&c1),
+            None
+        )
+        .as_deref(),
         Some("Malenia Prep v2")
     );
     assert_eq!(
-        label_for_commit(&cfg, &GameId::new("steam:elden_ring"), &Revision::new(&c2), None).as_deref(),
+        label_for_commit(
+            &cfg,
+            &GameId::new("steam:elden_ring"),
+            &Revision::new(&c2),
+            None
+        )
+        .as_deref(),
         Some("NG+ Start")
     );
 
     assert!(cfg.local_repo_path.join(REPO_METADATA_FILE).is_file());
-    let manifest =
-        read_repo_metadata_manifest(&cfg.local_repo_path).expect("metadata manifest present");
+    let manifest = read_repo_metadata_manifest(&cfg.local_repo_path)
+        .expect("metadata manifest present");
     assert_eq!(manifest.games.len(), 1);
     assert_eq!(manifest.games[0].name, "Elden Ring");
     assert!(
@@ -705,10 +897,20 @@ fn test_reinstate_full_structure_after_system_reset() {
         make_game(Provider::EpicGames, "Control", control_saves, false),
     ];
 
-    sync_game_with_label(&mut user_a, &GameId::new("steam:cyberpunk_2077"), Some("Act 2 Nomad"), RemoteMode::LocalOnly)
-        .unwrap();
-    sync_game_with_label(&mut user_a, &GameId::new("epic_games:control"), Some("Oldest House 100%"), RemoteMode::LocalOnly)
-        .unwrap();
+    sync_game_with_label(
+        &mut user_a,
+        &GameId::new("steam:cyberpunk_2077"),
+        Some("Act 2 Nomad"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    sync_game_with_label(
+        &mut user_a,
+        &GameId::new("epic_games:control"),
+        Some("Oldest House 100%"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     // Simulate a clean OS reinstall / system reset with empty config and fresh local repo path.
     let mut reset_cfg = default_config();
@@ -750,16 +952,32 @@ fn test_import_from_shared_external_repository() {
     friend_cfg.local_repo_path = tmp.path().join("friend_repo");
     let friend_hades = tmp.path().join("friend_hades");
     fs::create_dir_all(&friend_hades).unwrap();
-    friend_cfg.games = vec![make_game(Provider::Steam, "Hades", friend_hades.clone(), false)];
+    friend_cfg.games = vec![make_game(
+        Provider::Steam,
+        "Hades",
+        friend_hades.clone(),
+        false,
+    )];
 
     fs::write(friend_hades.join("Profile1.sav"), b"hades-early-run").unwrap();
-    let c1 = sync_game_with_label(&mut friend_cfg, &GameId::new("steam:hades"), Some("Tartarus Exit"), RemoteMode::LocalOnly)
-        .unwrap()
-        .committed_sha
-        .unwrap();
+    let c1 = sync_game_with_label(
+        &mut friend_cfg,
+        &GameId::new("steam:hades"),
+        Some("Tartarus Exit"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap()
+    .committed_sha
+    .unwrap();
 
     fs::write(friend_hades.join("Profile1.sav"), b"hades-final-escape").unwrap();
-    sync_game_with_label(&mut friend_cfg, &GameId::new("steam:hades"), Some("Redacted Clear"), RemoteMode::LocalOnly).unwrap();
+    sync_game_with_label(
+        &mut friend_cfg,
+        &GameId::new("steam:hades"),
+        Some("Redacted Clear"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
     // Current user inspects friend's repo and imports the earlier commit into Epic Games.
     let inspection = inspect_repository(&friend_cfg.local_repo_path).unwrap();
@@ -841,7 +1059,8 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
     );
 
     let commits =
-        list_commits_for_path(&cfg.local_repo_path, Path::new("gog/witcher_3")).unwrap();
+        list_commits_for_path(&cfg.local_repo_path, Path::new("gog/witcher_3"))
+            .unwrap();
     assert_eq!(commits.len(), 2);
     assert_eq!(commits[0].label.as_deref(), Some("Nexus 100% Save"));
     assert_eq!(commits[1].label.as_deref(), Some("Pre-import backup"));
@@ -851,7 +1070,11 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
     // 2. Import an unpacked online save folder containing a replacement save file.
     let downloaded_folder = tmp.path().join("downloaded_folder_save");
     fs::create_dir_all(&downloaded_folder).unwrap();
-    fs::write(downloaded_folder.join("manual_slot0.sav"), b"folder-override").unwrap();
+    fs::write(
+        downloaded_folder.join("manual_slot0.sav"),
+        b"folder-override",
+    )
+    .unwrap();
 
     import_online_save(
         &mut cfg,
@@ -872,7 +1095,13 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
     );
 
     // Verify rollback back to the automatic pre-import backup restores original state cleanly.
-    rollback_game_to_commit(&mut cfg, &GameId::new("gog:witcher_3"), &Revision::new(&pre_backup_commit), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("gog:witcher_3"),
+        &Revision::new(&pre_backup_commit),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(
         fs::read(target_dir.join("manual_slot0.sav")).unwrap(),
         b"my-original-progress"
@@ -897,9 +1126,9 @@ fn test_jizihub_theme_palettes() {
 
 #[test]
 fn test_save_file_viewer_and_editor_formats() {
-    use save_game_manager::save_editor::{EditBackup, 
-        SaveFileFormat, format_json_content, inspect_save_file, save_edited_file,
-        validate_save_content,
+    use save_game_manager::save_editor::{
+        EditBackup, SaveFileFormat, format_json_content, inspect_save_file,
+        save_edited_file, validate_save_content,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -916,8 +1145,18 @@ fn test_save_file_viewer_and_editor_formats() {
     assert!(validate_save_content(SaveFileFormat::Json, "{bad json").is_err());
 
     let updated_json = r#"{"level": 13, "hp": 120}"#;
-    let backup = save_edited_file(&json_path, SaveFileFormat::Json, updated_json, EditBackup::Create).unwrap();
-    assert!(backup.as_ref().is_some_and(|p| p.ends_with("profile.json.sgm.bak")));
+    let backup = save_edited_file(
+        &json_path,
+        SaveFileFormat::Json,
+        updated_json,
+        EditBackup::Create,
+    )
+    .unwrap();
+    assert!(
+        backup
+            .as_ref()
+            .is_some_and(|p| p.ends_with("profile.json.sgm.bak"))
+    );
     assert_eq!(
         fs::read_to_string(backup.unwrap()).unwrap(),
         r#"{"level":12,"hp":100}"#
@@ -933,7 +1172,9 @@ fn test_save_file_viewer_and_editor_formats() {
     save_edited_file(
         &ini_path,
         SaveFileFormat::StructuredText,
-        "[Player]\ndifficulty=Hard\n", EditBackup::Skip)
+        "[Player]\ndifficulty=Hard\n",
+        EditBackup::Skip,
+    )
     .unwrap();
     assert!(fs::read_to_string(&ini_path).unwrap().contains("Hard"));
 
@@ -947,7 +1188,15 @@ fn test_save_file_viewer_and_editor_formats() {
     assert!(loaded_bin.hex_preview.contains("SAVEHDR"));
     assert!(loaded_bin.extracted_strings.iter().any(|s| s == "SAVEHDR"));
     assert!(loaded_bin.extracted_strings.iter().any(|s| s == "HeroName"));
-    assert!(save_edited_file(&bin_path, SaveFileFormat::Binary, "overwrite", EditBackup::Skip).is_err());
+    assert!(
+        save_edited_file(
+            &bin_path,
+            SaveFileFormat::Binary,
+            "overwrite",
+            EditBackup::Skip
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -960,28 +1209,40 @@ fn test_system_autostart_configuration() {
     let icon = tmp.path().join("savevault.svg");
 
     let desktop = tmp.path().join("linux/savevault.desktop");
-    configure_autostart_at(Autostart::Enabled, Platform::Linux, &desktop, &exe, Some(&icon)).unwrap();
+    configure_autostart_at(
+        Autostart::Enabled,
+        Platform::Linux,
+        &desktop,
+        &exe,
+        Some(&icon),
+    )
+    .unwrap();
     let desktop_txt = fs::read_to_string(&desktop).unwrap();
     assert!(desktop_txt.contains("Name=SaveVault"));
     assert!(desktop_txt.contains("X-GNOME-Autostart-enabled=true"));
-    configure_autostart_at(Autostart::Disabled, Platform::Linux, &desktop, &exe, None).unwrap();
+    configure_autostart_at(Autostart::Disabled, Platform::Linux, &desktop, &exe, None)
+        .unwrap();
     assert!(!desktop.exists());
 
     let plist = tmp.path().join("macos/io.savevault.app.plist");
-    configure_autostart_at(Autostart::Enabled, Platform::MacOs, &plist, &exe, None).unwrap();
+    configure_autostart_at(Autostart::Enabled, Platform::MacOs, &plist, &exe, None)
+        .unwrap();
     let plist_txt = fs::read_to_string(&plist).unwrap();
     assert!(plist_txt.contains("io.savevault.app"));
     assert!(plist_txt.contains("<true/>"));
 
     let cmd = tmp.path().join("windows/SaveVault.cmd");
-    configure_autostart_at(Autostart::Enabled, Platform::Windows, &cmd, &exe, None).unwrap();
+    configure_autostart_at(Autostart::Enabled, Platform::Windows, &cmd, &exe, None)
+        .unwrap();
     let cmd_txt = fs::read_to_string(&cmd).unwrap();
     assert!(cmd_txt.contains("@echo off"));
 }
 
 #[test]
 fn test_logo_icon_generation() {
-    use save_game_manager::logo::{APP_NAME, SVG_LOGO, build_app_icon, build_app_icon_png};
+    use save_game_manager::logo::{
+        APP_NAME, SVG_LOGO, build_app_icon, build_app_icon_png,
+    };
 
     assert_eq!(APP_NAME, "SaveVault");
     assert!(SVG_LOGO.contains("<svg") && SVG_LOGO.contains("</svg>"));
@@ -1055,11 +1316,12 @@ fn test_steam_cross_library_userdata_and_proton_save_discovery() {
     )
     .unwrap();
 
-    let found = scan_provider_libraries(&[save_game_manager::models::ProviderLibraryConfig {
-        provider: Provider::Steam,
-        enabled: true,
-        library_paths: vec![main_steam.clone()],
-    }]);
+    let found =
+        scan_provider_libraries(&[save_game_manager::models::ProviderLibraryConfig {
+            provider: Provider::Steam,
+            enabled: true,
+            library_paths: vec![main_steam.clone()],
+        }]);
     let cross = found.iter().find(|g| g.name == "CrossLibCloud").unwrap();
     assert_eq!(cross.save_dir, expected_cloud);
 
@@ -1073,7 +1335,9 @@ fn test_steam_cross_library_userdata_and_proton_save_discovery() {
 
 #[test]
 fn test_remove_game_keep_or_delete_git_folder() {
-    use save_game_manager::sync_engine::{SnapshotFolder, remove_game_entry, sync_multiple_games};
+    use save_game_manager::sync_engine::{
+        SnapshotFolder, remove_game_entry, sync_multiple_games,
+    };
 
     let tmp = TempDir::new().unwrap();
     let mut cfg = make_test_config(tmp.path());
@@ -1097,14 +1361,26 @@ fn test_remove_game_keep_or_delete_git_folder() {
     assert!(cfg.local_repo_path.join("gog/game_b/slot_b.sav").exists());
 
     // 1. Remove Game A from list while keeping its folder in Git.
-    let keep_outcome = remove_game_entry(&mut cfg, &GameId::new("steam:game_a"), SnapshotFolder::Keep, RemoteMode::LocalOnly).unwrap();
+    let keep_outcome = remove_game_entry(
+        &mut cfg,
+        &GameId::new("steam:game_a"),
+        SnapshotFolder::Keep,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(!keep_outcome.removed_from_git);
     assert!(cfg.games.iter().all(|g| g.id != "steam:game_a"));
     assert!(cfg.local_repo_path.join("steam/game_a/slot_a.sav").exists());
     assert!(save_a.join("slot_a.sav").exists());
 
     // 2. Remove Game B from list AND delete its folder from Git.
-    let delete_outcome = remove_game_entry(&mut cfg, &GameId::new("gog:game_b"), SnapshotFolder::Delete, RemoteMode::LocalOnly).unwrap();
+    let delete_outcome = remove_game_entry(
+        &mut cfg,
+        &GameId::new("gog:game_b"),
+        SnapshotFolder::Delete,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert!(delete_outcome.removed_from_git);
     assert!(delete_outcome.committed_sha.is_some());
     assert!(cfg.games.iter().all(|g| g.id != "gog:game_b"));
@@ -1120,7 +1396,8 @@ fn test_remove_game_keep_or_delete_git_folder() {
 fn test_retroarch_platform_save_states_and_kbm_profiles() {
     use save_game_manager::models::{KbmAction, RetroArchHotkey};
     use save_game_manager::retroarch::{
-        apply_kbm_profile_to_retroarch, ensure_playlist_item, load_kbm_profiles_registry,
+        apply_kbm_profile_to_retroarch, ensure_playlist_item,
+        load_kbm_profiles_registry,
     };
 
     let tmp = TempDir::new().unwrap();
@@ -1133,11 +1410,13 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
 
     let black_iso = roms_ps2.join("Black (Europe) (En,Fr,De,Es,It).iso");
     fs::write(&black_iso, b"black-iso-data").unwrap();
-    let black_ps2 = ra_dir.join("saves/ParaLLEl PS2/Black (Europe) (En,Fr,De,Es,It).ps2");
+    let black_ps2 =
+        ra_dir.join("saves/ParaLLEl PS2/Black (Europe) (En,Fr,De,Es,It).ps2");
     let shared_mc = ra_dir.join("saves/ParaLLEl PS2/Mcd001.ps2");
     fs::write(&black_ps2, b"black-save-v1").unwrap();
     fs::write(&shared_mc, b"shared-memcard").unwrap();
-    let state0 = ra_dir.join("states/ParaLLEl PS2/Black (Europe) (En,Fr,De,Es,It).state");
+    let state0 =
+        ra_dir.join("states/ParaLLEl PS2/Black (Europe) (En,Fr,De,Es,It).state");
     fs::write(&state0, b"savestate-v1").unwrap();
 
     ensure_playlist_item(
@@ -1167,8 +1446,11 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
         meta.kbm_profile.mouse_sensitivity = 1750.0;
         meta.kbm_profile
             .set_binding(KbmAction::SprintL3, 0, "F".to_string());
-        meta.kbm_profile
-            .set_hotkey(RetroArchHotkey::FastForwardToggle, 0, "LCtrl+Space".to_string());
+        meta.kbm_profile.set_hotkey(
+            RetroArchHotkey::FastForwardToggle,
+            0,
+            "LCtrl+Space".to_string(),
+        );
     }
     let cfg_written = apply_kbm_profile_to_retroarch(&black).unwrap().unwrap();
     let cfg_txt = fs::read_to_string(&cfg_written).unwrap();
@@ -1180,7 +1462,12 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
     assert!(cfg_txt.contains("input_save_state = \"f2\""));
 
     // Opting in routes hotkeys (including combos) through virtual pad buttons 12..27.
-    black.retroarch.as_mut().unwrap().kbm_profile.capture_keyboard = true;
+    black
+        .retroarch
+        .as_mut()
+        .unwrap()
+        .kbm_profile
+        .capture_keyboard = true;
     apply_kbm_profile_to_retroarch(&black).unwrap().unwrap();
     let cfg_txt = fs::read_to_string(&cfg_written).unwrap();
     assert!(cfg_txt.contains("input_toggle_fast_forward_btn = \"13\""));
@@ -1191,9 +1478,13 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
     cfg.games.push(black);
     let cfg_path = tmp.path().join("save_game_manager/config.json");
     save_config(&cfg_path, &cfg).unwrap();
-    save_game_manager::retroarch::sync_kbm_registry_for_config(&cfg_path, &cfg).unwrap();
+    save_game_manager::retroarch::sync_kbm_registry_for_config(&cfg_path, &cfg)
+        .unwrap();
 
-    let reg = load_kbm_profiles_registry(&tmp.path().join("save_game_manager/retroarch_kbm_profiles.json"));
+    let reg = load_kbm_profiles_registry(
+        &tmp.path()
+            .join("save_game_manager/retroarch_kbm_profiles.json"),
+    );
     assert_eq!(reg.default_profile.mouse_sensitivity, 1400.0);
     assert_eq!(reg.games.len(), 1);
     assert_eq!(reg.games[0].profile.mouse_sensitivity, 1750.0);
@@ -1205,17 +1496,25 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
     );
 
     // Verify per-ROM save filtering & save states snapshot + rollback without clobbering Mcd001.ps2.
-    let v1 = sync_game_in_config(&mut cfg, &GameId::new("retroarch:black_europe"), RemoteMode::LocalOnly)
-        .unwrap()
-        .committed_sha
-        .unwrap();
+    let v1 = sync_game_in_config(
+        &mut cfg,
+        &GameId::new("retroarch:black_europe"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap()
+    .committed_sha
+    .unwrap();
     use save_game_manager::git_ops::ROOTS_DIR;
     assert!(
         cfg.local_repo_path
             .join("retroarch/black_europe/Black (Europe) (En,Fr,De,Es,It).ps2")
             .is_file()
     );
-    assert!(!cfg.local_repo_path.join("retroarch/black_europe/Mcd001.ps2").exists());
+    assert!(
+        !cfg.local_repo_path
+            .join("retroarch/black_europe/Mcd001.ps2")
+            .exists()
+    );
     assert!(
         cfg.local_repo_path
             .join("retroarch/black_europe")
@@ -1227,13 +1526,21 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
     fs::write(&black_ps2, b"black-save-v2").unwrap();
     fs::write(&shared_mc, b"other-game-memcard-edit").unwrap();
     fs::write(&state0, b"savestate-v2").unwrap();
-    sync_game_in_config(&mut cfg, &GameId::new("retroarch:black_europe"), RemoteMode::LocalOnly).unwrap();
+    sync_game_in_config(
+        &mut cfg,
+        &GameId::new("retroarch:black_europe"),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
 
-    rollback_game_to_commit(&mut cfg, &GameId::new("retroarch:black_europe"), &Revision::new(&v1), RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("retroarch:black_europe"),
+        &Revision::new(&v1),
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
     assert_eq!(fs::read(&black_ps2).unwrap(), b"black-save-v1");
     assert_eq!(fs::read(&state0).unwrap(), b"savestate-v1");
     assert_eq!(fs::read(&shared_mc).unwrap(), b"other-game-memcard-edit");
 }
-
-
-

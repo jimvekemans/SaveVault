@@ -45,7 +45,9 @@ impl VdfBlock {
         let mut found = Vec::new();
         for (k, v) in &self.entries {
             match v {
-                VdfValue::Text(text) if k.eq_ignore_ascii_case(key) => found.push(text.as_str()),
+                VdfValue::Text(text) if k.eq_ignore_ascii_case(key) => {
+                    found.push(text.as_str())
+                }
                 VdfValue::Text(_) => {}
                 VdfValue::Block(block) => found.extend(block.gather_texts(key)),
             }
@@ -81,7 +83,9 @@ fn parse_block(tokens: &[Token], position: &mut usize, depth: usize) -> VdfBlock
         match tokens.get(*position) {
             Some(Token::Word(value)) => {
                 *position += 1;
-                block.entries.push((key.clone(), VdfValue::Text(value.clone())));
+                block
+                    .entries
+                    .push((key.clone(), VdfValue::Text(value.clone())));
             }
             Some(Token::Open) => {
                 *position += 1;
@@ -123,7 +127,10 @@ fn tokenize(raw: &str) -> Vec<Token> {
         match c {
             c if c.is_whitespace() => {}
             '/' if chars.peek() == Some(&'/') => {
-                chars.by_ref().take_while(|&next| next != '\n').for_each(drop);
+                chars
+                    .by_ref()
+                    .take_while(|&next| next != '\n')
+                    .for_each(drop);
             }
             '{' => tokens.push(Token::Open),
             '}' => tokens.push(Token::Close),
@@ -153,7 +160,10 @@ fn read_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
 }
 
 /// An unquoted word: everything up to whitespace, a brace or a quote.
-fn read_bare(first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn read_bare(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> String {
     let mut word = String::from(first);
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() || matches!(c, '{' | '}' | '"') {
@@ -192,8 +202,13 @@ mod tests {
 
     #[test]
     fn windows_paths_keep_single_backslashes() {
-        let root = parse_vdf(r#""libraryfolders" { "0" { "path" "C:\\Program Files (x86)\\Steam" } }"#);
-        assert_eq!(root.gather_texts("path"), vec![r"C:\Program Files (x86)\Steam"]);
+        let root = parse_vdf(
+            r#""libraryfolders" { "0" { "path" "C:\\Program Files (x86)\\Steam" } }"#,
+        );
+        assert_eq!(
+            root.gather_texts("path"),
+            vec![r"C:\Program Files (x86)\Steam"]
+        );
     }
 
     #[test]
@@ -207,9 +222,16 @@ mod tests {
 
     #[test]
     fn very_deep_nesting_is_cut_off() {
-        let raw = format!("{}\"leaf\" \"x\"{}", "\"k\" {".repeat(10_000), "}".repeat(10_000));
+        let raw = format!(
+            "{}\"leaf\" \"x\"{}",
+            "\"k\" {".repeat(10_000),
+            "}".repeat(10_000)
+        );
         let root = parse_vdf(&raw);
-        assert!(root.gather_texts("leaf").is_empty(), "nesting beyond the limit is skipped");
+        assert!(
+            root.gather_texts("leaf").is_empty(),
+            "nesting beyond the limit is skipped"
+        );
         let shallow = format!("{}\"leaf\" \"x\"{}", "\"k\" {".repeat(5), "}".repeat(5));
         assert_eq!(parse_vdf(&shallow).gather_texts("leaf"), vec!["x"]);
     }

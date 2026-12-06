@@ -50,7 +50,8 @@ pub fn build_app_icon() -> IconData {
             } else {
                 // Inner circular vault dial centered at (32, 32)
                 let dist = ((fx - center).powi(2) + (fy - center).powi(2)).sqrt();
-                let on_crosshair = ((fx - center).abs() < 2.2 || (fy - center).abs() < 2.2)
+                let on_crosshair = ((fx - center).abs() < 2.2
+                    || (fy - center).abs() < 2.2)
                     && (12.0..=21.0).contains(&dist);
 
                 if dist <= 5.8 || (13.5..=17.5).contains(&dist) || on_crosshair {

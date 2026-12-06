@@ -1,8 +1,8 @@
 //! Multi-game KBM profile registry persistence (`retroarch_kbm_profiles.json`).
 
-use crate::models::GameId;
 use crate::config::write_private_atomic;
 use crate::kbm::keys::KbmProfile;
+use crate::models::GameId;
 use crate::models::{AppConfig, Provider};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

@@ -81,7 +81,8 @@ impl PatternSet {
                         .ok()
                         .map(|g| g.compile_matcher())
                 };
-                if let (Some(a), Some(b)) = (build(&norm), build(&format!("{norm}/**"))) {
+                if let (Some(a), Some(b)) = (build(&norm), build(&format!("{norm}/**")))
+                {
                     rules.push(Rule::Glob(a, b));
                 }
             } else {
@@ -144,7 +145,8 @@ impl PathFilter {
 /// Matches a single path component against a single-component glob, case-insensitively.
 pub fn component_matches(pattern: &str, name: &str) -> bool {
     if !has_glob_chars(pattern) {
-        return pattern.eq_ignore_ascii_case(name) || pattern.to_lowercase() == name.to_lowercase();
+        return pattern.eq_ignore_ascii_case(name)
+            || pattern.to_lowercase() == name.to_lowercase();
     }
     GlobBuilder::new(pattern)
         .case_insensitive(true)
@@ -179,7 +181,10 @@ mod tests {
 
     #[test]
     fn database_placeholders_become_wildcards() {
-        assert_eq!(normalize_pattern("[store name]/lastsave.txt"), "*/lastsave.txt");
+        assert_eq!(
+            normalize_pattern("[store name]/lastsave.txt"),
+            "*/lastsave.txt"
+        );
         assert_eq!(normalize_pattern("\\saves\\"), "saves");
         let set = PatternSet::new(&["save[x].txt"]);
         assert!(set.matches("save3.txt"));

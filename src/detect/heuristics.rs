@@ -100,9 +100,25 @@ fn is_transient_name(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     matches!(
         l.as_str(),
-        "cache" | "caches" | "logs" | "log" | "shadercache" | "shader_cache" | "d3dscache"
-            | "crashreports" | "crashes" | "crash" | "dumps" | "gpucache" | "code cache"
-            | "webcache" | "telemetry" | "analytics" | "screenshots" | "temp" | "tmp"
+        "cache"
+            | "caches"
+            | "logs"
+            | "log"
+            | "shadercache"
+            | "shader_cache"
+            | "d3dscache"
+            | "crashreports"
+            | "crashes"
+            | "crash"
+            | "dumps"
+            | "gpucache"
+            | "code cache"
+            | "webcache"
+            | "telemetry"
+            | "analytics"
+            | "screenshots"
+            | "temp"
+            | "tmp"
     ) || l.ends_with(".log")
         || l.ends_with(".dmp")
         || l.ends_with(".tmp")
@@ -116,9 +132,33 @@ fn is_transient_name(name: &str) -> bool {
 fn is_save_like_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "sav" | "save" | "sl2" | "ess" | "fos" | "skse" | "dat" | "bin" | "profile" | "prf"
-            | "slot" | "savegame" | "gsv" | "rpgsave" | "rvdata2" | "lsv" | "sfs" | "es3"
-            | "json" | "xml" | "db" | "sqlite" | "wld" | "plr" | "world" | "character" | "bak"
+        "sav"
+            | "save"
+            | "sl2"
+            | "ess"
+            | "fos"
+            | "skse"
+            | "dat"
+            | "bin"
+            | "profile"
+            | "prf"
+            | "slot"
+            | "savegame"
+            | "gsv"
+            | "rpgsave"
+            | "rvdata2"
+            | "lsv"
+            | "sfs"
+            | "es3"
+            | "json"
+            | "xml"
+            | "db"
+            | "sqlite"
+            | "wld"
+            | "plr"
+            | "world"
+            | "character"
+            | "bak"
     )
 }
 
@@ -129,7 +169,10 @@ pub fn name_tokens(name: &str) -> BTreeSet<String> {
     let flush = |cur: &mut String, out: &mut BTreeSet<String>| {
         if !cur.is_empty() {
             let w = std::mem::take(cur);
-            if !matches!(w.as_str(), "the" | "of" | "a" | "an" | "and" | "edition" | "game") {
+            if !matches!(
+                w.as_str(),
+                "the" | "of" | "a" | "an" | "and" | "edition" | "game"
+            ) {
                 out.insert(w);
             }
         }
@@ -201,13 +244,17 @@ fn gather_evidence(dir: &Path) -> DirEvidence {
     for entry in WalkDir::new(dir)
         .max_depth(5)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_transient_name(&e.file_name().to_string_lossy()))
+        .filter_entry(|e| {
+            e.depth() == 0 || !is_transient_name(&e.file_name().to_string_lossy())
+        })
         .filter_map(|e| e.ok())
         .take(4000)
     {
         let name = entry.file_name().to_string_lossy().to_lowercase();
         if entry.file_type().is_dir() {
-            if entry.depth() > 0 && (name.contains("save") || name == "profiles" || name == "characters") {
+            if entry.depth() > 0
+                && (name.contains("save") || name == "profiles" || name == "characters")
+            {
                 ev.has_save_dir = true;
             }
             continue;
@@ -394,7 +441,9 @@ pub fn guess_save_dirs(game: &GameEntry, ctx: &PathContext) -> Vec<Candidate> {
                             .collect()
                     })
                     .unwrap_or_else(|_| vec![name.clone()]);
-                if let Some(c) = score_candidate(&refined, &rel, &names, dedicated_prefix) {
+                if let Some(c) =
+                    score_candidate(&refined, &rel, &names, dedicated_prefix)
+                {
                     out.push(c);
                 }
             }
@@ -403,8 +452,19 @@ pub fn guess_save_dirs(game: &GameEntry, ctx: &PathContext) -> Vec<Candidate> {
 
     if let Some(install) = &ctx.install_dir {
         for sub in [
-            "saves", "Saves", "save", "Save", "SaveGames", "savegames", "SaveData", "savedata",
-            "Saved/SaveGames", "userdata", "UserData", "profiles", "Profiles",
+            "saves",
+            "Saves",
+            "save",
+            "Save",
+            "SaveGames",
+            "savegames",
+            "SaveData",
+            "savedata",
+            "Saved/SaveGames",
+            "userdata",
+            "UserData",
+            "profiles",
+            "Profiles",
         ] {
             let p = install.join(sub);
             if p.is_dir() {
@@ -413,7 +473,8 @@ pub fn guess_save_dirs(game: &GameEntry, ctx: &PathContext) -> Vec<Candidate> {
                     out.push(Candidate {
                         path: p,
                         score: 55,
-                        reason: "save folder inside the game's install folder".to_string(),
+                        reason: "save folder inside the game's install folder"
+                            .to_string(),
                     });
                 }
             }
@@ -440,7 +501,9 @@ pub fn guess_save_dirs(game: &GameEntry, ctx: &PathContext) -> Vec<Candidate> {
                         if product.path().is_dir() {
                             native_dirs.push((
                                 product.path(),
-                                vec![product.file_name().to_string_lossy().into_owned()],
+                                vec![
+                                    product.file_name().to_string_lossy().into_owned(),
+                                ],
                             ));
                         }
                     }
@@ -449,7 +512,8 @@ pub fn guess_save_dirs(game: &GameEntry, ctx: &PathContext) -> Vec<Candidate> {
         }
         for (path, rel) in native_dirs {
             if name_similarity(&names, &rel) >= 0.8
-                && let Some(mut c) = score_candidate(&refine_save_dir(path), &rel, &names, false)
+                && let Some(mut c) =
+                    score_candidate(&refine_save_dir(path), &rel, &names, false)
             {
                 c.score = c.score.min(65);
                 out.push(c);
@@ -466,7 +530,11 @@ pub fn guess_save_dirs(game: &GameEntry, ctx: &PathContext) -> Vec<Candidate> {
 ///
 /// Scans the game's prefix profile folders, its install folder, and — for native games —
 /// the user's data / config folders, ignoring caches, logs, and shader data.
-pub fn learn_from_session(game: &GameEntry, ctx: &PathContext, since: SystemTime) -> Option<Candidate> {
+pub fn learn_from_session(
+    game: &GameEntry,
+    ctx: &PathContext,
+    since: SystemTime,
+) -> Option<Candidate> {
     // (scan root, depth of the "owning folder" below it)
     let mut scan_roots: Vec<(PathBuf, usize)> = Vec::new();
     for user in ctx.wine_user_dirs() {
@@ -516,7 +584,8 @@ pub fn learn_from_session(game: &GameEntry, ctx: &PathContext, since: SystemTime
             if !entry.file_type().is_file() || entry.depth() <= *owner_depth {
                 continue;
             }
-            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()) else {
+            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok())
+            else {
                 continue;
             };
             if modified < since {
@@ -561,14 +630,21 @@ pub fn learn_from_session(game: &GameEntry, ctx: &PathContext, since: SystemTime
             let sim = name_similarity(&names, &rel);
             // In shared native folders, require the name to match; anything else changing
             // during the session is some other program.
-            if native_shared && ctx.install_dir.as_deref().is_none_or(|i| !owner.starts_with(i)) && sim < 0.5 {
+            if native_shared
+                && ctx
+                    .install_dir
+                    .as_deref()
+                    .is_none_or(|i| !owner.starts_with(i))
+                && sim < 0.5
+            {
                 return None;
             }
             Some((owner, changed, save_like, sim))
         })
         .collect();
     ranked.sort_by(|a, b| {
-        let key = |r: &(PathBuf, usize, usize, f32)| (r.2 > 0, (r.3 * 100.0) as i32, r.1);
+        let key =
+            |r: &(PathBuf, usize, usize, f32)| (r.2 > 0, (r.3 * 100.0) as i32, r.1);
         key(b).cmp(&key(a))
     });
 
@@ -632,14 +708,25 @@ mod tests {
         fs::create_dir_all(user.join("AppData/Local/AAA Studio/Logs")).unwrap();
         fs::write(user.join("AppData/Local/AAA Studio/Logs/a.log"), b"x").unwrap();
         fs::create_dir_all(user.join("Documents/My Games/CoolQuest/Saves")).unwrap();
-        fs::write(user.join("Documents/My Games/CoolQuest/Saves/slot1.sav"), b"x").unwrap();
+        fs::write(
+            user.join("Documents/My Games/CoolQuest/Saves/slot1.sav"),
+            b"x",
+        )
+        .unwrap();
 
         let ranked = guess_save_dirs(&game(&c), &c);
         assert!(!ranked.is_empty());
         // A wrapper folder holding nothing but one save folder is narrowed to that folder.
-        assert_eq!(ranked[0].path, user.join("Documents/My Games/CoolQuest/Saves"));
+        assert_eq!(
+            ranked[0].path,
+            user.join("Documents/My Games/CoolQuest/Saves")
+        );
         assert!(ranked[0].score >= 60, "score {}", ranked[0].score);
-        assert!(ranked.iter().all(|r| !r.path.to_string_lossy().contains("Microsoft")));
+        assert!(
+            ranked
+                .iter()
+                .all(|r| !r.path.to_string_lossy().contains("Microsoft"))
+        );
     }
 
     #[test]
@@ -655,7 +742,12 @@ mod tests {
         fs::create_dir_all(&cache).unwrap();
         fs::write(old.join("a.sav"), b"old").unwrap();
         let past = SystemTime::now() - Duration::from_secs(3600);
-        fs::File::options().write(true).open(old.join("a.sav")).unwrap().set_modified(past).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(old.join("a.sav"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
 
         let start = SystemTime::now() - Duration::from_secs(60);
         fs::write(saves.join("profile.es3"), b"new").unwrap();

@@ -1,16 +1,20 @@
 pub use crate::kbm::keys::{
     KbmAction, KbmProfile, RetroArchGameMeta, RetroArchHotkey, default_kbm_bindings,
-    default_kbm_hotkeys, default_mouse_deadzone, default_mouse_dpi, default_mouse_sensitivity,
+    default_kbm_hotkeys, default_mouse_deadzone, default_mouse_dpi,
+    default_mouse_sensitivity,
 };
+use crate::steam_accounts::SteamAccountId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use crate::steam_accounts::SteamAccountId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use zeroize::Zeroize;
 
 /// A tracked game's id, `<provider>:<slug>` (for example `steam:elden_ring`). Its own type so
 /// it cannot be swapped with a profile id, a revision or a name; serializes as a plain string.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct GameId(String);
 
@@ -73,7 +77,9 @@ impl PartialEq<&GameId> for GameId {
 }
 
 /// Supported game storefronts / launchers.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(
+    Debug, Clone, Copy, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
+)]
 pub enum Provider {
     Steam,
     Gog,
@@ -186,7 +192,9 @@ impl Provider {
 /// `Other` instead of making the whole config or repository catalog unreadable. Game ids keep
 /// their own text, so the entry still matches across PCs.
 impl<'de> Deserialize<'de> for Provider {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
         Ok(Provider::from_serialized_name(&name))
     }
@@ -234,7 +242,7 @@ impl Platform {
 }
 
 /// A password, passphrase or token. `Debug` prints `***`, so a stray `{:?}` never leaks it;
-/// serialization is unchanged (a plain JSON string).
+/// wiped from memory on drop; serialization is unchanged (a plain JSON string).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -258,9 +266,86 @@ impl Secret {
     }
 }
 
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.is_blank() { "Secret(<empty>)" } else { "Secret(***)" })
+        f.write_str(if self.is_blank() {
+            "Secret(<empty>)"
+        } else {
+            "Secret(***)"
+        })
+    }
+}
+
+/// A custom git remote URL or filesystem path. `Debug` and `Display` redact embedded URL
+/// credentials so stray formatting never leaks them; JSON serialization stays a plain string.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RemoteUrl(String);
+
+impl RemoteUrl {
+    pub fn new(value: impl Into<String>) -> Self {
+        RemoteUrl(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.trim().is_empty()
+    }
+}
+
+impl Drop for RemoteUrl {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl From<&str> for RemoteUrl {
+    fn from(value: &str) -> Self {
+        RemoteUrl(value.to_string())
+    }
+}
+
+impl From<String> for RemoteUrl {
+    fn from(value: String) -> Self {
+        RemoteUrl(value)
+    }
+}
+
+impl PartialEq<str> for RemoteUrl {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for RemoteUrl {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl std::fmt::Debug for RemoteUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = crate::config::redact_url_credentials(&self.0);
+        write!(f, "RemoteUrl({redacted:?})")
+    }
+}
+
+impl std::fmt::Display for RemoteUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::config::redact_url_credentials(&self.0))
     }
 }
 
@@ -710,7 +795,19 @@ pub const PRIMARY_ROOT_ID: &str = "saves";
 pub const DEFAULT_MAIN_PROFILE_NAME: &str = "Main";
 
 /// What a tracked folder holds; drives defaults and how it is presented.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Default,
+    Hash,
+    PartialOrd,
+    Ord,
+)]
 pub enum RootKind {
     #[default]
     Saves,
@@ -972,14 +1069,22 @@ impl GameEntry {
 
     /// Turns backing up `account`'s save folders of this game on or off. Returns whether the
     /// game has any folder of that account.
-    pub fn set_steam_account_sync(&mut self, account: &SteamAccountId, sync: AccountSync) -> bool {
+    pub fn set_steam_account_sync(
+        &mut self,
+        account: &SteamAccountId,
+        sync: AccountSync,
+    ) -> bool {
         let enabled = sync == AccountSync::On;
         let mut matched = false;
         if self.primary_steam_account_id.as_ref() == Some(account) {
             self.primary_root_enabled = enabled;
             matched = true;
         }
-        for root in self.extra_roots.iter_mut().filter(|r| r.steam_account_id.as_ref() == Some(account)) {
+        for root in self
+            .extra_roots
+            .iter_mut()
+            .filter(|r| r.steam_account_id.as_ref() == Some(account))
+        {
             root.enabled = enabled;
             matched = true;
         }
@@ -1057,6 +1162,9 @@ pub struct CommitInfo {
     /// Seconds since the Unix epoch (for "3 hours ago" style display).
     #[serde(default)]
     pub unix_time: i64,
+    /// Total uncompressed save bytes stored in this snapshot for the active game/profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Root persisted configuration for Save Game Manager.
@@ -1115,7 +1223,7 @@ pub struct AppConfig {
     pub onboarding_done: bool,
     /// Any git remote (URL or folder, e.g. a NAS share or USB drive) used instead of GitHub.
     #[serde(default)]
-    pub custom_remote_url: Option<String>,
+    pub custom_remote_url: Option<RemoteUrl>,
     /// Games the user removed or declined; scans do not add them again.
     #[serde(default)]
     pub ignored_game_ids: Vec<GameId>,
@@ -1184,7 +1292,11 @@ impl AppConfig {
             .provider_libraries
             .iter()
             .any(|library| library.provider == provider && !library.enabled);
-        if turned_off { StoreState::Off } else { StoreState::On }
+        if turned_off {
+            StoreState::Off
+        } else {
+            StoreState::On
+        }
     }
 
     pub fn repo_layout(&self) -> RepoLayout {
@@ -1207,7 +1319,8 @@ impl AppConfig {
     /// The custom remote, if one is set and non-empty.
     pub fn custom_remote(&self) -> Option<&str> {
         self.custom_remote_url
-            .as_deref()
+            .as_ref()
+            .map(RemoteUrl::expose)
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
@@ -1231,15 +1344,22 @@ impl AppConfig {
         if label.is_empty() {
             self.steam_account_labels.remove(account);
         } else {
-            self.steam_account_labels.insert(account.clone(), label.to_string());
+            self.steam_account_labels
+                .insert(account.clone(), label.to_string());
         }
     }
 
     /// "Label (111)", else "Persona (111)", else "Steam 111".
-    pub fn format_steam_account(&self, account: &SteamAccountId, persona_hint: Option<&str>) -> String {
+    pub fn format_steam_account(
+        &self,
+        account: &SteamAccountId,
+        persona_hint: Option<&str>,
+    ) -> String {
         if let Some(label) = self.steam_account_label(account) {
             format!("{label} ({account})")
-        } else if let Some(persona) = persona_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(persona) =
+            persona_hint.map(str::trim).filter(|s| !s.is_empty())
+        {
             format!("{persona} ({account})")
         } else {
             format!("Steam {account}")

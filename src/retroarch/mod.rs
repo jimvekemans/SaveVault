@@ -13,9 +13,9 @@ pub use cfg::{
     resolve_core_for_rom_with_root,
 };
 pub use launch::{
-    BridgeLifetime, BridgeSetup, check_bridge_setup, ensure_mkb_bridge_running, find_mkb_bridge_binary,
-    is_retroarch_executable_name, launch_retroarch_game, parse_bridge_check, split_command_words,
-    udev_install_commands,
+    BridgeLifetime, BridgeSetup, check_bridge_setup, ensure_mkb_bridge_running,
+    find_mkb_bridge_binary, is_retroarch_executable_name, launch_retroarch_game,
+    parse_bridge_check, split_command_words, udev_install_commands,
 };
 pub use registry::{
     KBM_PROFILES_FILENAME, KbmGameProfileEntry, KbmProfileRegistry, build_kbm_registry,
@@ -122,7 +122,10 @@ mod tests {
         // Non-PS2 loose `Generic Game (USA).iso` in /ps1/ is NOT assumed PS2; playlist PS1,
         // PS2 Black, and both NDS ROMs (even with identical clean name) are kept.
         assert_eq!(games.len(), 4);
-        assert!(games.iter().any(|g| g.name == "Castlevania" && g.app_id.as_deref() == Some("Beetle PSX")));
+        assert!(
+            games.iter().any(|g| g.name == "Castlevania"
+                && g.app_id.as_deref() == Some("Beetle PSX"))
+        );
 
         let black = games.iter().find(|g| g.name == "Black (Europe)").unwrap();
         assert_eq!(black.provider, Provider::RetroArch);
@@ -134,7 +137,9 @@ mod tests {
         assert!(!black.retroarch.as_ref().unwrap().kbm_enabled);
         assert_eq!(
             black.sync_selection,
-            SyncSelectionMode::SelectedFiles(per_rom_save_includes("Black (Europe) (En,Fr,De,Es,It)"))
+            SyncSelectionMode::SelectedFiles(per_rom_save_includes(
+                "Black (Europe) (En,Fr,De,Es,It)"
+            ))
         );
         let states = list_retroarch_save_states(black);
         assert_eq!(states.len(), 1);
@@ -246,7 +251,9 @@ mod tests {
 
         // The virtual pad is preferred on port 1 and its right stick is bound explicitly, so
         // no autoconfig file has to exist on the user's machine.
-        assert!(out.contains("input_player1_reserved_device = \"5356:0001 SaveVault Mouse Look\""));
+        assert!(out.contains(
+            "input_player1_reserved_device = \"5356:0001 SaveVault Mouse Look\""
+        ));
         assert!(out.contains("input_player1_device_reservation_type = \"1\""));
         assert!(out.contains("input_player1_r_x_plus_axis = \"+2\""));
         assert!(out.contains("input_player1_r_y_minus_axis = \"-3\""));
@@ -254,7 +261,10 @@ mod tests {
         assert!(out.contains("input_player1_l_y_minus = \"w\""));
         assert!(out.contains("input_player1_r_mbtn = \"1\""));
         assert!(out.contains("input_exit_emulator = \"escape\""));
-        assert!(!out.contains("_btn = \"12\""), "no hotkey may go through the pad by default");
+        assert!(
+            !out.contains("_btn = \"12\""),
+            "no hotkey may go through the pad by default"
+        );
         assert!(!KbmProfile::default().has_combo_hotkeys());
 
         // Re-applying an unchanged profile leaves the file byte-for-byte alone.
@@ -282,11 +292,11 @@ mod tests {
         fs::write(&cfg_file, &unfenced).unwrap();
 
         // Changing a binding must replace the stale line, not add a second one.
-        game.retroarch
-            .as_mut()
-            .unwrap()
-            .kbm_profile
-            .set_binding(KbmAction::CrossB, 0, "T".to_string());
+        game.retroarch.as_mut().unwrap().kbm_profile.set_binding(
+            KbmAction::CrossB,
+            0,
+            "T".to_string(),
+        );
         apply_kbm_profile_to_retroarch(&game).unwrap();
         let reapplied = fs::read_to_string(&cfg_file).unwrap();
         assert_eq!(count_key(&reapplied, "input_player1_b"), 1);
@@ -300,7 +310,11 @@ mod tests {
             .filter(|l| !l.trim_start().starts_with('#'))
             .map(|l| format!("{l}\n"))
             .collect();
-        fs::write(&cfg_file, format!("{unfenced}input_player1_turbo = \"h\"\n")).unwrap();
+        fs::write(
+            &cfg_file,
+            format!("{unfenced}input_player1_turbo = \"h\"\n"),
+        )
+        .unwrap();
         game.retroarch.as_mut().unwrap().kbm_enabled = false;
         apply_kbm_profile_to_retroarch(&game).unwrap();
         let after = fs::read_to_string(&cfg_file).unwrap();
@@ -322,7 +336,8 @@ mod tests {
         old.local_repo_path = tmp.path().join("repo");
         old.default_kbm_profile.hotkeys = legacy_combo_default_hotkeys();
         let mut combo_user = kbm_test_game(tmp.path(), KbmProfile::default());
-        combo_user.retroarch.as_mut().unwrap().kbm_profile.hotkeys = legacy_combo_default_hotkeys();
+        combo_user.retroarch.as_mut().unwrap().kbm_profile.hotkeys =
+            legacy_combo_default_hotkeys();
         let mut plain_user = kbm_test_game(tmp.path(), KbmProfile::default());
         plain_user.id = "retroarch:plain".into();
         old.games = vec![combo_user, plain_user];
@@ -336,7 +351,14 @@ mod tests {
         assert!(combo.kbm_profile.capture_keyboard);
         assert!(combo.kbm_profile.has_combo_hotkeys());
         // ...a game without combos is not opted in...
-        assert!(!cfg.games[1].retroarch.as_ref().unwrap().kbm_profile.capture_keyboard);
+        assert!(
+            !cfg.games[1]
+                .retroarch
+                .as_ref()
+                .unwrap()
+                .kbm_profile
+                .capture_keyboard
+        );
         // ...and an untouched default template stops asking for the keyboard.
         assert_eq!(cfg.default_kbm_profile.hotkeys, default_kbm_hotkeys());
         assert!(!cfg.default_kbm_profile.capture_keyboard);
@@ -345,12 +367,18 @@ mod tests {
     #[test]
     fn bridge_check_report_is_turned_into_plain_setup_states() {
         assert_eq!(
-            parse_bridge_check("uinput=ok\nmice_readable=2\nmice_denied=0\nkeyboards_readable=0\nready=true\n"),
-            BridgeSetup::Ready { keyboards_readable: false }
+            parse_bridge_check(
+                "uinput=ok\nmice_readable=2\nmice_denied=0\nkeyboards_readable=0\nready=true\n"
+            ),
+            BridgeSetup::Ready {
+                keyboards_readable: false
+            }
         );
         assert_eq!(
             parse_bridge_check("uinput=ok\nmice_readable=1\nkeyboards_readable=3\n"),
-            BridgeSetup::Ready { keyboards_readable: true }
+            BridgeSetup::Ready {
+                keyboards_readable: true
+            }
         );
         assert!(matches!(
             parse_bridge_check("uinput=error: Permission denied (os error 13)\nmice_readable=1\n"),
@@ -360,7 +388,10 @@ mod tests {
             parse_bridge_check("uinput=ok\nmice_readable=0\nmice_denied=2\n"),
             BridgeSetup::NeedsSetup(msg) if msg.contains("mouse motion")
         ));
-        assert!(matches!(parse_bridge_check(""), BridgeSetup::Unavailable(_)));
+        assert!(matches!(
+            parse_bridge_check(""),
+            BridgeSetup::Unavailable(_)
+        ));
     }
 
     #[test]
@@ -370,7 +401,11 @@ mod tests {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect();
-        assert_eq!(active.len(), 2, "only uinput and mice are granted: {active:?}");
+        assert_eq!(
+            active.len(),
+            2,
+            "only uinput and mice are granted: {active:?}"
+        );
         assert!(active[0].contains("KERNEL==\"uinput\""));
         assert!(active[1].contains("ENV{ID_INPUT_MOUSE}==\"1\""));
         assert!(active[1].contains("ENV{ID_INPUT_KEYBOARD}!=\"1\""));
@@ -407,7 +442,11 @@ mod tests {
         let mut cfg = default_config();
         let cfg_path = tmp.path().join("config.json");
         // No KBM games -> registry is not created unnecessarily.
-        assert!(sync_kbm_registry_for_config(&cfg_path, &cfg).unwrap().is_none());
+        assert!(
+            sync_kbm_registry_for_config(&cfg_path, &cfg)
+                .unwrap()
+                .is_none()
+        );
         assert!(!reg_path.exists());
 
         cfg.default_kbm_profile.set_hotkey(
@@ -415,7 +454,11 @@ mod tests {
             0,
             "LCtrl+Space".to_string(),
         );
-        assert!(sync_kbm_registry_for_config(&cfg_path, &cfg).unwrap().is_some());
+        assert!(
+            sync_kbm_registry_for_config(&cfg_path, &cfg)
+                .unwrap()
+                .is_some()
+        );
         assert!(reg_path.is_file());
     }
 }

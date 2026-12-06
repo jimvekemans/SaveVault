@@ -1,5 +1,7 @@
 use crate::models::ThemeMode;
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Frame, Margin, Stroke, Vec2, pos2, vec2,
+};
 
 /// Color tokens and geometry translated from `jizihub.tokens.json` and `jizihub.css`.
 #[derive(Debug, Clone)]
@@ -101,7 +103,10 @@ pub fn palette(mode: ThemeMode) -> JizihubPalette {
 
 /// The colorway to draw: the user's choice, or the system's when they follow it (`None`).
 /// A system that reports no preference gets the light theme.
-pub fn resolve_theme(choice: Option<ThemeMode>, system: Option<egui::Theme>) -> ThemeMode {
+pub fn resolve_theme(
+    choice: Option<ThemeMode>,
+    system: Option<egui::Theme>,
+) -> ThemeMode {
     choice.unwrap_or(match system {
         Some(egui::Theme::Dark) => ThemeMode::Dark,
         Some(egui::Theme::Light) | None => ThemeMode::Light,
@@ -270,14 +275,20 @@ pub fn paint_ambient_backdrop(ui: &egui::Ui, pal: &JizihubPalette) {
     }
 }
 
-fn paint_radial_orb(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+fn paint_radial_orb(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: Color32,
+) {
     let rings = 6;
     for i in (1..=rings).rev() {
         let t = i as f32 / rings as f32;
         let r = radius * t;
         let alpha = ((color.a() as f32) * (1.0 - t * 0.72) / rings as f32 * 2.2)
             .clamp(0.0, 255.0) as u8;
-        let ring_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+        let ring_color =
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
         painter.circle_filled(center, r, ring_color);
     }
 }
@@ -316,7 +327,9 @@ pub fn accent_button(
     enabled: bool,
     text: &str,
 ) -> egui::Response {
-    let label = egui::RichText::new(text).color(pal.accent_contrast).strong();
+    let label = egui::RichText::new(text)
+        .color(pal.accent_contrast)
+        .strong();
     let btn = egui::Button::new(label)
         .fill(pal.accent)
         .stroke(Stroke::new(1.0, pal.accent))
@@ -348,7 +361,12 @@ pub fn danger_button(
     enabled: bool,
     text: &str,
 ) -> egui::Response {
-    let fill = Color32::from_rgba_unmultiplied(pal.error_fg.r(), pal.error_fg.g(), pal.error_fg.b(), 32);
+    let fill = Color32::from_rgba_unmultiplied(
+        pal.error_fg.r(),
+        pal.error_fg.g(),
+        pal.error_fg.b(),
+        32,
+    );
     let label = egui::RichText::new(text).color(pal.error_fg).strong();
     let btn = egui::Button::new(label)
         .fill(fill)
@@ -367,7 +385,12 @@ pub enum BadgeStyle {
 }
 
 /// Renders a semi-rectangular pill badge.
-pub fn render_badge(ui: &mut egui::Ui, pal: &JizihubPalette, text: &str, style: BadgeStyle) {
+pub fn render_badge(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    text: &str,
+    style: BadgeStyle,
+) {
     let (fill, border, fg) = if style == BadgeStyle::Accent {
         (pal.accent_soft, pal.accent_border, pal.accent_text)
     } else {
@@ -432,22 +455,19 @@ pub fn split_header_row<RetL, RetR>(
 ) -> (RetL, RetR) {
     let avail_w = ui.available_width();
     if avail_w >= stack_below_width {
-        egui::Sides::new()
-            .shrink_left()
-            .height(row_height)
-            .show(
-                ui,
-                |ui| {
-                    horizontal_scroll_strip(
-                        ui,
-                        (&id_salt, 0_u8),
-                        ui.available_width(),
-                        wheel_scrolls_horizontally,
-                        add_left,
-                    )
-                },
-                add_right,
-            )
+        egui::Sides::new().shrink_left().height(row_height).show(
+            ui,
+            |ui| {
+                horizontal_scroll_strip(
+                    ui,
+                    (&id_salt, 0_u8),
+                    ui.available_width(),
+                    wheel_scrolls_horizontally,
+                    add_left,
+                )
+            },
+            add_right,
+        )
     } else {
         let left = horizontal_scroll_strip(
             ui,
@@ -462,8 +482,11 @@ pub fn split_header_row<RetL, RetR>(
             avail_w,
             wheel_scrolls_horizontally,
             |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_right)
-                    .inner
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    add_right,
+                )
+                .inner
             },
         );
         (left, right)
@@ -476,20 +499,48 @@ mod tests {
 
     #[test]
     fn the_theme_follows_the_system_unless_the_user_picked_one() {
-        assert_eq!(resolve_theme(None, None), ThemeMode::Light, "no system preference: light");
-        assert_eq!(resolve_theme(None, Some(egui::Theme::Light)), ThemeMode::Light);
-        assert_eq!(resolve_theme(None, Some(egui::Theme::Dark)), ThemeMode::Dark);
-        assert_eq!(resolve_theme(Some(ThemeMode::Dark), Some(egui::Theme::Light)), ThemeMode::Dark);
-        assert_eq!(resolve_theme(Some(ThemeMode::Light), Some(egui::Theme::Dark)), ThemeMode::Light);
+        assert_eq!(
+            resolve_theme(None, None),
+            ThemeMode::Light,
+            "no system preference: light"
+        );
+        assert_eq!(
+            resolve_theme(None, Some(egui::Theme::Light)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme(None, Some(egui::Theme::Dark)),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme(Some(ThemeMode::Dark), Some(egui::Theme::Light)),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme(Some(ThemeMode::Light), Some(egui::Theme::Dark)),
+            ThemeMode::Light
+        );
     }
 
     #[test]
     fn the_portal_color_scheme_reply_is_read() {
-        assert_eq!(standardize_color_scheme("   variant       variant          uint32 1\n"), Some(egui::Theme::Dark));
-        assert_eq!(standardize_color_scheme("   variant       variant          uint32 2\n"), Some(egui::Theme::Light));
-        assert_eq!(standardize_color_scheme("   variant       variant          uint32 0\n"), None);
+        assert_eq!(
+            standardize_color_scheme("   variant       variant          uint32 1\n"),
+            Some(egui::Theme::Dark)
+        );
+        assert_eq!(
+            standardize_color_scheme("   variant       variant          uint32 2\n"),
+            Some(egui::Theme::Light)
+        );
+        assert_eq!(
+            standardize_color_scheme("   variant       variant          uint32 0\n"),
+            None
+        );
         assert_eq!(standardize_color_scheme(""), None);
-        assert_eq!(standardize_color_scheme("Error org.freedesktop.DBus.Error.ServiceUnknown"), None);
+        assert_eq!(
+            standardize_color_scheme("Error org.freedesktop.DBus.Error.ServiceUnknown"),
+            None
+        );
     }
 
     #[test]
@@ -557,8 +608,12 @@ mod tests {
                                 false,
                                 |ui| {
                                     left_clip_rect = ui.clip_rect();
-                                    let r1 = ui.label("14 day(s) ago 2026-11-16 16:56:58 +0100");
-                                    let r2 = ui.label("Very long custom snapshot label badge text");
+                                    let r1 = ui.label(
+                                        "14 day(s) ago 2026-11-16 16:56:58 +0100",
+                                    );
+                                    let r2 = ui.label(
+                                        "Very long custom snapshot label badge text",
+                                    );
                                     left_widgets_rect = r1.rect.union(r2.rect);
                                 },
                                 |ui| {
