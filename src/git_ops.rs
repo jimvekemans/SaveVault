@@ -283,6 +283,8 @@ pub fn init_or_open_local_repo(
 
     if let Some(url) = remote_url {
         let (stored_url, _) = crate::config::strip_http_url_credentials(url);
+        // Only Unix can narrow file permissions, so only Unix needs to know.
+        #[cfg(unix)]
         let has_non_http_creds = crate::config::url_has_credentials(&stored_url);
         #[cfg(unix)]
         if has_non_http_creds && repo_path.join(".git/config").exists() {

@@ -1,6 +1,6 @@
 //! End-to-end CLI integration tests for `save_game_manager` and `retroarch-mkb-bridge`.
 
-use save_game_manager::config::{default_config, save_config, secrets_path_for};
+use save_game_manager::config::{default_config, save_config};
 use save_game_manager::models::{AuthMethod, RemoteUrl, Secret};
 use std::fs;
 use std::path::Path;
@@ -142,7 +142,7 @@ fn doctor_runs_cleanly_and_flags_broad_secrets_permissions() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let sec = secrets_path_for(&cfg_path);
+        let sec = save_game_manager::config::secrets_path_for(&cfg_path);
         fs::set_permissions(&sec, fs::Permissions::from_mode(0o644)).unwrap();
 
         let warn_out = run_sv(tmp.path(), &["--doctor", "--json"]);
