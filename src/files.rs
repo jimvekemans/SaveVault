@@ -135,11 +135,63 @@ pub fn write_file_atomically(
         }
     }
 
-    tmp.persist(path).map_err(|err| FileError::Persist {
-        path: path.to_path_buf(),
-        source: err.error,
-    })?;
-    Ok(())
+    persist_over(tmp, path)
+}
+
+/// Renames the finished temporary file over `path`.
+#[cfg(not(windows))]
+fn persist_over(tmp: tempfile::NamedTempFile, path: &Path) -> Result<(), FileError> {
+    tmp.persist(path)
+        .map(drop)
+        .map_err(|err| FileError::Persist {
+            path: path.to_path_buf(),
+            source: err.error,
+        })
+}
+
+/// Renames the finished temporary file over `path`. Windows refuses to replace a file while
+/// another rename onto it is in flight, or while a virus scanner or indexer briefly holds it
+/// open. So renames from this process take turns, and a refused one is retried for about half
+/// a second before the error is returned.
+#[cfg(windows)]
+fn persist_over(
+    mut tmp: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<(), FileError> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const RETRY_DELAYS_MS: [u64; 8] = [5, 10, 20, 40, 80, 100, 100, 100];
+    static RENAME_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let mut delays = RETRY_DELAYS_MS.iter();
+    loop {
+        let attempt = {
+            let _turn = RENAME_TURN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tmp.persist(path)
+        };
+        let err = match attempt {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        let transient = matches!(
+            err.error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        match delays.next() {
+            Some(&ms) if transient => {
+                tmp = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            _ => {
+                return Err(FileError::Persist {
+                    path: path.to_path_buf(),
+                    source: err.error,
+                });
+            }
+        }
+    }
 }
 
 fn apply_permissions(
