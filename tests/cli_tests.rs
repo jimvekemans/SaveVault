@@ -260,3 +260,143 @@ fn check_git_failure_writes_scrubbed_owner_only_jsonl_log() {
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn game_version_auto_off_and_manual_round_trip() {
+    use save_game_manager::config::load_config;
+    use save_game_manager::models::{GameEntry, GameId, Provider, VersionTracking};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config/config.json");
+    let steam_root = tmp.path().join("steam");
+    fs::create_dir_all(steam_root.join("steamapps/common/Alpha")).unwrap();
+    fs::write(
+        steam_root.join("steamapps/appmanifest_77.acf"),
+        r#""AppState" { "appid" "77" "name" "Alpha" "installdir" "Alpha" "buildid" "9001" }"#,
+    )
+    .unwrap();
+    let mut cfg = default_config();
+    cfg.local_repo_path = tmp.path().join("repo");
+    cfg.games.push(GameEntry {
+        id: GameId::new("steam:alpha"),
+        name: "Alpha".into(),
+        game_slug: "alpha".into(),
+        provider: Provider::Steam,
+        app_id: Some("77".into()),
+        install_dir: Some(steam_root.join("steamapps/common/Alpha")),
+        library_root: Some(steam_root.clone()),
+        save_dir: tmp.path().join("saves"),
+        enabled: true,
+        ..Default::default()
+    });
+    save_config(&cfg_path, &cfg).unwrap();
+
+    let out_auto = run_sv(tmp.path(), &["--game-version", "alpha", "auto", "--json"]);
+    assert_eq!(out_auto.status.code(), Some(0));
+    let doc_auto: serde_json::Value = serde_json::from_slice(&out_auto.stdout).unwrap();
+    assert_eq!(doc_auto["tracking"], "auto");
+    assert_eq!(doc_auto["installed"]["key"], "9001");
+
+    let out_manual = run_sv(
+        tmp.path(),
+        &["--game-version", "alpha", "0.7.2-ea", "--json"],
+    );
+    assert_eq!(out_manual.status.code(), Some(0));
+    let doc_manual: serde_json::Value =
+        serde_json::from_slice(&out_manual.stdout).unwrap();
+    assert_eq!(doc_manual["tracking"], "manual");
+    assert_eq!(doc_manual["manual_version"], "0.7.2-ea");
+    assert_eq!(doc_manual["installed"]["key"], "0.7.2-ea");
+
+    let out_off = run_sv(tmp.path(), &["--game-version", "alpha", "off", "--json"]);
+    assert_eq!(out_off.status.code(), Some(0));
+    let loaded = load_config(&cfg_path).unwrap();
+    assert_eq!(loaded.games[0].version_tracking, VersionTracking::Off);
+    assert_eq!(loaded.games[0].manual_version, None);
+}
+
+#[test]
+fn versions_lists_installed_and_known_versions_as_json() {
+    use save_game_manager::models::{GameEntry, GameId, Provider, VersionTracking};
+    use save_game_manager::sync_engine::{SyncOptions, sync_games};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config/config.json");
+    let saves = tmp.path().join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("slot.sav"), "v1").unwrap();
+
+    let mut cfg = default_config();
+    cfg.local_repo_path = tmp.path().join("repo");
+    cfg.games.push(GameEntry {
+        id: GameId::new("other:beta_game"),
+        name: "Beta Game".into(),
+        game_slug: "beta_game".into(),
+        provider: Provider::Other,
+        save_dir: saves.clone(),
+        enabled: true,
+        version_tracking: VersionTracking::Manual,
+        manual_version: Some("0.5.0".into()),
+        ..Default::default()
+    });
+    let id = cfg.games[0].id.clone();
+    sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default()).unwrap();
+    cfg.games[0].manual_version = Some("0.6.0".into());
+    sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default()).unwrap();
+    save_config(&cfg_path, &cfg).unwrap();
+
+    let out = run_sv(tmp.path(), &["--versions", "beta", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["tracking"], "manual");
+    assert_eq!(doc["installed"]["name"], "0.6.0");
+    let versions = doc["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0]["version"]["name"], "0.5.0");
+    assert!(versions[0]["checkpoint_commit"].as_str().is_some());
+}
+
+#[test]
+fn restore_last_on_unknown_version_exits_2_and_lists_known_versions() {
+    use save_game_manager::models::{GameEntry, GameId, Provider, VersionTracking};
+    use save_game_manager::sync_engine::{SyncOptions, sync_games};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config/config.json");
+    let saves = tmp.path().join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("slot.sav"), "v1").unwrap();
+
+    let mut cfg = default_config();
+    cfg.local_repo_path = tmp.path().join("repo");
+    cfg.games.push(GameEntry {
+        id: GameId::new("other:early_access"),
+        name: "Early Access".into(),
+        game_slug: "early_access".into(),
+        provider: Provider::Other,
+        save_dir: saves,
+        enabled: true,
+        version_tracking: VersionTracking::Manual,
+        manual_version: Some("0.7.2".into()),
+        ..Default::default()
+    });
+    let id = cfg.games[0].id.clone();
+    sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default()).unwrap();
+    save_config(&cfg_path, &cfg).unwrap();
+
+    let out = run_sv(
+        tmp.path(),
+        &["--restore", "Early Access", "--last-on", "9.9.9"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("0.7.2"),
+        "expected known version 0.7.2 in stderr: {stderr}"
+    );
+}

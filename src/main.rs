@@ -12,9 +12,28 @@ fn main() -> ExitCode {
     }
     let plain_diag = cli::should_use_plain_diagnostics(&args);
     match cli::run(args) {
-        Ok(Next::OpenDesktopApp(start_window)) => {
-            if let Err(err) = save_game_manager::app::run(start_window) {
-                render_cli_error(CliError::Runtime(err), plain_diag);
+        Ok(Next::OpenDesktopApp(start_window, resolved)) => {
+            let launch = save_game_manager::app::GuiLaunchOptions::from_env();
+            let config_store: std::sync::Arc<
+                dyn save_game_manager::context::ConfigStore,
+            > = if launch.capture.is_some() {
+                std::sync::Arc::new(save_game_manager::context::ReadOnlyConfigStore)
+            } else {
+                std::sync::Arc::new(save_game_manager::context::LiveConfigStore)
+            };
+            let ctx = match save_game_manager::context::AppContext::builder()
+                .paths(resolved)
+                .config_store(config_store)
+                .build()
+            {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    render_cli_error(CliError::Runtime(err.into()), plain_diag);
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(err) = save_game_manager::app::run(ctx, start_window, launch) {
+                render_cli_error(CliError::Runtime(err.into()), plain_diag);
                 return ExitCode::from(1);
             }
             ExitCode::SUCCESS

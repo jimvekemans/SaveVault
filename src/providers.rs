@@ -481,6 +481,7 @@ fn scan_steam_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                         appid,
                         name,
                         installdir,
+                        ..
                     }) = parse_steam_acf(&content)
                 {
                     found_manifest = true;
@@ -771,15 +772,30 @@ pub struct SteamAppManifest {
     pub appid: String,
     pub name: String,
     pub installdir: String,
+    pub build_id: Option<String>,
+    pub beta_key: Option<String>,
+    pub last_updated: Option<i64>,
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub fn parse_steam_acf(content: &str) -> Option<SteamAppManifest> {
     let root = parse_vdf(content);
     let app = root.block("AppState").unwrap_or(&root);
+    let user_config = app.block("UserConfig");
     Some(SteamAppManifest {
         appid: app.text("appid")?.to_string(),
         name: app.text("name")?.to_string(),
         installdir: app.text("installdir")?.to_string(),
+        build_id: non_empty_trimmed(app.text("buildid")),
+        beta_key: user_config.and_then(|uc| non_empty_trimmed(uc.text("BetaKey"))),
+        last_updated: app
+            .text("LastUpdated")
+            .and_then(|s| s.trim().parse::<i64>().ok()),
     })
 }
 
@@ -796,7 +812,10 @@ fn scan_gog_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
         if heroic_installed.is_file()
             && let Ok(content) = fs::read_to_string(&heroic_installed)
         {
-            results.extend(parse_heroic_gog_installed(&content));
+            for mut entry in parse_heroic_gog_installed(&content) {
+                entry.library_root.get_or_insert_with(|| root.clone());
+                results.push(entry);
+            }
         }
 
         if let Ok(entries) = fs::read_dir(root) {
@@ -1009,7 +1028,10 @@ fn scan_epic_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
             let parsed = parse_legendary_installed_json(&content);
             if !parsed.is_empty() {
                 found_manifest = true;
-                results.extend(parsed);
+                for mut entry in parsed {
+                    entry.library_root.get_or_insert_with(|| root.clone());
+                    results.push(entry);
+                }
             }
         }
 
@@ -1411,6 +1433,7 @@ fn scan_amazon_paths(paths: &[PathBuf]) -> Vec<GameEntry> {
                 save_dir,
             );
             entry.prefix_dir = heroic_wine_prefix(id);
+            entry.library_root.get_or_insert_with(|| root.clone());
             results.push(entry);
         }
     }
@@ -1846,6 +1869,9 @@ mod launcher_tests {
                 appid: "1245620".into(),
                 name: "ELDEN RING".into(),
                 installdir: "ELDEN RING".into(),
+                build_id: None,
+                beta_key: None,
+                last_updated: None,
             })
         );
         assert_eq!(

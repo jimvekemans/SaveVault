@@ -5,6 +5,10 @@ use super::{
     running_game_ids,
 };
 use crate::context::AppContext;
+use crate::game_version::{
+    mark_saves_written_by_installed, observe_installed_version_with_roots,
+    provider_roots_for,
+};
 use crate::models::{AppConfig, GameId, StoreState};
 use crate::sync_engine::{
     OnError, StorePause, SyncOptions, SyncOutcome, games_due_on_startup,
@@ -205,12 +209,21 @@ pub(super) fn run_pull(ctx: &AppContext) -> CliResult<Exit> {
 
 const WRAP_USAGE: &str = "Usage: --wrap <GAME> -- <command> [args...]";
 
-/// Whether a `--wrap` sync leaves out games that are running right now.
+/// Which end of a `--wrap` invocation is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunningGames {
-    LeaveOut,
+enum WrapPhase {
+    BeforeLaunch,
     /// After play: the game just closed, a slow-exiting process must not block its snapshot.
-    Include,
+    AfterPlay,
+}
+
+impl WrapPhase {
+    fn label(self) -> &'static str {
+        match self {
+            WrapPhase::BeforeLaunch => "before launch",
+            WrapPhase::AfterPlay => "after play",
+        }
+    }
 }
 
 /// The config after a `--wrap` sync, the wrapped game's id, and what the sync did.
@@ -229,7 +242,7 @@ pub(super) fn run_wrap(
 ) -> CliResult<Exit> {
     let (needle, command) = parse_wrap_args(args)?;
 
-    let before = sync_for_wrap(ctx, needle, "before launch", RunningGames::LeaveOut);
+    let before = sync_for_wrap(ctx, needle, WrapPhase::BeforeLaunch);
     if let Some((_, _, outcome)) = &before
         && !outcome.conflicts.is_empty()
     {
@@ -248,7 +261,7 @@ pub(super) fn run_wrap(
     }
 
     super::trial::after_wrapped_game(ctx, needle);
-    let after = sync_for_wrap(ctx, needle, "after play", RunningGames::Include);
+    let after = sync_for_wrap(ctx, needle, WrapPhase::AfterPlay);
     let attention = before.is_none()
         || after.is_none()
         || [&before, &after]
@@ -287,22 +300,27 @@ fn parse_wrap_args(args: &[String]) -> CliResult<(&str, &[String])> {
 }
 
 /// One sync around play. Problems are printed, never returned: the game starts regardless.
-fn sync_for_wrap(
-    ctx: &AppContext,
-    needle: &str,
-    phase: &str,
-    running_games: RunningGames,
-) -> Option<WrapSync> {
-    let report = |err: anyhow::Error| eprintln!("SaveVault ({phase}): {err:#}");
+fn sync_for_wrap(ctx: &AppContext, needle: &str, phase: WrapPhase) -> Option<WrapSync> {
+    let report =
+        |err: anyhow::Error| eprintln!("SaveVault ({}): {err:#}", phase.label());
     let lock = job_lock()
         .map_err(|e| report(anyhow::anyhow!("{e}")))
         .ok()?;
     let (config_path, mut config) =
         load(ctx).map_err(|e| report(anyhow::anyhow!("{e}"))).ok()?;
     let id = find_game_id(&config, needle).map_err(report).ok()?;
-    let running: BTreeSet<GameId> = match running_games {
-        RunningGames::LeaveOut => running_game_ids(&config),
-        RunningGames::Include => BTreeSet::new(),
+    if phase == WrapPhase::AfterPlay
+        && let Some(idx) = config.games.iter().position(|g| g.id == id)
+        && config.games[idx].trial.is_none()
+    {
+        let roots = provider_roots_for(&config, config.games[idx].provider);
+        let game = &mut config.games[idx];
+        observe_installed_version_with_roots(game, &roots, chrono::Utc::now());
+        mark_saves_written_by_installed(game);
+    }
+    let running: BTreeSet<GameId> = match phase {
+        WrapPhase::BeforeLaunch => running_game_ids(&config),
+        WrapPhase::AfterPlay => BTreeSet::new(),
     };
     let progress = |_level, message: &str| eprintln!("SaveVault: {message}");
     let options = SyncOptions {

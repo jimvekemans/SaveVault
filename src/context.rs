@@ -1,8 +1,8 @@
 //! Composition root (`AppContext`), startup path resolution, and `ConfigStore` port.
 
 use crate::config::{
-    default_config_path, default_data_dir, load_config, load_config_read_only,
-    redact_url_credentials, save_config,
+    default_config, default_config_path, default_data_dir, load_config,
+    load_config_or_archive, load_config_read_only, redact_url_credentials, save_config,
 };
 use crate::files::{FileAccess, write_file_atomically};
 use crate::models::AppConfig;
@@ -82,16 +82,31 @@ impl ResolvedAppPaths {
     }
 }
 
-/// Persistence port for `AppConfig`, swapped at the composition root for `--preview` / `--detect`.
+/// Persistence port for `AppConfig`, swapped at the composition root for `--preview` / `--detect`
+/// or read-only screenshot verification runs.
 pub trait ConfigStore: Send + Sync {
     fn load(&self, path: &Path) -> Result<AppConfig>;
     fn load_read_only(&self, path: &Path) -> Result<AppConfig> {
         self.load(path)
     }
+    fn load_or_archive(&self, path: &Path) -> (AppConfig, Option<String>) {
+        match self.load(path) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (
+                default_config(),
+                Some(format!(
+                    "Could not read your settings, using defaults: {err}"
+                )),
+            ),
+        }
+    }
     fn save(&self, path: &Path, config: &AppConfig) -> Result<()>;
     fn describe_save(&self, config: &AppConfig) -> String;
     fn preview_artifact(&self) -> Option<&Path> {
         None
+    }
+    fn is_read_only(&self) -> bool {
+        false
     }
 }
 
@@ -108,12 +123,46 @@ impl ConfigStore for LiveConfigStore {
         load_config_read_only(path)
     }
 
+    fn load_or_archive(&self, path: &Path) -> (AppConfig, Option<String>) {
+        load_config_or_archive(path)
+    }
+
     fn save(&self, path: &Path, config: &AppConfig) -> Result<()> {
         save_config(path, config)
     }
 
     fn describe_save(&self, config: &AppConfig) -> String {
         format!("Saved. {} game(s) tracked.", config.games.len())
+    }
+}
+
+/// Read-only `ConfigStore` adapter used for `SAVEVAULT_SCREENSHOT` captures so no
+/// config or secret files on disk are archived, migrated, or rewritten.
+#[derive(Debug, Default)]
+pub struct ReadOnlyConfigStore;
+
+impl ConfigStore for ReadOnlyConfigStore {
+    fn load(&self, path: &Path) -> Result<AppConfig> {
+        load_config_read_only(path)
+    }
+
+    fn load_read_only(&self, path: &Path) -> Result<AppConfig> {
+        load_config_read_only(path)
+    }
+
+    fn save(&self, _path: &Path, _config: &AppConfig) -> Result<()> {
+        Ok(())
+    }
+
+    fn describe_save(&self, config: &AppConfig) -> String {
+        format!(
+            "Read-only mode: {} game(s) active in memory.",
+            config.games.len()
+        )
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
     }
 }
 
@@ -193,6 +242,10 @@ impl ConfigStore for PreviewConfigStore {
     fn preview_artifact(&self) -> Option<&Path> {
         Some(&self.preview_path)
     }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 /// Errors returned when assembling [`AppContext`].
@@ -237,6 +290,10 @@ impl AppContext {
 
     pub fn preview_artifact(&self) -> Option<&Path> {
         self.config_store.preview_artifact()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.config_store.is_read_only()
     }
 }
 
@@ -385,6 +442,31 @@ mod tests {
         assert!(
             !tmp.path().join("config.json.v2.bak").exists(),
             "PreviewConfigStore::load must not create migration backup files"
+        );
+    }
+
+    #[test]
+    fn read_only_config_store_leaves_malformed_and_saved_configs_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        std::fs::write(&cfg_path, "{ not valid json").unwrap();
+
+        let store = ReadOnlyConfigStore;
+        assert!(store.is_read_only());
+        let (_cfg, problem) = store.load_or_archive(&cfg_path);
+        assert!(problem.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "{ not valid json",
+            "ReadOnlyConfigStore::load_or_archive must not archive or overwrite config.json"
+        );
+
+        let mut custom = default_config();
+        custom.repo_name = "changed".to_string();
+        store.save(&cfg_path, &custom).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "{ not valid json"
         );
     }
 }

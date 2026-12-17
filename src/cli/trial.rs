@@ -6,19 +6,17 @@ use super::{
     running_game_ids,
 };
 use crate::context::AppContext;
+use crate::detect::version::detect_installed_version_with_meta;
+use crate::game_version::{
+    provider_roots_for, resolve_last_snapshot_on, version_mismatch,
+};
 use crate::git_ops::Revision;
-use crate::models::{AppConfig, GameEntry, RemoteMode, TrialRevert};
+use crate::models::{AppConfig, GameEntry, RemoteMode, TrialRevert, VersionTracking};
 use crate::sync_engine::list_snapshots;
 use crate::trial::{self, RunningGuard, SettleScope, TrialEnd, TrialOptions};
 use anyhow::Context;
 
 const SNAPSHOT_SEARCH_LIMIT: usize = 1000;
-
-/// Value after `name` (`--revert game`), if the flag is present.
-fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    let at = args.iter().position(|a| a == name)?;
-    args.get(at + 1).map(String::as_str)
-}
 
 fn parse_revert(value: Option<&str>) -> CliResult<TrialRevert> {
     match value {
@@ -61,11 +59,65 @@ pub(super) fn run_trial_start(
     args: &[String],
     output: Output,
 ) -> CliResult<Exit> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut revert_opt: Option<&str> = None;
+    let mut last_on: Option<&str> = None;
+    let mut track_changes = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--track" => {
+                track_changes = true;
+                i += 1;
+            }
+            "--revert" => {
+                let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                    CliError::Usage(
+                        "Missing value after --revert (manual, game, or app).".into(),
+                    )
+                })?;
+                revert_opt = Some(val);
+                i += 2;
+            }
+            "--last-on" => {
+                let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                    CliError::Usage(
+                        "Missing version after --last-on. See --trial-start --help."
+                            .into(),
+                    )
+                })?;
+                last_on = Some(val);
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(CliError::Usage(format!(
+                    "Unknown option for --trial-start: {other}. See --trial-start --help."
+                )));
+            }
+            _ => {
+                positional.push(&args[i]);
+                i += 1;
+            }
+        }
+    }
+    let game_arg = positional.first().copied().ok_or_else(|| {
+        CliError::Usage("Missing game. See --trial-start --help.".into())
+    })?;
+    if last_on.is_some() && positional.len() > 1 {
+        return Err(CliError::Usage(
+            "Pass either <SNAPSHOT> or --last-on <VERSION>, not both.".into(),
+        ));
+    }
+    if positional.len() > 2 {
+        return Err(CliError::Usage(format!(
+            "Unexpected argument: {}. See --trial-start --help.",
+            positional[2]
+        )));
+    }
+    let revert = parse_revert(revert_opt)?;
+
     let (config_path, mut config) = load(ctx)?;
-    let id = find_game_id(&config, arg(args, 1, "game")?)?;
-    let wanted = arg(args, 2, "snapshot id")?;
-    let revert = parse_revert(option_value(args, "--revert"))?;
-    let track_changes = args.iter().any(|a| a == "--track");
+    let id = find_game_id(&config, game_arg)?;
     if running_game_ids(&config).contains(&id) {
         return Err(anyhow::anyhow!(
             "That game is running. Close it first, then start the trial."
@@ -76,14 +128,55 @@ pub(super) fn run_trial_start(
         .games
         .iter()
         .find(|g| g.id == id)
-        .context("game vanished")?;
-    let commit =
-        list_snapshots(&config, &id, &game.active_profile, SNAPSHOT_SEARCH_LIMIT)?
-            .into_iter()
-            .find(|c| c.commit_hash.starts_with(wanted) || c.short_hash == wanted)
-            .with_context(|| {
-                format!("No snapshot '{wanted}' in the active profile. See --history.")
+        .context("game vanished")?
+        .clone();
+    let snapshots =
+        list_snapshots(&config, &id, &game.active_profile, SNAPSHOT_SEARCH_LIMIT)?;
+    let commit = match last_on {
+        Some(ver) => {
+            let rev = resolve_last_snapshot_on(&config, &id, &game.active_profile, ver)
+                .map_err(|err| CliError::Usage(format!("{err:#}")))?;
+            snapshots
+                .into_iter()
+                .find(|c| {
+                    c.commit_hash == rev.as_str()
+                        || c.commit_hash.starts_with(rev.as_str())
+                })
+                .with_context(|| {
+                    format!("No snapshot '{}' in the active profile.", rev.as_str())
+                })?
+        }
+        None => {
+            let wanted = positional.get(1).copied().ok_or_else(|| {
+                CliError::Usage(
+                    "Missing snapshot id (or pass --last-on <VERSION>). See --trial-start --help."
+                        .into(),
+                )
             })?;
+            snapshots
+                .into_iter()
+                .find(|c| c.commit_hash.starts_with(wanted) || c.short_hash == wanted)
+                .with_context(|| {
+                    format!(
+                        "No snapshot '{wanted}' in the active profile. See --history."
+                    )
+                })?
+        }
+    };
+    let installed = if game.version_tracking == VersionTracking::Off {
+        None
+    } else {
+        let roots = provider_roots_for(&config, game.provider);
+        detect_installed_version_with_meta(&game, &roots)
+            .map(|d| d.version)
+            .or_else(|| game.version_state.installed.clone())
+    };
+    let mismatch = version_mismatch(commit.game_version.as_ref(), installed.as_ref());
+    if output == Output::Text
+        && let Some(m) = &mismatch
+    {
+        println!("Warning: {}", m.summary());
+    }
     let opts = TrialOptions {
         revert,
         track_changes,
@@ -96,6 +189,7 @@ pub(super) fn run_trial_start(
     match output {
         Output::Json => print_json(&serde_json::json!({
             "files_put_in_place": files,
+            "version_warning": mismatch.as_ref().map(|m| m.summary()),
             "trial": config.games.iter().find(|g| g.id == id).map(trial_json),
         }))?,
         Output::Text => println!(

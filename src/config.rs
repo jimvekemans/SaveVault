@@ -57,6 +57,9 @@ pub fn default_config() -> AppConfig {
         default_kbm_profile: KbmProfile::default(),
         retroarch_binary: default_retroarch_binary(),
         steam_account_labels: BTreeMap::new(),
+        ui_scale: crate::models::DEFAULT_UI_SCALE,
+        categories: Vec::new(),
+        version_checkpoints: Vec::new(),
     }
 }
 
@@ -547,6 +550,15 @@ fn load_config_inner(
         );
         cfg.chunk_size_mb = 45;
     }
+    let clamped_scale = crate::models::clamp_ui_scale(cfg.ui_scale);
+    if !cfg.ui_scale.is_finite() || (clamped_scale - cfg.ui_scale).abs() > 0.0001 {
+        tracing::info!(
+            key = "ui_scale",
+            clamped_scale,
+            "Normalized out-of-range ui_scale"
+        );
+        cfg.ui_scale = clamped_scale;
+    }
 
     let old_schema = cfg.schema_version;
     // Inline credentials from older versions are picked up here and moved out on save.
@@ -850,5 +862,55 @@ mod tests {
         let msg = note.expect("user should be warned about corrupt secrets");
         assert!(msg.contains("secrets.json"), "{msg}");
         assert!(msg.contains("secrets.json.unreadable-"), "{msg}");
+    }
+
+    #[test]
+    fn game_favorite_categories_and_ui_scale_omit_defaults_and_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut cfg = default_config();
+        cfg.games.push(crate::models::GameEntry {
+            id: crate::models::GameId::new("steam:elden_ring"),
+            name: "Elden Ring".to_string(),
+            game_slug: "elden_ring".to_string(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("saves"),
+            ..Default::default()
+        });
+
+        let default_json = serde_json::to_value(&cfg).unwrap();
+        assert!(default_json.get("ui_scale").is_none());
+        assert!(default_json.get("categories").is_none());
+        assert!(default_json["games"][0].get("favorite").is_none());
+        assert!(default_json["games"][0].get("categories").is_none());
+
+        cfg.ui_scale = 1.35;
+        assert!(cfg.set_game_category(
+            &crate::models::GameId::new("steam:elden_ring"),
+            "RPG",
+            crate::models::CategoryMembership::Assigned,
+        ));
+        assert_eq!(
+            cfg.toggle_game_favorite(&crate::models::GameId::new("steam:elden_ring")),
+            Some(true)
+        );
+        save_config(&cfg_path, &cfg).unwrap();
+
+        let reloaded = load_config(&cfg_path).unwrap();
+        assert!((reloaded.ui_scale - 1.35).abs() < 0.001);
+        assert_eq!(reloaded.categories, vec!["RPG"]);
+        assert!(reloaded.games[0].favorite);
+        assert_eq!(reloaded.games[0].categories, vec!["RPG"]);
+
+        // Out-of-range ui_scale values in config JSON normalize into [0.75, 2.0].
+        for (raw_scale, expected) in [(0.1, 0.75), (9.0, 2.0)] {
+            let mut raw_val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+            raw_val["ui_scale"] = serde_json::json!(raw_scale);
+            fs::write(&cfg_path, serde_json::to_string_pretty(&raw_val).unwrap())
+                .unwrap();
+            let clamped = load_config(&cfg_path).unwrap();
+            assert!((clamped.ui_scale - expected).abs() < 0.001);
+        }
     }
 }

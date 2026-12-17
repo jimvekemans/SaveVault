@@ -6,7 +6,7 @@ use crate::git_ops::{
 use crate::models::GameId;
 use crate::models::{
     AppConfig, AuthMethod, GameEntry, Provider, RemoteMode, RepoGameCatalogEntry,
-    RepoMetadataManifest, SaveStateLabel, SyncSelectionMode,
+    RepoMetadataManifest, SaveStateLabel, SyncSelectionMode, VersionCheckpoint,
 };
 use crate::providers::{scan_provider_libraries, slugify_game_name};
 use crate::safety::{create_safety_backup, extract_archive, is_supported_archive};
@@ -28,6 +28,8 @@ pub struct RepoInspection {
     pub separate_folder_per_provider: bool,
     pub games: Vec<RepoGameCatalogEntry>,
     pub labels: Vec<SaveStateLabel>,
+    pub categories: Vec<String>,
+    pub version_checkpoints: Vec<VersionCheckpoint>,
 }
 
 /// Summary of a full post-reset structure re-instatement.
@@ -121,11 +123,27 @@ pub fn inspect_repository(repo_path: &Path) -> Result<RepoInspection> {
             .then(a.provider.cmp(&b.provider))
     });
 
+    let mut categories: Vec<String> = manifest
+        .as_ref()
+        .map(|m| m.categories.clone())
+        .unwrap_or_default();
+    for g in &games {
+        categories.extend(g.categories.iter().cloned());
+    }
+    crate::models::deduplicate_and_sort_categories(&mut categories);
+
+    let version_checkpoints = manifest
+        .as_ref()
+        .map(|m| m.version_checkpoints.clone())
+        .unwrap_or_default();
+
     Ok(RepoInspection {
         repo_path: repo_path.to_path_buf(),
         separate_folder_per_provider,
         games,
         labels,
+        categories,
+        version_checkpoints,
     })
 }
 
@@ -316,6 +334,9 @@ pub fn reinstate_full_structure(
 
     let inspection = inspect_repository(&config.local_repo_path)?;
     config.separate_folder_per_provider = inspection.separate_folder_per_provider;
+    for cat in &inspection.categories {
+        config.add_category(cat);
+    }
 
     // Discover locally installed games on the newly reset system to map save paths automatically when present.
     let discovered = scan_provider_libraries(&config.provider_libraries);
@@ -352,12 +373,21 @@ pub fn reinstate_full_structure(
         )?;
         outcome.files_restored += restored;
 
+        let mut entry_categories = entry.categories.clone();
+        crate::models::deduplicate_and_sort_categories(&mut entry_categories);
+        for cat in &entry_categories {
+            config.add_category(cat);
+        }
+
         if let Some(existing) = config.games.iter_mut().find(|g| g.id == entry.id) {
             existing.save_dir = target_save_dir;
             existing.sync_selection = entry.sync_selection.clone();
             existing.sync_across_providers = entry.sync_across_providers;
             if entry.active_save_label.is_some() {
                 existing.active_save_label = entry.active_save_label.clone();
+            }
+            if existing.categories.is_empty() && !entry_categories.is_empty() {
+                existing.categories = entry_categories;
             }
             existing.last_synced_at = Some(Utc::now());
             existing.last_sync_status = Some(format!("Re-instated {restored} file(s)"));
@@ -377,6 +407,9 @@ pub fn reinstate_full_structure(
                 last_synced_at: Some(Utc::now()),
                 last_sync_status: Some(format!("Re-instated {restored} file(s)")),
                 active_save_label: entry.active_save_label.clone(),
+                favorite: entry.favorite,
+                categories: entry_categories,
+                version_tracking: entry.version_tracking,
 
                 ..Default::default()
             });
@@ -395,6 +428,30 @@ pub fn reinstate_full_structure(
         if existing_label_keys.insert((lbl.game_id.clone(), lbl.commit_hash.clone())) {
             config.save_state_labels.push(lbl);
             outcome.labels_restored += 1;
+        }
+    }
+
+    let mut existing_cp_keys: BTreeSet<(GameId, String, String, String)> = config
+        .version_checkpoints
+        .iter()
+        .map(|cp| {
+            (
+                cp.game_id.clone(),
+                cp.profile_id.clone(),
+                cp.version.key.as_str().to_string(),
+                cp.commit_hash.clone(),
+            )
+        })
+        .collect();
+    for cp in inspection.version_checkpoints {
+        let key = (
+            cp.game_id.clone(),
+            cp.profile_id.clone(),
+            cp.version.key.as_str().to_string(),
+            cp.commit_hash.clone(),
+        );
+        if existing_cp_keys.insert(key) {
+            config.version_checkpoints.push(cp);
         }
     }
 

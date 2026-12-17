@@ -18,7 +18,7 @@ jobs:
     # so it must not need a newer glibc than this one has.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Packaging and test tools
         run: |
           sudo apt-get update
@@ -68,7 +68,7 @@ jobs:
           kill "$xvfb_pid" || true
           echo "exit status: $status"
           test "$status" -eq 124
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: linux
           path: |
@@ -79,7 +79,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust toolchain
         run: |
           rustup update stable
@@ -101,7 +101,7 @@ jobs:
             if ($run.ExitCode -ne 0) { throw "save_game_manager.exe $check exited with $($run.ExitCode)" }
           }
           if (-not (Select-String -Path out.txt -Pattern '^Git: bundled git' -Quiet)) { throw 'the bundled git was not used' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows
           path: dist/*.zip
@@ -110,13 +110,13 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust toolchain
         run: |
           rustup update stable
           rustup default stable
       - name: Reuse the git built for the app
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: target/macos-git
           key: macos-git-${{ hashFiles('scripts/build_macos.sh') }}
@@ -130,7 +130,7 @@ jobs:
           PATH=/nonexistent "$app" --check-git https://github.com/${{ github.repository }} | tee check-git.txt
           grep -q '^Git: bundled git' check-git.txt
           lipo -archs target/macos/dmg/SaveVault.app/Contents/Resources/git/bin/git
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: macos
           path: dist/*.dmg
@@ -143,7 +143,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true

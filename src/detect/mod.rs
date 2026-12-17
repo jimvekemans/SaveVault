@@ -14,6 +14,7 @@ pub mod heuristics;
 pub mod mods;
 pub mod template;
 pub mod title;
+pub mod version;
 
 use crate::chunker::normalize_rel_path;
 use crate::models::{AccountSync, GameId};

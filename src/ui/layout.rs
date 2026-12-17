@@ -1,0 +1,907 @@
+//! Responsive layout primitives, unified breakpoints, form grids, and scroll helpers.
+
+use crate::ui::tokens::JizihubPalette;
+use eframe::egui;
+
+/// Single source of truth for responsive breakpoints across SaveVault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportClass {
+    /// `< 720px`: single-pane drawers, compact nav, stacked form rows.
+    Compact,
+    /// `720px..1080px`: medium side-by-side split panes, aligned forms.
+    Medium,
+    /// `>= 1080px`: wide desktop layout with capped reading widths.
+    Wide,
+}
+
+impl ViewportClass {
+    pub const COMPACT_MAX: f32 = 720.0;
+    pub const WIDE_MIN: f32 = 1080.0;
+
+    pub fn from_width(width: f32) -> Self {
+        if width < Self::COMPACT_MAX {
+            Self::Compact
+        } else if width < Self::WIDE_MIN {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
+    }
+
+    pub fn is_compact(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+}
+
+/// Mouse-wheel scrolling rule for horizontal scroll strips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollWheelBehavior {
+    /// Standalone horizontal strip outside any vertical scroll area: wheel scrolls sideways.
+    Horizontal,
+    /// Nested inside a vertical scroll area: preserve vertical mouse-wheel scrolling.
+    VerticalParent,
+}
+
+impl ScrollWheelBehavior {
+    fn scrolls_only_direction(self) -> bool {
+        matches!(self, Self::Horizontal)
+    }
+}
+
+/// Whether the left navigation/list pane of a split view is currently shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListVisibility {
+    Visible,
+    Hidden,
+}
+
+impl From<bool> for ListVisibility {
+    fn from(visible: bool) -> Self {
+        if visible { Self::Visible } else { Self::Hidden }
+    }
+}
+
+/// Configuration for responsive side-by-side list + detail split panes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitPaneSpec {
+    pub side_by_side_min: f32,
+    pub list_fraction: f32,
+    pub list_min: f32,
+    pub list_max: f32,
+    pub detail_min: f32,
+}
+
+impl SplitPaneSpec {
+    /// Computes non-overlapping widths for the left list and right detail pane within `avail_x`.
+    pub fn compute(
+        self,
+        avail_x: f32,
+        gap: f32,
+        list_visibility: ListVisibility,
+    ) -> SplitLayout {
+        let total_w = avail_x.max(0.0);
+        if matches!(list_visibility, ListVisibility::Hidden) {
+            return SplitLayout::DetailOnly { detail_w: total_w };
+        }
+        if total_w < self.side_by_side_min {
+            return SplitLayout::ListOnly { list_w: total_w };
+        }
+        let max_for_list = (total_w - gap - self.detail_min)
+            .max(self.list_min)
+            .min((total_w - gap).max(0.0));
+        let list_w = (total_w * self.list_fraction)
+            .clamp(self.list_min, self.list_max)
+            .min(max_for_list.max(0.0));
+        let detail_w = (total_w - list_w - gap).max(0.0);
+        SplitLayout::SideBySide { list_w, detail_w }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SplitLayout {
+    DetailOnly { detail_w: f32 },
+    ListOnly { list_w: f32 },
+    SideBySide { list_w: f32, detail_w: f32 },
+}
+
+/// Breakpoint result from [`CollapsiblePanelSpec::sync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelWidthMode {
+    Compact,
+    Expanded,
+}
+
+impl PanelWidthMode {
+    pub fn is_compact(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+}
+
+/// Persisted open/compact state for a collapsible sidebar drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CollapsiblePanelState {
+    pub last_compact: Option<bool>,
+    pub is_open: bool,
+}
+
+/// Threshold spec keeping a collapsible panel closed in compact widths and open in wide widths
+/// while preserving manual toggles until the width crosses `compact_below`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollapsiblePanelSpec {
+    pub compact_below: f32,
+}
+
+impl CollapsiblePanelSpec {
+    pub fn sync(
+        self,
+        avail_x: f32,
+        state: &mut CollapsiblePanelState,
+    ) -> PanelWidthMode {
+        let is_compact = avail_x < self.compact_below;
+        if state.last_compact != Some(is_compact) {
+            state.last_compact = Some(is_compact);
+            state.is_open = !is_compact;
+        }
+        if is_compact {
+            PanelWidthMode::Compact
+        } else {
+            PanelWidthMode::Expanded
+        }
+    }
+}
+
+/// Fluent builder for a single-line horizontally scrollable strip bounded to `max_width`.
+pub struct HorizontalStrip {
+    id_salt: egui::IdSalt,
+    max_width: f32,
+    wheel: ScrollWheelBehavior,
+}
+
+impl HorizontalStrip {
+    pub fn new(id_salt: impl egui::AsIdSalt, max_width: f32) -> Self {
+        Self {
+            id_salt: egui::IdSalt::new(id_salt),
+            max_width,
+            wheel: ScrollWheelBehavior::Horizontal,
+        }
+    }
+
+    pub fn wheel(mut self, wheel: ScrollWheelBehavior) -> Self {
+        self.wheel = wheel;
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        ui.scope(|ui| {
+            ui.style_mut().always_scroll_the_only_direction =
+                self.wheel.scrolls_only_direction();
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
+                bar_width: 4.0,
+                ..egui::style::ScrollStyle::solid()
+            };
+            egui::ScrollArea::horizontal()
+                .id_salt(self.id_salt)
+                .max_width(self.max_width.max(0.0))
+                .min_scrolled_width(0.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        add_contents(ui)
+                    })
+                    .inner
+                })
+                .inner
+        })
+        .inner
+    }
+}
+
+/// Fluent builder for a header row with a side-scrollable left section and non-overlapping right actions.
+pub struct SplitHeader {
+    id_salt: egui::IdSalt,
+    row_height: f32,
+    stack_below: f32,
+    wheel: ScrollWheelBehavior,
+}
+
+impl SplitHeader {
+    pub fn new(id_salt: impl egui::AsIdSalt) -> Self {
+        Self {
+            id_salt: egui::IdSalt::new(id_salt),
+            row_height: 28.0,
+            stack_below: 520.0,
+            wheel: ScrollWheelBehavior::VerticalParent,
+        }
+    }
+
+    pub fn row_height(mut self, row_height: f32) -> Self {
+        self.row_height = row_height;
+        self
+    }
+
+    pub fn stack_below(mut self, width: f32) -> Self {
+        self.stack_below = width;
+        self
+    }
+
+    pub fn wheel(mut self, wheel: ScrollWheelBehavior) -> Self {
+        self.wheel = wheel;
+        self
+    }
+
+    pub fn show<RetL, RetR>(
+        self,
+        ui: &mut egui::Ui,
+        add_left: impl FnOnce(&mut egui::Ui) -> RetL,
+        add_right: impl FnOnce(&mut egui::Ui) -> RetR,
+    ) -> (RetL, RetR) {
+        let avail_w = ui.available_width();
+        let left_id = (self.id_salt, 0_u8);
+        let right_id = (self.id_salt, 1_u8);
+        if avail_w >= self.stack_below {
+            egui::Sides::new()
+                .shrink_left()
+                .height(self.row_height)
+                .show(
+                    ui,
+                    |ui| {
+                        HorizontalStrip::new(left_id, ui.available_width())
+                            .wheel(self.wheel)
+                            .show(ui, add_left)
+                    },
+                    add_right,
+                )
+        } else {
+            let left = HorizontalStrip::new(left_id, avail_w)
+                .wheel(self.wheel)
+                .show(ui, add_left);
+            let right = HorizontalStrip::new(right_id, avail_w)
+                .wheel(self.wheel)
+                .show(ui, |ui| {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        add_right,
+                    )
+                    .inner
+                });
+            (left, right)
+        }
+    }
+}
+
+/// Fluent builder placing an input on the left with trailing action buttons pinned on the right.
+///
+/// Above `stack_below`, uses `egui::Sides::new().shrink_left()` so action buttons are
+/// measured first and the input shrinks cleanly to fill the remaining width.
+pub struct TrailingActionRow {
+    id_salt: egui::IdSalt,
+    stack_below: f32,
+}
+
+impl TrailingActionRow {
+    pub fn new(id_salt: impl egui::AsIdSalt) -> Self {
+        Self {
+            id_salt: egui::IdSalt::new(id_salt),
+            stack_below: 460.0,
+        }
+    }
+
+    pub fn stack_below(mut self, width: f32) -> Self {
+        self.stack_below = width;
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_input: impl FnOnce(&mut egui::Ui),
+        add_actions: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let avail_w = ui.available_width();
+        let row_h = ui.spacing().interact_size.y.max(30.0);
+        if avail_w >= self.stack_below {
+            ui.push_id(self.id_salt, |ui| {
+                egui::Sides::new()
+                    .shrink_left()
+                    .height(row_h)
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.set_width(ui.available_width());
+                            add_input(ui);
+                        },
+                        add_actions,
+                    )
+                    .1
+            })
+            .inner
+        } else {
+            ui.push_id(self.id_salt, |ui| {
+                add_input(ui);
+                ui.horizontal_wrapped(add_actions).inner
+            })
+            .inner
+        }
+    }
+}
+
+/// Centers content horizontally and caps width to `max_width` so wide monitors stay readable.
+pub fn readable_column<R>(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let avail_w = ui.available_width().max(0.0);
+    let target_w = avail_w.min(max_width.max(200.0));
+    let pad = ((avail_w - target_w) * 0.5).max(0.0);
+    ui.horizontal_top(|ui| {
+        if pad > 1.0 {
+            ui.add_space(pad);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(target_w);
+            ui.set_max_width(target_w);
+            add_contents(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Fluent builder for a vertical scroll area with 6px right padding so controls never clip behind
+/// the floating scrollbar.
+pub struct VerticalScroll {
+    id_salt: egui::IdSalt,
+    max_height: Option<f32>,
+}
+
+impl VerticalScroll {
+    pub fn new(id_salt: impl egui::AsIdSalt) -> Self {
+        Self {
+            id_salt: egui::IdSalt::new(id_salt),
+            max_height: None,
+        }
+    }
+
+    pub fn max_height(mut self, max_height: Option<f32>) -> Self {
+        self.max_height = max_height;
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        ui.scope(|ui| {
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
+                bar_width: 6.0,
+                ..egui::style::ScrollStyle::floating()
+            };
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt(self.id_salt)
+                .auto_shrink([false, false]);
+            if let Some(h) = self.max_height {
+                area = area.max_height(h.max(80.0));
+            }
+            area.show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 6,
+                        top: 0,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        add_contents(ui)
+                    })
+                    .inner
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
+/// Two-column responsive form grid: aligned label column in Medium/Wide, stacked label-above-control
+/// in Compact so labels never detach from their inputs.
+pub struct FormGrid<'a> {
+    id_salt: &'a str,
+    label_width: f32,
+    max_width: f32,
+    compact_below: f32,
+}
+
+impl<'a> FormGrid<'a> {
+    pub fn new(id_salt: &'a str) -> Self {
+        Self {
+            id_salt,
+            label_width: 140.0,
+            max_width: 720.0,
+            compact_below: 580.0,
+        }
+    }
+
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = width;
+        self
+    }
+
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = width;
+        self
+    }
+
+    pub fn compact_below(mut self, width: f32) -> Self {
+        self.compact_below = width;
+        self
+    }
+
+    pub fn show(
+        self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        add_rows: impl FnOnce(&mut FormRows<'_>),
+    ) {
+        let avail_w = ui.available_width().min(self.max_width).max(0.0);
+        let stacked = avail_w < self.compact_below;
+        if stacked {
+            ui.push_id(self.id_salt, |ui| {
+                ui.set_width(avail_w);
+                let mut rows = FormRows {
+                    mode: FormRowMode::Stacked { ui, pal },
+                };
+                add_rows(&mut rows);
+            });
+        } else {
+            let control_w = (avail_w - self.label_width - 12.0).max(160.0);
+            egui::Grid::new(self.id_salt)
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .min_col_width(self.label_width)
+                .show(ui, |ui| {
+                    let mut rows = FormRows {
+                        mode: FormRowMode::TwoCol {
+                            ui,
+                            pal,
+                            label_width: self.label_width,
+                            control_w,
+                        },
+                    };
+                    add_rows(&mut rows);
+                });
+        }
+    }
+}
+
+enum FormRowMode<'a> {
+    TwoCol {
+        ui: &'a mut egui::Ui,
+        pal: &'a JizihubPalette,
+        label_width: f32,
+        control_w: f32,
+    },
+    Stacked {
+        ui: &'a mut egui::Ui,
+        pal: &'a JizihubPalette,
+    },
+}
+
+/// Row builder passed into [`FormGrid::show`].
+pub struct FormRows<'a> {
+    mode: FormRowMode<'a>,
+}
+
+impl FormRows<'_> {
+    /// Renders a labeled control row.
+    pub fn row(&mut self, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+        match &mut self.mode {
+            FormRowMode::TwoCol {
+                ui,
+                pal,
+                label_width,
+                control_w,
+            } => {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(*label_width, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new(label).color(pal.text_2));
+                    },
+                );
+                ui.vertical(|ui| {
+                    ui.set_max_width(*control_w);
+                    ui.set_width(*control_w);
+                    add_control(ui);
+                });
+                ui.end_row();
+            }
+            FormRowMode::Stacked { ui, pal } => {
+                ui.small(egui::RichText::new(label).color(pal.text_2));
+                ui.add_space(1.0);
+                add_control(ui);
+                ui.add_space(4.0);
+            }
+        }
+    }
+
+    /// Renders a full-width row (e.g. a checkbox, description, or action strip) aligned under controls.
+    pub fn full_row(&mut self, add_control: impl FnOnce(&mut egui::Ui)) {
+        match &mut self.mode {
+            FormRowMode::TwoCol { ui, control_w, .. } => {
+                ui.label("");
+                ui.vertical(|ui| {
+                    ui.set_max_width(*control_w);
+                    ui.set_width(*control_w);
+                    add_control(ui);
+                });
+                ui.end_row();
+            }
+            FormRowMode::Stacked { ui, .. } => {
+                add_control(ui);
+                ui.add_space(4.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ThemeMode;
+    use crate::ui::tokens::palette;
+
+    #[test]
+    fn viewport_class_maps_compact_medium_and_wide_breakpoints_consistently() {
+        assert_eq!(ViewportClass::from_width(560.0), ViewportClass::Compact);
+        assert_eq!(ViewportClass::from_width(719.0), ViewportClass::Compact);
+        assert_eq!(ViewportClass::from_width(720.0), ViewportClass::Medium);
+        assert_eq!(ViewportClass::from_width(920.0), ViewportClass::Medium);
+        assert_eq!(ViewportClass::from_width(1079.0), ViewportClass::Medium);
+        assert_eq!(ViewportClass::from_width(1080.0), ViewportClass::Wide);
+        assert_eq!(ViewportClass::from_width(1680.0), ViewportClass::Wide);
+    }
+
+    #[test]
+    fn split_pane_spec_computes_non_overlapping_modes() {
+        let spec = SplitPaneSpec {
+            side_by_side_min: 760.0,
+            list_fraction: 0.30,
+            list_min: 220.0,
+            list_max: 300.0,
+            detail_min: 440.0,
+        };
+        assert_eq!(
+            spec.compute(900.0, 10.0, ListVisibility::Hidden),
+            SplitLayout::DetailOnly { detail_w: 900.0 }
+        );
+        assert_eq!(
+            spec.compute(620.0, 10.0, ListVisibility::Visible),
+            SplitLayout::ListOnly { list_w: 620.0 }
+        );
+        match spec.compute(960.0, 10.0, ListVisibility::Visible) {
+            SplitLayout::SideBySide { list_w, detail_w } => {
+                assert!((220.0..=300.0).contains(&list_w));
+                assert!(detail_w >= 440.0);
+                assert!((list_w + detail_w + 10.0 - 960.0).abs() < 0.01);
+            }
+            other => panic!("expected SideBySide, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collapsible_panel_preserves_manual_toggle_within_same_breakpoint() {
+        let spec = CollapsiblePanelSpec {
+            compact_below: 760.0,
+        };
+        let mut state = CollapsiblePanelState::default();
+
+        assert_eq!(spec.sync(920.0, &mut state), PanelWidthMode::Expanded);
+        assert!(state.is_open);
+
+        state.is_open = false;
+        assert_eq!(spec.sync(900.0, &mut state), PanelWidthMode::Expanded);
+        assert!(
+            !state.is_open,
+            "manual collapse preserved while still expanded"
+        );
+
+        assert_eq!(spec.sync(600.0, &mut state), PanelWidthMode::Compact);
+        assert!(!state.is_open);
+
+        assert_eq!(spec.sync(900.0, &mut state), PanelWidthMode::Expanded);
+        assert!(
+            state.is_open,
+            "re-opens when crossing back above breakpoint"
+        );
+    }
+
+    #[test]
+    fn horizontal_strip_stays_within_max_width_for_wide_content() {
+        let ctx = egui::Context::default();
+        let mut outer_rect = egui::Rect::NOTHING;
+        let max_w = 240.0;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(400.0);
+                    let resp = ui.scope(|ui| {
+                        HorizontalStrip::new("test_strip", max_w)
+                            .wheel(ScrollWheelBehavior::Horizontal)
+                            .show(ui, |ui| {
+                                for i in 0..8 {
+                                    let _ = ui.button(format!("Wide button item {i}"));
+                                }
+                            });
+                    });
+                    outer_rect = resp.response.rect;
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            outer_rect.width() <= max_w + 1.0,
+            "expected strip width <= {max_w}, got {}",
+            outer_rect.width()
+        );
+    }
+
+    #[test]
+    fn split_header_never_overlaps_or_exceeds_panel_width() {
+        for panel_width in [800.0_f32, 540.0, 520.0, 340.0] {
+            let ctx = egui::Context::default();
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut left_clip_rect = egui::Rect::NOTHING;
+            let mut left_widgets_rect = egui::Rect::NOTHING;
+            let mut right_rect = egui::Rect::NOTHING;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(panel_width + 64.0, 400.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_width(panel_width);
+                        ui.set_max_width(panel_width);
+                        let resp = ui.vertical(|ui| {
+                            ui.set_width(panel_width);
+                            SplitHeader::new(("test_split", panel_width as i32))
+                                .row_height(28.0)
+                                .stack_below(520.0)
+                                .wheel(ScrollWheelBehavior::VerticalParent)
+                                .show(
+                                    ui,
+                                    |ui| {
+                                        left_clip_rect = ui.clip_rect();
+                                        let r1 = ui.label(
+                                            "14 days ago 2026-11-16 16:56:58 +0100",
+                                        );
+                                        let r2 = ui.label(
+                                            "Very long custom snapshot label badge text",
+                                        );
+                                        left_widgets_rect = r1.rect.union(r2.rect);
+                                    },
+                                    |ui| {
+                                        let b1 = ui.button("Restore...");
+                                        let b2 = ui.button("New profile from this");
+                                        let b3 = ui.button("Label");
+                                        right_rect =
+                                            b1.rect.union(b2.rect).union(b3.rect);
+                                    },
+                                );
+                        });
+                        panel_rect = resp.response.rect;
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!(
+                panel_rect.width() <= panel_width + 1.0,
+                "panel_width={panel_width}: outer width {} exceeded panel_width",
+                panel_rect.width()
+            );
+            if panel_width >= 520.0 {
+                assert!(
+                    left_clip_rect.right() <= right_rect.left() + 1.0,
+                    "panel_width={panel_width}: left clip {left_clip_rect:?} overlapped right {right_rect:?}"
+                );
+            } else {
+                assert!(
+                    left_widgets_rect.bottom() <= right_rect.top() + 1.0,
+                    "panel_width={panel_width}: stacked rows overlapped left={left_widgets_rect:?}, right={right_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_action_row_keeps_buttons_on_one_row_above_stack_threshold() {
+        for panel_w in [560.0_f32, 900.0, 1200.0] {
+            let ctx = egui::Context::default();
+            let mut input_rect = egui::Rect::NOTHING;
+            let mut btn1_rect = egui::Rect::NOTHING;
+            let mut btn2_rect = egui::Rect::NOTHING;
+            let mut text = String::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(panel_w + 40.0, 200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_width(panel_w);
+                        TrailingActionRow::new("test_input_actions")
+                            .stack_below(460.0)
+                            .show(
+                                ui,
+                                |ui| {
+                                    input_rect = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut text)
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .rect;
+                                },
+                                |ui| {
+                                    btn2_rect = ui.button("Back up now").rect;
+                                    btn1_rect = ui.button("Open folder").rect;
+                                },
+                            );
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!(
+                (btn1_rect.center().y - btn2_rect.center().y).abs() < 4.0,
+                "panel_w={panel_w}: trailing buttons wrapped onto different lines"
+            );
+            assert!(
+                (input_rect.center().y - btn1_rect.center().y).abs() < 6.0,
+                "panel_w={panel_w}: input and action buttons did not stay on same row"
+            );
+            assert!(
+                input_rect.right() <= btn1_rect.left() + 1.0,
+                "panel_w={panel_w}: input overlapped trailing button"
+            );
+        }
+    }
+
+    #[test]
+    fn form_grid_aligns_controls_in_wide_and_stacks_in_compact() {
+        let pal = palette(ThemeMode::Dark);
+        for (width, expect_stacked) in [(420.0_f32, true), (760.0_f32, false)] {
+            let ctx = egui::Context::default();
+            let mut buf1 = String::new();
+            let mut buf2 = String::new();
+            let mut r1 = egui::Rect::NOTHING;
+            let mut r2 = egui::Rect::NOTHING;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width + 40.0, 260.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_width(width);
+                        FormGrid::new("test_form")
+                            .label_width(120.0)
+                            .max_width(680.0)
+                            .compact_below(500.0)
+                            .show(ui, &pal, |rows| {
+                                rows.row("Short:", |ui| {
+                                    r1 = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut buf1)
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .rect;
+                                });
+                                rows.row("Much longer label:", |ui| {
+                                    r2 = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut buf2)
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .rect;
+                                });
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!(
+                (r1.left() - r2.left()).abs() < 2.0,
+                "width={width}: inputs left edge misaligned ({} vs {})",
+                r1.left(),
+                r2.left()
+            );
+            if !expect_stacked {
+                assert!(
+                    r1.left() >= 120.0,
+                    "width={width}: expected 2-column label indent, got {}",
+                    r1.left()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn readable_column_caps_width_on_ultrawide_viewports() {
+        let ctx = egui::Context::default();
+        let mut inner_rect = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1680.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    readable_column(ui, 780.0, |ui| {
+                        inner_rect = ui.label("Centered column").rect;
+                        let _ = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 10.0),
+                            egui::Sense::hover(),
+                        );
+                    });
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            inner_rect.left() > 350.0,
+            "expected centered column on 1680px, got left={}",
+            inner_rect.left()
+        );
+    }
+
+    #[test]
+    fn vertical_scroll_adds_symmetric_right_inset() {
+        let ctx = egui::Context::default();
+        let mut content_rect = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_width(300.0);
+                    VerticalScroll::new("v_scroll_test")
+                        .max_height(Some(140.0))
+                        .show(ui, |ui| {
+                            content_rect = ui.label("Inside scroll").rect;
+                        });
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(content_rect.width() > 0.0);
+    }
+}

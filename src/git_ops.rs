@@ -1096,6 +1096,8 @@ pub fn list_commits_for_paths(
             machine: parse_machine_trailer(body),
             unix_time: unix.trim().parse().unwrap_or(0),
             size_bytes: None,
+            game_version: None,
+            checkpoint_of: None,
         });
     }
 
@@ -1437,6 +1439,88 @@ pub fn read_file_at(
         .ok()
         .filter(|o| o.status.success())
         .map(|o| o.stdout)
+}
+
+/// Reads multiple `<rev>:<path>` blobs in a single `git cat-file --batch` invocation.
+/// Missing or non-blob objects yield `None` at the corresponding index.
+pub fn read_blobs_at(
+    repo_path: &Path,
+    specs: &[String],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+    let mut cmd = git_base(repo_path);
+    cmd.args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().context("Failed to run git cat-file --batch")?;
+    let mut stdin = child.stdin.take().context("git cat-file missing stdin")?;
+    let stdout = child.stdout.take().context("git cat-file missing stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut out = Vec::with_capacity(specs.len());
+
+    let pipe_res: Result<()> = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            let mut buf = BufWriter::new(&mut stdin);
+            for spec in specs {
+                writeln!(buf, "{spec}")?;
+            }
+            buf.flush()?;
+            drop(buf);
+            drop(stdin);
+            Ok(())
+        });
+
+        let mut header = String::new();
+        for _ in specs {
+            header.clear();
+            let read = reader.read_line(&mut header)?;
+            if read == 0 {
+                break;
+            }
+            let line = header.trim_end_matches(['\r', '\n']);
+            let mut parts = line.split_ascii_whitespace();
+            let parsed = match (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                (Some(_oid), Some(kind), Some(size_str), None) => {
+                    size_str.parse::<usize>().ok().map(|sz| (kind, sz))
+                }
+                _ => None,
+            };
+            match parsed {
+                Some((kind, size)) => {
+                    let mut bytes = vec![0u8; size];
+                    reader.read_exact(&mut bytes)?;
+                    let mut lf = [0u8; 1];
+                    reader.read_exact(&mut lf)?;
+                    if kind == "blob" {
+                        out.push(Some(bytes));
+                    } else {
+                        out.push(None);
+                    }
+                }
+                None => out.push(None),
+            }
+        }
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("git cat-file writer thread panicked"))?
+            .context("Failed while streaming specs to git cat-file")?;
+        Ok(())
+    });
+
+    let status = child.wait()?;
+    pipe_res?;
+    if !status.success() {
+        bail!("git cat-file --batch failed with {status}");
+    }
+    while out.len() < specs.len() {
+        out.push(None);
+    }
+    Ok(out)
 }
 
 /// Extracts `relative_path` as it was at `rev` into `dst_dir` (which receives the
@@ -1980,6 +2064,30 @@ mod tests {
             "expected raw {} > compressed disk {}",
             entry.raw_bytes,
             entry.disk_bytes
+        );
+    }
+
+    #[test]
+    fn read_blobs_at_handles_mixed_present_and_missing_specs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        let game = repo.join("steam/alpha");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("a.txt"), b"first").unwrap();
+        let c1 = commit_all_if_changed(&repo, "one").unwrap().unwrap();
+        fs::write(game.join("b.txt"), b"second").unwrap();
+        let c2 = commit_all_if_changed(&repo, "two").unwrap().unwrap();
+
+        let specs = vec![
+            format!("{c1}:steam/alpha/a.txt"),
+            format!("{c1}:steam/alpha/b.txt"),
+            format!("{c2}:steam/alpha/b.txt"),
+        ];
+        let blobs = read_blobs_at(&repo, &specs).unwrap();
+        assert_eq!(
+            blobs,
+            vec![Some(b"first".to_vec()), None, Some(b"second".to_vec()),]
         );
     }
 }

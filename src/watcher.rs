@@ -1,8 +1,10 @@
 //! Background watcher: notices when tracked games start and stop, and when their save
 //! files change, so SaveVault can snapshot right after a play session without being asked.
 
+use crate::detect::version::detect_installed_version_with_meta;
+use crate::game_version::provider_roots_for;
 use crate::models::GameId;
-use crate::models::{AppConfig, GameEntry, Provider};
+use crate::models::{AppConfig, GameEntry, Provider, VersionKey, VersionTracking};
 use crate::sync_engine::{LiveState, live_state};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -272,6 +274,10 @@ pub enum WatchEvent {
     Session(SessionEvent),
     /// Fresh live states for tracked games (used for "new progress" badges).
     LiveStates(HashMap<GameId, LiveState>),
+    /// Installed game version changed for a game with version tracking enabled.
+    VersionChanged {
+        game_id: GameId,
+    },
 }
 
 /// Handle to the background watcher thread.
@@ -316,6 +322,7 @@ pub fn spawn_watcher(
             let mut lister = ProcessLister::new();
             let mut tracker = SessionTracker::new(2);
             let mut last_files: Option<Instant> = None;
+            let mut last_versions: HashMap<GameId, VersionKey> = HashMap::new();
 
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -346,6 +353,32 @@ pub fn spawn_watcher(
                         .collect();
                     if tx.send(WatchEvent::LiveStates(states)).is_err() {
                         return;
+                    }
+                    for g in config.games.iter().filter(|g| {
+                        !g.is_placeholder()
+                            && g.version_tracking != VersionTracking::Off
+                    }) {
+                        let roots = provider_roots_for(&config, g.provider);
+                        let Some(detected) =
+                            detect_installed_version_with_meta(g, &roots)
+                        else {
+                            continue;
+                        };
+                        let key = detected.version.key;
+                        let remembered = last_versions.get(&g.id).or_else(|| {
+                            g.version_state.installed.as_ref().map(|v| &v.key)
+                        });
+                        if let Some(prev) = remembered
+                            && *prev != key
+                            && tx
+                                .send(WatchEvent::VersionChanged {
+                                    game_id: g.id.clone(),
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                        last_versions.insert(g.id.clone(), key);
                     }
                     woke = true;
                 }

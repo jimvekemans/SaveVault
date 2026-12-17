@@ -23,3 +23,9 @@ Check system prerequisites, config readability, and file permissions:
 Corrupt file protection:
   If config.json or secrets.json cannot be parsed, SaveVault archives the corrupt
   file alongside a timestamped .unreadable-* backup and refuses to overwrite it.
+
+Per-game version tracking fields (inside each game entry in config.json):
+  - version_tracking: "Off" (default), "Auto" (read Steam/Heroic/Legendary/Nile build),
+                      or "Manual" (use manual_version). Controlled via --game-version.
+  - manual_version:   Optional player-entered version string (wins over launcher detection).
+  - version_checkpoints: Pinned "last save on version X" commits shared in sgm_repo_metadata.json.

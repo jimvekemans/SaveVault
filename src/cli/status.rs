@@ -3,8 +3,10 @@
 use super::{CliResult, Exit, Output, load_db, print_json, running_game_ids};
 use crate::config::redact_url_credentials;
 use crate::context::AppContext;
+use crate::detect::version::detect_installed_version_with_meta;
+use crate::game_version::provider_roots_for;
 use crate::git_program::git_program;
-use crate::models::{AppConfig, GameEntry, GameId, Platform};
+use crate::models::{AppConfig, GameEntry, GameId, Platform, VersionTracking};
 use crate::providers::find_multi_provider_groups;
 use crate::steam_accounts::{display_name_of, gather_steam_accounts};
 use crate::sync_engine::{
@@ -65,6 +67,19 @@ fn status_as_json(
                     })
                 })
                 .collect();
+            let game_version = if g.version_tracking == VersionTracking::Off {
+                None
+            } else {
+                let roots = provider_roots_for(config, g.provider);
+                detect_installed_version_with_meta(g, &roots)
+                    .map(|d| d.version)
+                    .or_else(|| g.version_state.installed.clone())
+            };
+            let version_tracking = match g.version_tracking {
+                VersionTracking::Off => "off",
+                VersionTracking::Auto => "auto",
+                VersionTracking::Manual => "manual",
+            };
             serde_json::json!({
                 "id": g.id,
                 "name": g.name,
@@ -77,6 +92,8 @@ fn status_as_json(
                 "save_dir": g.save_dir,
                 "active_profile": g.active_profile,
                 "conflict": g.sync_state.conflict.is_some(),
+                "version_tracking": version_tracking,
+                "game_version": game_version,
                 "trial": g.trial.as_ref().map(|t| serde_json::json!({
                     "description": t.source_label,
                     "started_at": t.started_at,
@@ -221,6 +238,21 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
                 })
                 .collect();
             println!("      steam accounts: {}", formatted.join(", "));
+        }
+        if g.version_tracking != VersionTracking::Off {
+            let roots = provider_roots_for(config, g.provider);
+            let detected = detect_installed_version_with_meta(g, &roots)
+                .map(|d| d.version)
+                .or_else(|| g.version_state.installed.clone());
+            match detected {
+                Some(v) => {
+                    println!("      version: {} ({})", v.name, v.source.display_name())
+                }
+                None => println!(
+                    "      version: not reported ({})",
+                    g.version_tracking.display_name()
+                ),
+            }
         }
         println!(
             "      repository folder: {}",

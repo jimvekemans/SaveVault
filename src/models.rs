@@ -538,6 +538,164 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Opaque comparison key for one installed game version (e.g. Steam build id or version tag).
+/// Serializes as a plain string.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct VersionKey(String);
+
+impl VersionKey {
+    pub fn new(key: impl Into<String>) -> Self {
+        VersionKey(key.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Display for VersionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for VersionKey {
+    fn from(key: &str) -> Self {
+        VersionKey(key.to_string())
+    }
+}
+
+impl From<String> for VersionKey {
+    fn from(key: String) -> Self {
+        VersionKey(key)
+    }
+}
+
+impl std::borrow::Borrow<str> for VersionKey {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for VersionKey {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for VersionKey {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Whether SaveVault records which game version each snapshot was made on.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum VersionTracking {
+    #[default]
+    Off,
+    /// Read the installed version from the launcher (manual value wins when set).
+    Auto,
+    /// Only use the version the player typed.
+    Manual,
+}
+
+impl VersionTracking {
+    pub fn is_off(&self) -> bool {
+        *self == VersionTracking::Off
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            VersionTracking::Off => "Off",
+            VersionTracking::Auto => "Automatic (from launcher)",
+            VersionTracking::Manual => "Manual",
+        }
+    }
+}
+
+/// Where a game version came from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum VersionSource {
+    SteamBuild,
+    Legendary,
+    HeroicGog,
+    Nile,
+    Manual,
+}
+
+impl VersionSource {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            VersionSource::SteamBuild => "Steam build",
+            VersionSource::Legendary => "Legendary",
+            VersionSource::HeroicGog => "Heroic GOG",
+            VersionSource::Nile => "Amazon (Nile)",
+            VersionSource::Manual => "Manual",
+        }
+    }
+}
+
+/// One build of a game, as reported by its launcher or typed by the player.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameVersion {
+    /// Stable comparison key (launcher build id, else the trimmed name).
+    pub key: VersionKey,
+    /// What the player sees: "0.7.2", "build 15234567 · beta: experimental".
+    pub name: String,
+    pub source: VersionSource,
+}
+
+impl GameVersion {
+    /// Matches a user query case-insensitively against the version key or display name.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let needle = query.trim();
+        !needle.is_empty()
+            && (self.key.as_str().eq_ignore_ascii_case(needle)
+                || self.name.eq_ignore_ascii_case(needle))
+    }
+}
+
+/// The last save of a version, protected from compaction and offered for restore.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionCheckpoint {
+    pub game_id: GameId,
+    pub profile_id: String,
+    pub version: GameVersion,
+    pub commit_hash: String,
+    pub pinned_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// This PC's view of a game's installed version (never shared).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct GameVersionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<GameVersion>,
+    /// Version the live saves are attributed to (stays on the old version until the game
+    /// runs on the new build or a save file is newer than the update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saves_written_by: Option<GameVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_seen_at: Option<DateTime<Utc>>,
+}
+
+impl GameVersionState {
+    pub fn is_empty(&self) -> bool {
+        self.installed.is_none()
+            && self.saves_written_by.is_none()
+            && self.installed_seen_at.is_none()
+    }
+}
+
 /// User-assigned label attached to a specific game save state commit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SaveStateLabel {
@@ -545,6 +703,73 @@ pub struct SaveStateLabel {
     pub commit_hash: String,
     pub label: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// Minimum supported UI zoom scale factor (75%).
+pub const MIN_UI_SCALE: f32 = 0.75;
+/// Maximum supported UI zoom scale factor (200%).
+pub const MAX_UI_SCALE: f32 = 2.0;
+/// Default UI zoom scale factor (100%).
+pub const DEFAULT_UI_SCALE: f32 = 1.0;
+
+/// Default UI scale value used by serde when `ui_scale` is absent.
+pub fn default_ui_scale() -> f32 {
+    DEFAULT_UI_SCALE
+}
+
+fn is_default_ui_scale(scale: &f32) -> bool {
+    (*scale - DEFAULT_UI_SCALE).abs() < 0.001
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Clamps and rounds a UI zoom factor to 1% precision within `[MIN_UI_SCALE, MAX_UI_SCALE]`,
+/// falling back to `DEFAULT_UI_SCALE` for non-finite inputs.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return DEFAULT_UI_SCALE;
+    }
+    (scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE) * 100.0).round() / 100.0
+}
+
+/// Whether a game belongs to a given category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CategoryMembership {
+    Assigned,
+    Unassigned,
+}
+
+/// Normalizes a category label by trimming and collapsing whitespace runs, returning `None` if blank.
+pub fn normalize_category_name(raw: &str) -> Option<String> {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub(crate) fn categories_match(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+fn sort_categories(list: &mut [String]) {
+    list.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+}
+
+pub(crate) fn deduplicate_and_sort_categories(list: &mut Vec<String>) {
+    let mut unique: Vec<String> = Vec::with_capacity(list.len());
+    for item in list.drain(..) {
+        if let Some(clean) = normalize_category_name(&item)
+            && !unique.iter().any(|u| categories_match(u, &clean))
+        {
+            unique.push(clean);
+        }
+    }
+    sort_categories(&mut unique);
+    *list = unique;
 }
 
 /// Portable catalog entry stored inside `sgm_repo_metadata.json` so a repository can
@@ -570,6 +795,12 @@ pub struct RepoGameCatalogEntry {
     pub profiles: Vec<SaveProfile>,
     #[serde(default)]
     pub main_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "VersionTracking::is_off")]
+    pub version_tracking: VersionTracking,
 }
 
 /// Machine-independent description of an extra root, stored in the repository catalog.
@@ -596,6 +827,10 @@ pub struct RepoMetadataManifest {
     pub separate_folder_per_provider: bool,
     pub games: Vec<RepoGameCatalogEntry>,
     pub save_state_labels: Vec<SaveStateLabel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_checkpoints: Vec<VersionCheckpoint>,
 }
 
 /// Tracked game entry with save directory, provider metadata, and sync options.
@@ -676,6 +911,21 @@ pub struct GameEntry {
     /// Recently finished temporary trials that kept a change log (this PC only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trial_history: Vec<FinishedTrial>,
+    /// Whether the player starred this game as a favourite.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// User-defined category labels attached to this game.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Whether SaveVault tags snapshots and pins checkpoints across updates for this game.
+    #[serde(default, skip_serializing_if = "VersionTracking::is_off")]
+    pub version_tracking: VersionTracking,
+    /// Player-supplied version override or fallback (wins over launcher detection when non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_version: Option<String>,
+    /// Local bookkeeping for the currently installed build and live save attribution.
+    #[serde(default, skip_serializing_if = "GameVersionState::is_empty")]
+    pub version_state: GameVersionState,
 }
 
 impl Default for GameEntry {
@@ -713,6 +963,11 @@ impl Default for GameEntry {
             primary_root_enabled: true,
             trial: None,
             trial_history: Vec::new(),
+            favorite: false,
+            categories: Vec::new(),
+            version_tracking: VersionTracking::Off,
+            manual_version: None,
+            version_state: GameVersionState::default(),
         }
     }
 }
@@ -1123,6 +1378,40 @@ impl GameEntry {
     pub fn effective_sync_rate(&self, global: &SyncRate) -> SyncRate {
         self.sync_rate_override.unwrap_or(*global)
     }
+
+    /// True if this game belongs to `category` (case-insensitive).
+    pub fn has_category(&self, category: &str) -> bool {
+        let Some(clean) = normalize_category_name(category) else {
+            return false;
+        };
+        self.categories.iter().any(|c| categories_match(c, &clean))
+    }
+
+    /// Assigns or removes `category` on this game, returning whether its list changed.
+    pub fn set_category(
+        &mut self,
+        category: &str,
+        membership: CategoryMembership,
+    ) -> bool {
+        let Some(clean) = normalize_category_name(category) else {
+            return false;
+        };
+        match membership {
+            CategoryMembership::Assigned => {
+                if self.categories.iter().any(|c| categories_match(c, &clean)) {
+                    return false;
+                }
+                self.categories.push(clean);
+                deduplicate_and_sort_categories(&mut self.categories);
+                true
+            }
+            CategoryMembership::Unassigned => {
+                let before = self.categories.len();
+                self.categories.retain(|c| !categories_match(c, &clean));
+                self.categories.len() != before
+            }
+        }
+    }
 }
 
 /// Configured game library directories for a single provider.
@@ -1165,6 +1454,12 @@ pub struct CommitInfo {
     /// Total uncompressed save bytes stored in this snapshot for the active game/profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// Game version recorded in `@sgm_snapshot.json` when this snapshot was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_version: Option<GameVersion>,
+    /// Version key if this commit is currently pinned as a version checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_of: Option<VersionKey>,
 }
 
 /// Root persisted configuration for Save Game Manager.
@@ -1236,6 +1531,18 @@ pub struct AppConfig {
     /// Global user-defined labels for Steam accounts, keyed by canonical 32-bit Steam AccountID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub steam_account_labels: BTreeMap<SteamAccountId, String>,
+    /// Global UI scale factor (`0.75..=2.0`, default `1.0`).
+    #[serde(
+        default = "default_ui_scale",
+        skip_serializing_if = "is_default_ui_scale"
+    )]
+    pub ui_scale: f32,
+    /// User-defined game categories available in filters and game assignment menus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Protected "last save on version X" checkpoints shared across synced machines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_checkpoints: Vec<VersionCheckpoint>,
 }
 
 fn default_safety_keep() -> u32 {
@@ -1365,7 +1672,348 @@ impl AppConfig {
             format!("Steam {account}")
         }
     }
+
+    /// Every category defined globally or attached to any tracked game, deduplicated
+    /// case-insensitively (preferring `self.categories` spellings) and sorted.
+    pub fn all_categories(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        for cat in &self.categories {
+            if let Some(clean) = normalize_category_name(cat)
+                && !all.iter().any(|c: &String| categories_match(c, &clean))
+            {
+                all.push(clean);
+            }
+        }
+        for game in &self.games {
+            for cat in &game.categories {
+                if let Some(clean) = normalize_category_name(cat)
+                    && !all.iter().any(|c| categories_match(c, &clean))
+                {
+                    all.push(clean);
+                }
+            }
+        }
+        sort_categories(&mut all);
+        all
+    }
+
+    /// Registers a category (or returns its existing canonical spelling).
+    pub fn add_category(&mut self, name: &str) -> Option<String> {
+        let clean = normalize_category_name(name)?;
+        if let Some(existing) = self
+            .categories
+            .iter()
+            .find(|c| categories_match(c, &clean))
+            .cloned()
+        {
+            return Some(existing);
+        }
+        self.categories.push(clean.clone());
+        deduplicate_and_sort_categories(&mut self.categories);
+        Some(clean)
+    }
+
+    /// Renames `old_name` to `new_name` across `self.categories` and all tracked games, merging
+    /// cleanly if `new_name` matches another existing category case-insensitively.
+    pub fn rename_category(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Option<String> {
+        let old_clean = normalize_category_name(old_name)?;
+        let new_clean = normalize_category_name(new_name)?;
+        let all = self.all_categories();
+        let old_canonical = all
+            .iter()
+            .find(|c| categories_match(c, &old_clean))?
+            .clone();
+        if old_canonical == new_clean {
+            return None;
+        }
+        let target_name = all
+            .iter()
+            .find(|c| {
+                categories_match(c, &new_clean) && !categories_match(c, &old_canonical)
+            })
+            .cloned()
+            .unwrap_or(new_clean);
+
+        self.categories
+            .retain(|c| !categories_match(c, &old_canonical));
+        if !self
+            .categories
+            .iter()
+            .any(|c| categories_match(c, &target_name))
+        {
+            self.categories.push(target_name.clone());
+        }
+        deduplicate_and_sort_categories(&mut self.categories);
+
+        for game in &mut self.games {
+            let mut touched = false;
+            for cat in &mut game.categories {
+                if categories_match(cat, &old_canonical) {
+                    *cat = target_name.clone();
+                    touched = true;
+                }
+            }
+            if touched {
+                deduplicate_and_sort_categories(&mut game.categories);
+            }
+        }
+        Some(target_name)
+    }
+
+    /// Removes `name` (case-insensitively) from `self.categories` and every tracked game.
+    pub fn delete_category(&mut self, name: &str) -> bool {
+        let Some(clean) = normalize_category_name(name) else {
+            return false;
+        };
+        let before = self.categories.len();
+        self.categories.retain(|c| !categories_match(c, &clean));
+        let mut changed = self.categories.len() != before;
+        for game in &mut self.games {
+            let game_before = game.categories.len();
+            game.categories.retain(|c| !categories_match(c, &clean));
+            if game.categories.len() != game_before {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Assigns or removes `category` on `game_id`, ensuring newly assigned categories are
+    /// registered in `self.categories`.
+    pub fn set_game_category(
+        &mut self,
+        game_id: &GameId,
+        category: &str,
+        membership: CategoryMembership,
+    ) -> bool {
+        let Some(idx) = self.games.iter().position(|g| g.id == *game_id) else {
+            return false;
+        };
+        match membership {
+            CategoryMembership::Assigned => {
+                let Some(clean) = normalize_category_name(category) else {
+                    return false;
+                };
+                let already_registered =
+                    self.categories.iter().any(|c| categories_match(c, &clean));
+                let Some(canonical) = self.add_category(&clean) else {
+                    return false;
+                };
+                let game_changed = self.games[idx]
+                    .set_category(&canonical, CategoryMembership::Assigned);
+                !already_registered || game_changed
+            }
+            CategoryMembership::Unassigned => {
+                self.games[idx].set_category(category, CategoryMembership::Unassigned)
+            }
+        }
+    }
+
+    /// Toggles `favorite` on `game_id`, returning the new state if the game exists.
+    pub fn toggle_game_favorite(&mut self, game_id: &GameId) -> Option<bool> {
+        let game = self.games.iter_mut().find(|g| g.id == *game_id)?;
+        game.favorite = !game.favorite;
+        Some(game.favorite)
+    }
 }
 
 /// Current on-disk configuration schema.
 pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn categories_add_deduplicates_case_insensitively_and_sorts() {
+        let mut cfg = AppConfig {
+            repo_name: "r".into(),
+            local_repo_path: PathBuf::from("."),
+            auth: AuthMethod::default(),
+            separate_folder_per_provider: true,
+            global_sync_rate: SyncRate::OnStartup,
+            split_large_saves: true,
+            lfs_warning_threshold_mb: 95,
+            chunk_size_mb: 45,
+            provider_libraries: Vec::new(),
+            games: Vec::new(),
+            theme_mode: None,
+            sync_enabled: false,
+            run_on_system_startup: false,
+            save_state_labels: Vec::new(),
+            schema_version: CONFIG_SCHEMA_VERSION,
+            machine_name: "pc".into(),
+            auto_update_detection_db: true,
+            auto_track_new_games: true,
+            backup_on_game_exit: true,
+            safety_backups: true,
+            safety_backup_keep: 10,
+            global_exclude_globs: Vec::new(),
+            conflict_policy: ConflictPolicy::Ask,
+            include_config_roots: false,
+            onboarding_done: false,
+            custom_remote_url: None,
+            ignored_game_ids: Vec::new(),
+            default_kbm_profile: KbmProfile::default(),
+            retroarch_binary: default_retroarch_binary(),
+            steam_account_labels: BTreeMap::new(),
+            ui_scale: DEFAULT_UI_SCALE,
+            categories: Vec::new(),
+            version_checkpoints: Vec::new(),
+        };
+
+        assert_eq!(cfg.add_category("   "), None);
+        assert_eq!(
+            cfg.add_category("  RPG   Classics ").as_deref(),
+            Some("RPG Classics")
+        );
+        assert_eq!(
+            cfg.add_category("rpg classics").as_deref(),
+            Some("RPG Classics")
+        );
+        assert_eq!(cfg.add_category("Action").as_deref(), Some("Action"));
+        assert_eq!(cfg.add_category("co-op").as_deref(), Some("co-op"));
+        assert_eq!(
+            cfg.all_categories(),
+            vec!["Action", "co-op", "RPG Classics"]
+        );
+    }
+
+    #[test]
+    fn categories_rename_updates_all_games_and_merges_into_existing_target() {
+        let mut cfg = AppConfig {
+            repo_name: "r".into(),
+            local_repo_path: PathBuf::from("."),
+            auth: AuthMethod::default(),
+            separate_folder_per_provider: true,
+            global_sync_rate: SyncRate::OnStartup,
+            split_large_saves: true,
+            lfs_warning_threshold_mb: 95,
+            chunk_size_mb: 45,
+            provider_libraries: Vec::new(),
+            games: vec![
+                GameEntry {
+                    id: GameId::new("steam:elden_ring"),
+                    name: "Elden Ring".into(),
+                    ..Default::default()
+                },
+                GameEntry {
+                    id: GameId::new("steam:hades"),
+                    name: "Hades".into(),
+                    ..Default::default()
+                },
+            ],
+            theme_mode: None,
+            sync_enabled: false,
+            run_on_system_startup: false,
+            save_state_labels: Vec::new(),
+            schema_version: CONFIG_SCHEMA_VERSION,
+            machine_name: "pc".into(),
+            auto_update_detection_db: true,
+            auto_track_new_games: true,
+            backup_on_game_exit: true,
+            safety_backups: true,
+            safety_backup_keep: 10,
+            global_exclude_globs: Vec::new(),
+            conflict_policy: ConflictPolicy::Ask,
+            include_config_roots: false,
+            onboarding_done: false,
+            custom_remote_url: None,
+            ignored_game_ids: Vec::new(),
+            default_kbm_profile: KbmProfile::default(),
+            retroarch_binary: default_retroarch_binary(),
+            steam_account_labels: BTreeMap::new(),
+            ui_scale: DEFAULT_UI_SCALE,
+            categories: Vec::new(),
+            version_checkpoints: Vec::new(),
+        };
+
+        let er = GameId::new("steam:elden_ring");
+        let hades = GameId::new("steam:hades");
+        assert!(cfg.set_game_category(&er, "Co-op", CategoryMembership::Assigned));
+        assert!(cfg.set_game_category(&er, "RPG", CategoryMembership::Assigned));
+        assert!(cfg.set_game_category(&hades, "Co-op", CategoryMembership::Assigned));
+
+        // Case-only rename on the same category changes its canonical spelling.
+        assert_eq!(
+            cfg.rename_category("rpg", "Action RPG").as_deref(),
+            Some("Action RPG")
+        );
+        assert_eq!(cfg.games[0].categories, vec!["Action RPG", "Co-op"]);
+
+        // Renaming "Co-op" onto existing "action rpg" merges without duplicating.
+        assert_eq!(
+            cfg.rename_category("Co-op", "action rpg").as_deref(),
+            Some("Action RPG")
+        );
+        assert_eq!(cfg.categories, vec!["Action RPG"]);
+        assert_eq!(cfg.games[0].categories, vec!["Action RPG"]);
+        assert_eq!(cfg.games[1].categories, vec!["Action RPG"]);
+    }
+
+    #[test]
+    fn categories_delete_removes_from_config_and_every_game() {
+        let mut cfg = AppConfig {
+            repo_name: "r".into(),
+            local_repo_path: PathBuf::from("."),
+            auth: AuthMethod::default(),
+            separate_folder_per_provider: true,
+            global_sync_rate: SyncRate::OnStartup,
+            split_large_saves: true,
+            lfs_warning_threshold_mb: 95,
+            chunk_size_mb: 45,
+            provider_libraries: Vec::new(),
+            games: vec![GameEntry {
+                id: GameId::new("steam:elden_ring"),
+                name: "Elden Ring".into(),
+                ..Default::default()
+            }],
+            theme_mode: None,
+            sync_enabled: false,
+            run_on_system_startup: false,
+            save_state_labels: Vec::new(),
+            schema_version: CONFIG_SCHEMA_VERSION,
+            machine_name: "pc".into(),
+            auto_update_detection_db: true,
+            auto_track_new_games: true,
+            backup_on_game_exit: true,
+            safety_backups: true,
+            safety_backup_keep: 10,
+            global_exclude_globs: Vec::new(),
+            conflict_policy: ConflictPolicy::Ask,
+            include_config_roots: false,
+            onboarding_done: false,
+            custom_remote_url: None,
+            ignored_game_ids: Vec::new(),
+            default_kbm_profile: KbmProfile::default(),
+            retroarch_binary: default_retroarch_binary(),
+            steam_account_labels: BTreeMap::new(),
+            ui_scale: DEFAULT_UI_SCALE,
+            categories: Vec::new(),
+            version_checkpoints: Vec::new(),
+        };
+
+        let er = GameId::new("steam:elden_ring");
+        assert!(cfg.set_game_category(&er, "Soulslike", CategoryMembership::Assigned));
+        assert!(cfg.set_game_category(&er, "RPG", CategoryMembership::Assigned));
+        assert!(cfg.delete_category("soulslike"));
+        assert_eq!(cfg.categories, vec!["RPG"]);
+        assert_eq!(cfg.games[0].categories, vec!["RPG"]);
+        assert!(!cfg.delete_category("missing"));
+    }
+
+    #[test]
+    fn ui_scale_clamps_out_of_range_and_non_finite_values() {
+        assert_eq!(clamp_ui_scale(f32::NAN), DEFAULT_UI_SCALE);
+        assert_eq!(clamp_ui_scale(f32::INFINITY), DEFAULT_UI_SCALE);
+        assert_eq!(clamp_ui_scale(f32::NEG_INFINITY), DEFAULT_UI_SCALE);
+        assert_eq!(clamp_ui_scale(0.1), MIN_UI_SCALE);
+        assert_eq!(clamp_ui_scale(5.0), MAX_UI_SCALE);
+        assert_eq!(clamp_ui_scale(1.246), 1.25);
+        assert_eq!(clamp_ui_scale(1.0), 1.0);
+    }
+}

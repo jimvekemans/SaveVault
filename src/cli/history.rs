@@ -6,8 +6,12 @@ use super::{
     running_game_ids,
 };
 use crate::context::AppContext;
+use crate::detect::version::detect_installed_version_with_meta;
+use crate::game_version::{
+    provider_roots_for, resolve_last_snapshot_on, version_mismatch,
+};
 use crate::git_ops::Revision;
-use crate::models::GameEntry;
+use crate::models::{GameEntry, VersionTracking};
 use crate::profiles::{
     ProfileStart, create_profile, profile_summaries, switch_profile,
 };
@@ -77,17 +81,90 @@ pub(super) fn run_restore(
     args: &[String],
     output: Output,
 ) -> CliResult<Exit> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut last_on: Option<&str> = None;
+    let mut force = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--last-on" => {
+                let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                    CliError::Usage(
+                        "Missing version after --last-on. See --restore --help.".into(),
+                    )
+                })?;
+                last_on = Some(val);
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(CliError::Usage(format!(
+                    "Unknown option for --restore: {other}. See --restore --help."
+                )));
+            }
+            _ => {
+                positional.push(&args[i]);
+                i += 1;
+            }
+        }
+    }
+    let game_arg = positional
+        .first()
+        .copied()
+        .ok_or_else(|| CliError::Usage("Missing game. See --restore --help.".into()))?;
+    if last_on.is_some() && positional.len() > 1 {
+        return Err(CliError::Usage(
+            "Pass either <SNAPSHOT> or --last-on <VERSION>, not both.".into(),
+        ));
+    }
+    if positional.len() > 2 {
+        return Err(CliError::Usage(format!(
+            "Unexpected argument: {}. See --restore --help.",
+            positional[2]
+        )));
+    }
+
     let (config_path, mut config) = load(ctx)?;
-    let id = find_game_id(&config, arg(args, 1, "game")?)?;
-    let snapshot = arg(args, 2, "snapshot id")?.to_string();
-    let force = args.iter().any(|a| a == "--force");
+    let id = find_game_id(&config, game_arg)?;
     if running_game_ids(&config).contains(&id) && !force {
         return Err(anyhow::anyhow!(
             "That game is running. Close it first (the game would overwrite the restored saves), or pass --force."
         )
         .into());
     }
-    let preview = preview_restore(&config, &id, &Revision::new(&snapshot))?;
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == id)
+        .context("game vanished")?
+        .clone();
+    let revision = match last_on {
+        Some(ver) => resolve_last_snapshot_on(&config, &id, &game.active_profile, ver)
+            .map_err(|err| CliError::Usage(format!("{err:#}")))?,
+        None => {
+            let snap = positional.get(1).copied().ok_or_else(|| {
+                CliError::Usage(
+                    "Missing snapshot id (or pass --last-on <VERSION>). See --restore --help."
+                        .into(),
+                )
+            })?;
+            Revision::new(snap)
+        }
+    };
+    let preview = preview_restore(&config, &id, &revision)?;
+    let installed = if game.version_tracking == VersionTracking::Off {
+        None
+    } else {
+        let roots = provider_roots_for(&config, game.provider);
+        detect_installed_version_with_meta(&game, &roots)
+            .map(|d| d.version)
+            .or_else(|| game.version_state.installed.clone())
+    };
+    let mismatch =
+        version_mismatch(preview.snapshot_version.as_ref(), installed.as_ref());
     if output == Output::Text {
         println!(
             "Restoring: {} file(s) replaced, {} brought back, {} removed.",
@@ -98,10 +175,12 @@ pub(super) fn run_restore(
         for file in preview.will_remove.iter().take(20) {
             println!("  removes  {file}");
         }
+        if let Some(m) = &mismatch {
+            println!("Warning: {}", m.summary());
+        }
     }
     let remote = config.remote_mode();
-    let restored =
-        rollback_game_to_commit(&mut config, &id, &Revision::new(&snapshot), remote);
+    let restored = rollback_game_to_commit(&mut config, &id, &revision, remote);
     ctx.config_store().save(&config_path, &config)?;
     let restored = restored?;
     match output {
@@ -110,6 +189,7 @@ pub(super) fn run_restore(
             "replaced": preview.will_replace,
             "added": preview.will_add,
             "removed": preview.will_remove,
+            "version_warning": mismatch.as_ref().map(|m| m.summary()),
         }))?,
         Output::Text => {
             println!(
@@ -218,7 +298,7 @@ pub(super) fn run_new_profile(ctx: &AppContext, args: &[String]) -> CliResult<Ex
     Ok(Exit::Success)
 }
 
-fn resolve_profile_id(game: &GameEntry, wanted: &str) -> Result<String> {
+pub(super) fn resolve_profile_id(game: &GameEntry, wanted: &str) -> Result<String> {
     game.profile_ids()
         .into_iter()
         .find(|p| {

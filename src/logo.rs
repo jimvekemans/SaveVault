@@ -1,4 +1,4 @@
-use crate::theme::JizihubPalette;
+use crate::ui::JizihubPalette;
 use eframe::egui::{self, Color32, IconData, Pos2, Stroke, Vec2, pos2, vec2};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;

@@ -135,6 +135,15 @@ downloaded saves (`.zip`, `.tar`, `.tar.gz`), export of a game's saves as a zip,
 viewer/editor (JSON, config formats, hex + strings for binaries, with optional `.sgm.bak` backup),
 activity log, light / dark theme (follows the desktop unless you pick one), start-at-login.
 
+### Game versions (for early-access and alpha games)
+
+Version tracking is off by default and can be switched on per game under *More / Advanced > Game versions* or via `--game-version`:
+
+- **Automatic or manual**: SaveVault reads the installed build from Steam (`appmanifest_<id>.acf`, including beta branches), Legendary / Heroic Epic (`installed.json`), Heroic GOG (`version` + `buildId`), and Amazon / Nile (`installed.json`). For other launchers — or to label builds yourself — set a manual version (a manual value overrides launcher detection).
+- **Protected checkpoints on update**: Every snapshot records the version it was made on. When an update is noticed, SaveVault keeps the last save of the previous version as a protected **Last save on X** checkpoint in every profile so history compaction never folds it away.
+- **Safe attribution**: Updating a game does not modify its saves. Live saves stay tagged with the previous version until SaveVault sees the game run on the new version (or a save file is modified after the update timestamp). If a game starts on a new build with un-backed-up progress on disk, SaveVault snapshots it immediately as "Before update" before the new release touches the files.
+- **Mismatch warnings & fast rollback**: Restoring or trying a snapshot from another version, or receiving cloud saves made on a different installed build, warns in the UI/CLI while still keeping a safety zip first. Filter by version or restore any checkpoint in the Timeline, or run `--restore <GAME> --last-on <VERSION>`.
+
 ### RetroArch: mouse look and keyboard controls
 
 For RetroArch games SaveVault can write a per-game control override and turn mouse motion into
@@ -190,7 +199,10 @@ save_game_manager                       open the desktop app
   --sync <GAME>                         snapshot one game (id or part of its name)
   --pull                                list games saved on other PCs
   --history <GAME>                      list snapshots
-  --restore <GAME> <SNAPSHOT> [--force] restore a snapshot (a safety zip is kept; --force allows while running)
+  --versions <GAME> [--profile <P>]     show installed version, tracking mode, and checkpoints
+  --game-version <GAME> <auto|off|VER>  configure version tracking for one game
+  --restore <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--force]
+                                        restore a snapshot or last save of VERSION (safety zip kept; --force allows while running)
   --profiles <GAME>                     list profiles
   --new-profile <GAME> <NAME>           create an empty profile
   --switch-profile <GAME> <PROFILE>     swap the live saves to another profile
@@ -198,13 +210,13 @@ save_game_manager                       open the desktop app
   --wrap <GAME> -- <command...>         newest saves here, run the game, snapshot when it closes
   --import-ludusavi <FOLDER> [...]      list / import backups made by Ludusavi
   --compact-history <DAYS>              fold snapshots older than DAYS into one (labelled ones stay)
-  --trial-start <GAME> <SNAPSHOT> [--revert manual|game|app] [--track]
+  --trial-start <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--revert manual|game|app] [--track]
                                         use a snapshot temporarily (with auto-revert + change log)
   --trial-status [GAME]                 show active trials and tracked changes
   --trial-end <GAME> [--keep] [--force] revert (default) or keep the trial's saves
-  --json                                JSON on stdout for --status, --sync*, --history, --restore,
-                                        --wrap, --compact-history, --import-ludusavi,
-                                        --trial-start, --trial-status, --trial-end
+  --json                                JSON on stdout for --status, --sync*, --history, --versions,
+                                        --game-version, --restore, --wrap, --compact-history,
+                                        --import-ludusavi, --trial-start, --trial-status, --trial-end
 ```
 
 Environment: `SAVEVAULT_DATA_DIR` overrides SaveVault's own data directory (default `~/.local/share/save_game_manager`).

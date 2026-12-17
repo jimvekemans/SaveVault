@@ -8,6 +8,7 @@ mod scan;
 mod status;
 mod sync;
 mod trial;
+mod version;
 
 use crate::app::StartWindow;
 use crate::config::{redact_url_credentials, secrets_path_for};
@@ -93,9 +94,9 @@ fn check_interrupted() -> CliResult<()> {
 }
 
 /// What `main` does after the command line was handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next {
-    OpenDesktopApp(StartWindow),
+    OpenDesktopApp(StartWindow, ResolvedAppPaths),
     Exit(Exit),
 }
 
@@ -258,9 +259,13 @@ AUTOMATION:
 
 HISTORY & PROFILES:
         --history <GAME>              List a game's snapshots
-        --restore <GAME> <SNAPSHOT> [--force]
-                                      Restore a snapshot (a safety zip of current files is kept);
-                                      refused while the game is running unless --force
+        --versions <GAME> [--profile <PROFILE>]
+                                      Show installed version, tracking mode, and version checkpoints
+        --game-version <GAME> <auto|off|VERSION>
+                                      Enable auto version tracking, turn it off, or set a manual version
+        --restore <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--force]
+                                      Restore a snapshot or the last save on VERSION (a safety zip
+                                      of current files is kept); refused while running unless --force
         --delete-snapshot <GAME> <SNAPSHOT> [--profile <PROFILE>]
                                       Permanently delete one snapshot from history (local and cloud);
                                       live save files on disk are not touched
@@ -274,7 +279,7 @@ HISTORY & PROFILES:
                                       Swap the live saves to another profile
 
 TEMPORARY TRIALS (use an older save for a while, then go back):
-        --trial-start <GAME> <SNAPSHOT> [--revert manual|game|app] [--track]
+        --trial-start <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--revert manual|game|app] [--track]
                                       Put a snapshot's saves in place temporarily. Your current
                                       saves are backed up first and the game is not backed up
                                       until the trial ends. --revert: go back only on request
@@ -293,6 +298,12 @@ ENVIRONMENT:
                                       ~/.local/share/save_game_manager. For portable setups.
     SAVEVAULT_CONFIG                  Path to config.json (and sibling secrets.json) instead of
                                       the default ~/.config/save_game_manager/config.json.
+    SAVEVAULT_SIZE=<WxH>              Initial GUI window size (e.g. 1220x820; minimum 560x480).
+    SAVEVAULT_SCREENSHOT=<FILE.ppm>   Capture one GUI frame (read-only config) and exit.
+    SAVEVAULT_THEME=dark|light        Theme override during SAVEVAULT_SCREENSHOT captures.
+    SAVEVAULT_VIEW=<TAB>[:<SUB>]      Initial GUI tab/section for SAVEVAULT_SCREENSHOT captures.
+    SAVEVAULT_SELECT=<GAME_ID>        Initial selected game for SAVEVAULT_SCREENSHOT captures.
+    SAVEVAULT_ONBOARDING=1            Show onboarding in memory during SAVEVAULT_SCREENSHOT runs.
     NO_COLOR                          Non-empty disables ANSI colors in console diagnostics.
 
 EXAMPLES:
@@ -334,21 +345,20 @@ pub fn run(args: Vec<String>) -> CliResult<Next> {
 
 fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<Next> {
     let (args, flags) = take_global_flags(args)?;
+    let resolved = match &flags.config_override {
+        Some(path) => base_paths.with_config_override(path.clone()),
+        None => base_paths,
+    };
     let Some(command) = args.first().map(String::as_str) else {
-        return Ok(Next::OpenDesktopApp(StartWindow::Normal));
+        return Ok(Next::OpenDesktopApp(StartWindow::Normal, resolved));
     };
     if command == "--minimized" && args.len() == 1 {
-        return Ok(Next::OpenDesktopApp(StartWindow::Minimized));
+        return Ok(Next::OpenDesktopApp(StartWindow::Minimized, resolved));
     }
 
     if let Some(help_exit) = maybe_handle_help(&args)? {
         return Ok(Next::Exit(help_exit));
     }
-
-    let resolved = match &flags.config_override {
-        Some(path) => base_paths.with_config_override(path.clone()),
-        None => base_paths,
-    };
 
     let _ = crate::log::init(LogSettings::for_cli(
         resolved.paths.log_dir.clone(),
@@ -391,6 +401,7 @@ fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<
         | "--pull"
         | "--import-ludusavi"
         | "--compact-history"
+        | "--game-version"
         | "--trial-start"
         | "--trial-end"
             if flags.preview_file.is_none() =>
@@ -448,6 +459,8 @@ fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<
         "--import-ludusavi" => import::run_import_ludusavi(&ctx, &args, flags.output),
         "--compact-history" => history::run_compact_history(&ctx, &args, flags.output),
         "--history" => history::print_history(&ctx, &args, flags.output),
+        "--versions" => version::print_versions(&ctx, &args, flags.output),
+        "--game-version" => version::run_game_version(&ctx, &args, flags.output),
         "--restore" => history::run_restore(&ctx, &args, flags.output),
         "--delete-snapshot" => history::run_delete_snapshot(&ctx, &args, flags.output),
         "--delete-backup" => history::run_delete_backup(&ctx, &args, flags.output),
@@ -769,8 +782,14 @@ fn command_help(cmd: &str) -> Option<&'static str> {
         "--history" => Some(
             "Usage: save_game_manager --history <GAME> [--json]\n\nList recorded snapshots for a game's active profile.",
         ),
+        "--versions" => Some(
+            "Usage: save_game_manager --versions <GAME> [--profile <PROFILE>] [--json]\n\nShow installed version, version tracking mode, and saved checkpoints per version.",
+        ),
+        "--game-version" => Some(
+            "Usage: save_game_manager --game-version <GAME> <auto|off|VERSION> [--json]\n\nSet per-game version tracking: auto (from launcher), off, or a manual version string.",
+        ),
         "--restore" => Some(
-            "Usage: save_game_manager --restore <GAME> <SNAPSHOT> [--force] [--json]\n\nRestore a snapshot after taking a safety zip of current live files.",
+            "Usage: save_game_manager --restore <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--force] [--json]\n\nRestore a snapshot (or the last save recorded on VERSION) after taking a safety zip of current live files.",
         ),
         "--delete-snapshot" => Some(
             "Usage: save_game_manager --delete-snapshot <GAME> <SNAPSHOT> [--profile <PROFILE>] [--json]\n\nPermanently delete a snapshot commit from history without touching live save files.",
@@ -788,7 +807,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
             "Usage: save_game_manager --switch-profile <GAME> <PROFILE>\n\nSwap live saves to another profile.",
         ),
         "--trial-start" => Some(
-            "Usage: save_game_manager --trial-start <GAME> <SNAPSHOT> [--revert manual|game|app] [--track] [--json]\n\nTemporarily try an older snapshot while keeping a safety backup to revert cleanly.",
+            "Usage: save_game_manager --trial-start <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--revert manual|game|app] [--track] [--json]\n\nTemporarily try an older snapshot (or the last save on VERSION) while keeping a safety backup to revert cleanly.",
         ),
         "--trial-status" => Some(
             "Usage: save_game_manager --trial-status [GAME] [--json]\n\nShow active temporary save trials.",
@@ -1135,7 +1154,7 @@ fn job_lock() -> CliResult<File> {
 mod tests {
     use super::*;
 
-    const COMMAND_SOURCES: [&str; 9] = [
+    const COMMAND_SOURCES: [&str; 10] = [
         include_str!("mod.rs"),
         include_str!("accounts.rs"),
         include_str!("git_check.rs"),
@@ -1145,9 +1164,10 @@ mod tests {
         include_str!("status.rs"),
         include_str!("sync.rs"),
         include_str!("trial.rs"),
+        include_str!("version.rs"),
     ];
 
-    const DOCUMENTED_COMMANDS: [&str; 34] = [
+    const DOCUMENTED_COMMANDS: [&str; 36] = [
         "--help",
         "--version",
         "--minimized",
@@ -1174,6 +1194,8 @@ mod tests {
         "--import-ludusavi",
         "--compact-history",
         "--history",
+        "--versions",
+        "--game-version",
         "--restore",
         "--delete-snapshot",
         "--delete-backup",
@@ -1218,9 +1240,33 @@ mod tests {
 
     #[test]
     fn help_documents_environment_and_exit_codes() {
-        assert!(HELP.contains("SAVEVAULT_DATA_DIR"));
-        assert!(HELP.contains("SAVEVAULT_CONFIG"));
-        assert!(HELP.contains("NO_COLOR"));
+        for var in [
+            "SAVEVAULT_DATA_DIR",
+            "SAVEVAULT_CONFIG",
+            "SAVEVAULT_SIZE",
+            "SAVEVAULT_SCREENSHOT",
+            "SAVEVAULT_THEME",
+            "SAVEVAULT_VIEW",
+            "SAVEVAULT_SELECT",
+            "SAVEVAULT_ONBOARDING",
+            "NO_COLOR",
+        ] {
+            assert!(HELP.contains(var), "{var} missing from HELP");
+        }
+        let env_topic = include_str!("topics/env.txt");
+        for var in [
+            "SAVEVAULT_DATA_DIR",
+            "SAVEVAULT_CONFIG",
+            "SAVEVAULT_SIZE",
+            "SAVEVAULT_SCREENSHOT",
+            "SAVEVAULT_THEME",
+            "SAVEVAULT_VIEW",
+            "SAVEVAULT_SELECT",
+            "SAVEVAULT_ONBOARDING",
+            "NO_COLOR",
+        ] {
+            assert!(env_topic.contains(var), "{var} missing from topics/env.txt");
+        }
         for code in [0, 1, 2, 3, 130] {
             assert!(
                 HELP.contains(&format!("    {code}")),
@@ -1330,5 +1376,24 @@ mod tests {
         assert!(!serialized.contains("ghp_TOP_SECRET_PAT_VALUE"));
         assert!(!serialized.contains("PRIVATE_PASS_88"));
         assert!(serialized.contains("https://alice:***@git.example.org/org/repo.git"));
+    }
+
+    #[test]
+    fn gui_launch_preserves_config_override_in_resolved_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let alt_cfg = tmp.path().join("custom.json");
+        let base = ResolvedAppPaths::resolve_from_env();
+        let outcome = run_with_paths(
+            vec!["--config".into(), alt_cfg.display().to_string()],
+            base,
+        )
+        .unwrap();
+        match outcome {
+            Next::OpenDesktopApp(StartWindow::Normal, resolved) => {
+                assert_eq!(resolved.paths.config_path, alt_cfg);
+                assert_eq!(resolved.config_source, crate::context::PathSource::CliFlag);
+            }
+            other => panic!("expected OpenDesktopApp, got {other:?}"),
+        }
     }
 }

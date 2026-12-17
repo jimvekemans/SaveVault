@@ -19,5 +19,11 @@ Sync with bounded failure tolerance:
 Wrap a game launcher (e.g. Steam launch options):
   save_game_manager --wrap hades -- %command%
 
+Track versions for an early-access game and restore the last save of an earlier release:
+  save_game_manager --game-version hades auto
+  save_game_manager --versions hades --json
+  save_game_manager --restore hades --last-on "0.7.2"
+  save_game_manager --trial-start hades --last-on "0.7.2" --revert game
+
 Use an isolated portable config & data directory with verbose JSON logging:
   SAVEVAULT_DATA_DIR=/tmp/sv-data save_game_manager --config /tmp/sv-cfg.json -v --log-format json --status
