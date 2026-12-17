@@ -80,3 +80,48 @@ TROUBLESHOOTING
    Activity log has the details. Your own changes to the settings were kept;
    nothing that job did was recorded in them, and the job lock is released.
    Closing the window while a job runs waits for the job.
+
+14. The repository folder is refused:
+   SaveVault only works in a folder that is empty, new, or already its own
+   repository. A folder with other files of yours and no git repository (for
+   example ~/Documents), a git project it did not make, and a folder whose .git
+   is damaged are all refused and left exactly as they are; nothing is added,
+   reset or uploaded. Choose an empty folder in Settings > Cloud. If the .git of
+   SaveVault's own repository is damaged, move the folder away: SaveVault starts a
+   new one from the cloud copy.
+
+15. A sync that "did not finish":
+   Every call to the cloud is stopped after 15 minutes (and after a minute of
+   stalled transfer), and an expired sign-in fails at once instead of waiting for
+   a question nobody can answer. Nothing is lost: the snapshots stay on this PC
+   and the next sync tries again.
+
+16. A run that was stopped (power cut, killed window):
+   The next job puts the repository folder back to the last snapshot before it
+   starts. Moving the history to another PC's version, or rewriting it, happens
+   in one step, so the history is either as it was or finished.
+
+
+17. A game is missing from a scan, or shown with a note about a file that "could
+   not be read":
+   SaveVault reads each launcher's own files (Steam, Heroic, Epic, GOG, Lutris,
+   RetroArch ...). A file that is not there means that launcher is not
+   installed, and says nothing. A file that is there but cannot be read (no
+   permission, too large, not valid JSON) is a warning in the log, named with
+   its path, and the games in it are left out of that scan until it can be
+   read. RetroArch's settings file that cannot be read gives RetroArch's default
+   folders at low confidence: check them before turning protection on.
+
+18. "could not be read, so SaveVault left it as it is" (RetroArch):
+   A game's override (.cfg) or a playlist (.lpl) is the player's file. SaveVault
+   changes it only after reading it. One that is not text, or a playlist in
+   RetroArch's older or compressed format, is left untouched and the message
+   names it. Convert the playlist to JSON from RetroArch's menu, or move the
+   file away, then run the command again.
+
+19. A save location from a game's own .ludusavi.yaml is "outside the game":
+   A manifest a game or mod ships may only name folders inside the game's
+   install folder or Wine prefix. A folder elsewhere is offered as a suggestion
+   with low confidence and is not protected until you confirm it in the game's
+   settings. Paths from the root of the disk, paths with .. and a whole shared
+   folder such as <home> are ignored.

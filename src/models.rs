@@ -810,6 +810,8 @@ pub struct RepoGameCatalogEntry {
     pub repo_subpath: String,
     pub sync_selection: SyncSelectionMode,
     pub sync_across_providers: bool,
+    /// Only read, from catalogs older versions wrote: the shown label is per PC now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_save_label: Option<String>,
     #[serde(default)]
     pub save_dir_template: Option<String>,
@@ -821,6 +823,8 @@ pub struct RepoGameCatalogEntry {
     pub profiles: Vec<SaveProfile>,
     #[serde(default)]
     pub main_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_profile_renamed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub favorite: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -849,6 +853,8 @@ pub struct CatalogRoot {
 /// Root portable metadata file stored in the save repository (`sgm_repo_metadata.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RepoMetadataManifest {
+    /// 3 since tombstones (`removed`); every PC that shares the repository needs a SaveVault
+    /// that knows them, or a deletion is undone by the next PC that still has the item.
     pub version: u32,
     pub separate_folder_per_provider: bool,
     pub games: Vec<RepoGameCatalogEntry>,
@@ -857,7 +863,13 @@ pub struct RepoMetadataManifest {
     pub categories: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub version_checkpoints: Vec<VersionCheckpoint>,
+    /// Games, profiles, labels and version pins that were deleted, and when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<crate::tombstones::Tombstone>,
 }
+
+/// The version of the repository catalog this SaveVault writes.
+pub const CATALOG_VERSION: u32 = 3;
 
 /// Tracked game entry with save directory, provider metadata, and sync options.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -909,6 +921,9 @@ pub struct GameEntry {
     /// Display name of the implicit main profile.
     #[serde(default)]
     pub main_profile_name: Option<String>,
+    /// When `main_profile_name` was last changed (see [`SaveProfile::renamed_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_profile_renamed_at: Option<DateTime<Utc>>,
     /// Places SaveVault reads the installed mod list from, recorded with every snapshot.
     #[serde(default)]
     pub mod_sources: Vec<ModSource>,
@@ -980,6 +995,7 @@ impl Default for GameEntry {
             profiles: Vec::new(),
             active_profile: String::new(),
             main_profile_name: None,
+            main_profile_renamed_at: None,
             mod_sources: Vec::new(),
             sync_state: GameSyncState::default(),
             backup_on_exit: None,
@@ -1214,6 +1230,17 @@ pub struct SaveProfile {
     #[serde(default)]
     pub note: String,
     pub created_at: DateTime<Utc>,
+    /// When the name was last changed, so the newest name wins between PCs. `None` for a
+    /// profile that was never renamed (or renamed by an older version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_at: Option<DateTime<Utc>>,
+}
+
+impl SaveProfile {
+    /// When this profile's name was set: the rename, or the day it was made.
+    pub fn named_at(&self) -> DateTime<Utc> {
+        self.renamed_at.unwrap_or(self.created_at)
+    }
 }
 
 /// Where to read a game's installed-mod list from.
@@ -1564,6 +1591,10 @@ pub struct AppConfig {
     /// Games the user removed or declined; scans do not add them again.
     #[serde(default)]
     pub ignored_game_ids: Vec<GameId>,
+    /// What was deleted here or on another PC, kept so a catalog written by an older
+    /// SaveVault (which drops it) cannot bring the item back (see [`crate::tombstones`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog_tombstones: Vec<crate::tombstones::Tombstone>,
     /// Default Mouse & Keyboard override settings seeded when enabling KBM on a new game.
     #[serde(default)]
     pub default_kbm_profile: KbmProfile,
@@ -1918,6 +1949,7 @@ mod tests {
             onboarding_done: false,
             custom_remote_url: None,
             ignored_game_ids: Vec::new(),
+            catalog_tombstones: Vec::new(),
             default_kbm_profile: KbmProfile::default(),
             retroarch_binary: default_retroarch_binary(),
             steam_account_labels: BTreeMap::new(),
@@ -1985,6 +2017,7 @@ mod tests {
             onboarding_done: false,
             custom_remote_url: None,
             ignored_game_ids: Vec::new(),
+            catalog_tombstones: Vec::new(),
             default_kbm_profile: KbmProfile::default(),
             retroarch_binary: default_retroarch_binary(),
             steam_account_labels: BTreeMap::new(),
@@ -2051,6 +2084,7 @@ mod tests {
             onboarding_done: false,
             custom_remote_url: None,
             ignored_game_ids: Vec::new(),
+            catalog_tombstones: Vec::new(),
             default_kbm_profile: KbmProfile::default(),
             retroarch_binary: default_retroarch_binary(),
             steam_account_labels: BTreeMap::new(),

@@ -17,13 +17,16 @@ pub mod title;
 pub mod version;
 
 use crate::chunker::normalize_rel_path;
+use crate::context::HostDirs;
 use crate::models::{AccountSync, GameId};
 use crate::models::{
     AppConfig, DetectionInfo, DetectionSource, GameEntry, ModSource, Platform,
     Provider, ProviderLibraryConfig, RootKind, SaveRoot, SyncSelectionMode,
 };
 use crate::pattern::PathFilter;
-use crate::providers::scan_provider_libraries;
+use crate::providers::{
+    locate_tracked_game, older_game_id, scan_provider_libraries_on,
+};
 use crate::steam_accounts::{
     SteamAccountId, extract_steam_account, gather_known_steam_accounts,
     gather_steam_account_folders,
@@ -33,13 +36,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use template::{PathContext, PathView, resolve_template, tokenize_path};
+use template::{PathContext, PathView, resolve_manifest_template, tokenize_path};
 use walkdir::WalkDir;
 
 /// Confidence at or above which a detected location is trusted without review.
 pub const AUTO_ENABLE_CONFIDENCE: u8 = 60;
+/// Files counted in one folder before the count stops.
 const MEASURE_LIMIT: usize = 20_000;
-/// Secondary save folders above this size are not enabled automatically.
+/// Entries looked at in one folder before the walk stops, matching or not: a game's own
+/// folder holds many files that are not saves.
+const MEASURE_VISIT_LIMIT: usize = 400_000;
 /// Confidence of a location the database names but the game has not created yet.
 const EXPECTED_LOCATION_CONFIDENCE: u8 = 70;
 /// A smart scan replaces such a location only when it is surer than the database.
@@ -51,6 +57,8 @@ pub const LARGE_SECONDARY_ROOT_BYTES: u64 = 256 * 1024 * 1024;
 pub struct RootStats {
     pub exists: bool,
     pub files: usize,
+    /// The walk gave up before the end: there are more files than counted.
+    pub truncated: bool,
     pub bytes: u64,
     pub newest: Option<SystemTime>,
 }
@@ -67,12 +75,12 @@ pub fn measure_root(path: &Path, include: &[String], exclude: &[String]) -> Root
     let mut excludes: Vec<&str> = exclude.iter().map(String::as_str).collect();
     excludes.extend(crate::pattern::BUILTIN_EXCLUDES);
     let filter = PathFilter::new(include, &excludes);
-    for entry in WalkDir::new(path)
+    let visited = WalkDir::new(path)
         .follow_links(true)
         .into_iter()
         .filter_map(|e| e.ok())
-        .take(MEASURE_LIMIT)
-    {
+        .take(MEASURE_VISIT_LIMIT);
+    for entry in visited {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -81,6 +89,10 @@ pub fn measure_root(path: &Path, include: &[String], exclude: &[String]) -> Root
         };
         if !filter.accepts(&normalize_rel_path(rel)) {
             continue;
+        }
+        if stats.files >= MEASURE_LIMIT {
+            stats.truncated = true;
+            break;
         }
         stats.files += 1;
         if let Ok(meta) = entry.metadata() {
@@ -158,22 +170,65 @@ pub fn lookup_db_game<'a>(game: &GameEntry, db: &'a SaveDb) -> Option<&'a DbGame
 /// saves are. Same format as the main database; `<base>` means the install folder.
 pub const SECONDARY_MANIFEST_FILE: &str = ".ludusavi.yaml";
 
+/// A manifest a game ships lists a handful of folders; a larger file is not one.
+const MAX_SHIPPED_MANIFEST_BYTES: u64 = 1024 * 1024;
+
 /// Loads the secondary manifest from `game`'s install folder, if it has one.
 pub fn load_secondary_manifest(game: &GameEntry) -> Option<SaveDb> {
     let path = game.install_dir.as_deref()?.join(SECONDARY_MANIFEST_FILE);
-    let raw = std::fs::read(path).ok()?;
-    SaveDb::from_manifest_yaml(&raw).ok()
+    let raw = match crate::launchers::read_launcher_file_up_to(
+        &path,
+        MAX_SHIPPED_MANIFEST_BYTES,
+    ) {
+        Ok(raw) => raw?,
+        Err(err) => {
+            tracing::warn!("{err}; the manifest is ignored");
+            return None;
+        }
+    };
+    SaveDb::from_manifest_yaml(raw.as_bytes()).ok()
 }
 
-/// The database entry to use for `game`: its own secondary manifest wins over the main database.
+/// Whose word a manifest entry is. The save database is curated and downloaded; a manifest
+/// in a game's install folder is whatever the game (or a mod) put there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestTrust {
+    SaveDatabase,
+    ShippedWithGame,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ManifestEntry<'a> {
+    game: &'a DbGame,
+    trust: ManifestTrust,
+}
+
+/// The manifest entry to use for `game`: its own secondary manifest wins over the main database.
+fn manifest_entry_for<'a>(
+    game: &GameEntry,
+    db: Option<&'a SaveDb>,
+    secondary: Option<&'a SaveDb>,
+) -> Option<ManifestEntry<'a>> {
+    let shipped = secondary.and_then(|own| own.entry_for_single_game(&game.name));
+    if let Some(entry) = shipped {
+        return Some(ManifestEntry {
+            game: entry,
+            trust: ManifestTrust::ShippedWithGame,
+        });
+    }
+    let entry = db.and_then(|d| lookup_db_game(game, d))?;
+    Some(ManifestEntry {
+        game: entry,
+        trust: ManifestTrust::SaveDatabase,
+    })
+}
+
 fn db_entry_for<'a>(
     game: &GameEntry,
     db: Option<&'a SaveDb>,
     secondary: Option<&'a SaveDb>,
 ) -> Option<&'a DbGame> {
-    secondary
-        .and_then(|own| own.entry_for_single_game(&game.name))
-        .or_else(|| db.and_then(|d| lookup_db_game(game, d)))
+    manifest_entry_for(game, db, secondary).map(|entry| entry.game)
 }
 
 fn store_matches(constraint: Option<&str>, provider: Provider) -> bool {
@@ -248,7 +303,7 @@ fn roots_from_db(
         BTreeMap::new();
     for file in &entry.files {
         for view in applicable_views(file, game.provider, ctx) {
-            for resolved in resolve_template(&file.path, ctx, view) {
+            for resolved in resolve_manifest_template(&file.path, ctx, view) {
                 let kind = if file.save {
                     RootKind::Saves
                 } else {
@@ -455,13 +510,22 @@ fn sort_by_recent_files(saves: &mut [DetectedRoot]) {
     });
 }
 
-/// Detects where `game` keeps its saves on this machine.
+/// Detects where `game` keeps its saves, looking in the folders the system reports now.
 pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
+    detect_game_on(&HostDirs::from_environment(), game, db)
+}
+
+/// Detects where `game` keeps its saves on the PC whose folders are `host`.
+pub fn detect_game_on(
+    host: &HostDirs,
+    game: &GameEntry,
+    db: Option<&SaveDb>,
+) -> Detection {
     if game.provider == Provider::RetroArch && game.retroarch.is_some() {
-        return crate::retroarch::detect_retroarch_roots(game);
+        return crate::retroarch::detect_retroarch_roots_on(host, game);
     }
     let secondary = load_secondary_manifest(game);
-    let mut det = detect_game_files(game, db, secondary.as_ref());
+    let mut det = detect_game_files(host, game, db, secondary.as_ref());
     let Some(entry) =
         db_entry_for(game, db, secondary.as_ref()).filter(|e| !e.registry.is_empty())
     else {
@@ -501,26 +565,118 @@ pub fn detect_game(game: &GameEntry, db: Option<&SaveDb>) -> Detection {
 
 /// Save folders of `game` (everything except registry keys).
 fn detect_game_files(
+    host: &HostDirs,
     game: &GameEntry,
     db: Option<&SaveDb>,
     secondary: Option<&SaveDb>,
 ) -> Detection {
-    let ctx = PathContext::for_game(game);
-    let db_entry = db_entry_for(game, db, secondary);
-    let detection = choose_save_detection(game, db_entry, &ctx);
+    let ctx = PathContext::for_game_on(host, game);
+    let manifest = manifest_entry_for(game, db, secondary);
+    let detection = choose_save_detection(game, manifest, &ctx);
     split_saves_by_steam_account(game, detection, &ctx)
+}
+
+/// Confidence of a folder a game's own manifest names outside the game: below
+/// [`AUTO_ENABLE_CONFIDENCE`], so it is a suggestion the player confirms.
+const SHIPPED_OUTSIDE_CONFIDENCE: u8 = 50;
+
+/// What a manifest names, split into folders inside the game and folders outside it.
+struct ConfinedRoots {
+    saves: Vec<DetectedRoot>,
+    configs: Vec<DetectedRoot>,
+    outside_saves: Vec<DetectedRoot>,
+}
+
+/// Keeps what a game's own manifest names inside the game (its install folder or prefix).
+/// Settings folders outside it are dropped.
+fn keep_inside_game(
+    saves: Vec<DetectedRoot>,
+    configs: Vec<DetectedRoot>,
+    ctx: &PathContext,
+) -> ConfinedRoots {
+    let (saves, outside_saves) = saves
+        .into_iter()
+        .partition(|root| ctx.is_inside_game(&root.path));
+    ConfinedRoots {
+        saves,
+        configs: configs
+            .into_iter()
+            .filter(|root| ctx.is_inside_game(&root.path))
+            .collect(),
+        outside_saves,
+    }
 }
 
 /// The first source that knows where the saves are, most trusted first.
 fn choose_save_detection(
     game: &GameEntry,
-    db_entry: Option<&DbGame>,
+    manifest: Option<ManifestEntry<'_>>,
     ctx: &PathContext,
 ) -> Detection {
-    let mod_sources = mods::suggest_mod_sources(game, ctx);
+    let db_entry = manifest.map(|m| m.game);
     let (db_saves, db_configs) = db_entry
         .map(|e| roots_from_db(e, game, ctx))
         .unwrap_or_default();
+    let confined = match manifest {
+        Some(m) if m.trust == ManifestTrust::ShippedWithGame => {
+            keep_inside_game(db_saves, db_configs, ctx)
+        }
+        _ => ConfinedRoots {
+            saves: db_saves,
+            configs: db_configs,
+            outside_saves: Vec::new(),
+        },
+    };
+    let found = pick_save_detection(game, db_entry, &confined, ctx);
+    offer_outside_folders(found, confined.outside_saves, db_entry)
+}
+
+/// Folders a game's own manifest names outside the game are never tracked on its say-so.
+/// With nothing surer found they come back as one suggestion below the automatic-protection
+/// confidence; otherwise they are only listed as alternatives.
+fn offer_outside_folders(
+    mut found: Detection,
+    outside_saves: Vec<DetectedRoot>,
+    db_entry: Option<&DbGame>,
+) -> Detection {
+    let mut outside: Vec<DetectedRoot> = outside_saves
+        .into_iter()
+        .filter(|root| root.stats.files > 0)
+        .collect();
+    if outside.is_empty() {
+        return found;
+    }
+    let candidate = |root: &DetectedRoot| heuristics::Candidate {
+        path: root.path.clone(),
+        score: SHIPPED_OUTSIDE_CONFIDENCE,
+        reason: "the game's own manifest names this folder, outside the game's folder"
+            .to_string(),
+    };
+    if found.info.confidence < SHIPPED_OUTSIDE_CONFIDENCE {
+        let suggested = outside.remove(0);
+        found.info = DetectionInfo {
+            source: DetectionSource::Database,
+            confidence: SHIPPED_OUTSIDE_CONFIDENCE,
+            reason: "This game's own manifest says its saves are in a folder outside the game's folder. Check it before turning protection on.".to_string(),
+            database_title: db_entry.map(|e| e.title.clone()),
+        };
+        found.saves = vec![suggested];
+        found.configs.clear();
+    }
+    let listed: Vec<heuristics::Candidate> = outside.iter().map(candidate).collect();
+    found.alternatives.splice(0..0, listed);
+    found
+}
+
+fn pick_save_detection(
+    game: &GameEntry,
+    db_entry: Option<&DbGame>,
+    manifest_roots: &ConfinedRoots,
+    ctx: &PathContext,
+) -> Detection {
+    let mod_sources = mods::suggest_mod_sources(game, ctx);
+    let db_saves = manifest_roots.saves.clone();
+    let db_configs = manifest_roots.configs.clone();
 
     // 1. Database, with real files on disk.
     if db_saves.iter().any(|r| r.stats.files > 0) {
@@ -896,11 +1052,21 @@ pub fn scan_installed_games(
     db: Option<&SaveDb>,
     config_roots: ConfigRoots,
 ) -> Vec<(GameEntry, Detection)> {
-    scan_provider_libraries(libraries)
+    scan_installed_games_on(&HostDirs::from_environment(), libraries, db, config_roots)
+}
+
+/// [`scan_installed_games`] on the PC whose folders are `host`.
+pub fn scan_installed_games_on(
+    host: &HostDirs,
+    libraries: &[ProviderLibraryConfig],
+    db: Option<&SaveDb>,
+    config_roots: ConfigRoots,
+) -> Vec<(GameEntry, Detection)> {
+    scan_provider_libraries_on(host, libraries)
         .into_iter()
         .map(|mut game| {
             let legacy_dir = std::mem::take(&mut game.save_dir);
-            let det = detect_game(&game, db);
+            let det = detect_game_on(host, &game, db);
             apply_detection(&mut game, &det, config_roots);
             if !det.has_location() {
                 // Keep the launcher-level guess only when it really exists.
@@ -951,13 +1117,23 @@ pub fn merge_scan_results(
     config: &mut AppConfig,
     scanned: Vec<(GameEntry, Detection)>,
 ) -> ScanSummary {
+    merge_scan_results_on(&HostDirs::from_environment(), config, scanned)
+}
+
+/// [`merge_scan_results`] on the PC whose folders are `host`.
+pub fn merge_scan_results_on(
+    host: &HostDirs,
+    config: &mut AppConfig,
+    scanned: Vec<(GameEntry, Detection)>,
+) -> ScanSummary {
     let config_roots = config.config_roots();
     let mut summary = ScanSummary {
         installed: scanned.len(),
         ..Default::default()
     };
-    for (found, det) in scanned {
-        if let Some(existing) = config.games.iter_mut().find(|g| g.id == found.id) {
+    for (mut found, det) in scanned {
+        let tracked_at = locate_tracked_game(&config.games, &mut found);
+        if let Some(existing) = tracked_at.map(|at| &mut config.games[at]) {
             // Refresh install facts; they are never user-edited.
             existing.install_dir = found.install_dir.clone();
             existing.prefix_dir = found.prefix_dir.clone();
@@ -977,13 +1153,15 @@ pub fn merge_scan_results(
                 existing.retroarch = found.retroarch.clone();
             }
 
-            let waiting = existing.is_placeholder()
+            let was_placeholder = existing.is_placeholder();
+            let waiting = was_placeholder
                 || (!existing.save_dir.exists()
                     && existing
                         .detection
                         .as_ref()
                         .is_none_or(|d| d.source != DetectionSource::Manual));
             if waiting && det.has_location() {
+                let folder_before = existing.save_dir.clone();
                 let keep_profiles = (
                     existing.profiles.clone(),
                     existing.active_profile.clone(),
@@ -991,7 +1169,7 @@ pub fn merge_scan_results(
                 );
                 // Cloud placeholders carry their own root templates: resolve those first so
                 // files land exactly where the other machine had them.
-                let ctx = PathContext::for_game(existing);
+                let ctx = PathContext::for_game_on(host, existing);
                 let from_template = existing
                     .save_dir_template
                     .as_deref()
@@ -1032,14 +1210,19 @@ pub fn merge_scan_results(
                     existing.active_profile,
                     existing.main_profile_name,
                 ) = keep_profiles;
-                if existing
-                    .detection
-                    .as_ref()
-                    .is_none_or(|d| d.confidence >= AUTO_ENABLE_CONFIDENCE)
+                // Only a game that had no folder at all is switched on; one the player
+                // tracks and may have switched off keeps its switch.
+                if was_placeholder
+                    && existing
+                        .detection
+                        .as_ref()
+                        .is_none_or(|d| d.confidence >= AUTO_ENABLE_CONFIDENCE)
                 {
                     existing.enabled = true;
                 }
-                summary.located.push(existing.id.clone());
+                if was_placeholder || existing.save_dir != folder_before {
+                    summary.located.push(existing.id.clone());
+                }
             } else if detection_differs(existing, &det) && det.has_files() {
                 summary.suggestions.insert(existing.id.clone(), det);
             } else {
@@ -1054,7 +1237,10 @@ pub fn merge_scan_results(
             continue;
         }
 
-        if config.ignored_game_ids.contains(&found.id) {
+        let older_id = older_game_id(found.provider, &found.name);
+        if config.ignored_game_ids.contains(&found.id)
+            || config.ignored_game_ids.contains(&older_id)
+        {
             continue;
         }
         if !config.auto_track_new_games {

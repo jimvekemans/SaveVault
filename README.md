@@ -53,7 +53,19 @@ offered again.
 A title that is spelled slightly differently from the database (a typo, a dropped letter) is
 still matched; when two games are about equally close, or the title is very short, SaveVault
 does not guess. A game can also ship its own `.ludusavi.yaml` in its install folder (the same
-format Ludusavi uses); that file then says where its saves are and wins over the database.
+format Ludusavi uses); that file then says where its saves are and wins over the database. Only
+folders inside the game (its install folder, or its Wine prefix) are used from it. A path that
+starts at the root of the disk, holds `..`, or names a whole shared folder such as `<home>` is
+ignored, in the save database too. A folder outside the game is shown as a suggestion that
+needs your confirmation; it is never protected on the file's say-so.
+
+A rescan never switches protection on again for a game you switched off. It only switches on a
+game that had no save folder yet (for example one that came from your cloud repository).
+
+Games are told apart by an id built from the title. A title with letters outside ASCII (Cyrillic,
+Japanese, an accent) gets a short hash of those letters, so two such titles never share an id;
+games you already track keep the id and repository folder they have. Two installed games with
+the same title are both listed (the second one under an id that ends in its store id).
 
 **Registry saves.** Some Windows games keep progress in the registry instead of files. For
 those, SaveVault exports just the game's keys into a small folder of its own and tracks that
@@ -81,8 +93,9 @@ Steam account IDs in Settings > Steam accounts.
 
 - Every backup is a snapshot in a local git repository; only changes are stored.
 - Snapshots happen when you click, when SaveVault starts, on a schedule, and **when a game
-  closes** (a background watcher recognises game processes, including Steam / Proton / Wine).
-  Games that are running are left alone until they exit.
+  closes** (a background watcher recognises game processes, including Steam / Proton / Wine; if it
+  stops, the status bar says **AUTO-BACKUP PAUSED** and it is started again). Games that are
+  running are left alone until they exit.
 - The **Timeline** shows every snapshot with time, PC, label and what changed. Restoring shows a
   preview first (files replaced / brought back / removed, and mod differences).
 - **Nothing overwrites live saves without a backup.** Restores, profile switches, imports,
@@ -101,8 +114,10 @@ Steam account IDs in Settings > Steam accounts.
   interrupted** and waits until you restore a snapshot. A profile switch that finished but was
   never recorded in the settings is undone the same way, so the files and the active profile
   always agree.
-  (Direct text edits in the Save Editor write atomically and can optionally keep an in-place
-  `<file>.sgm.bak` copy, which is excluded from git sync.)
+  (Edits in the Save Editor are written the same way when the file is in a tracked game's save
+  folder: not while the game runs, with a safety zip first. Any file is written only if it is
+  still what the editor opened, atomically, and can optionally keep an in-place `<file>.sgm.bak`
+  copy, which is excluded from git sync. The editor asks before it throws away unsaved edits.)
 - **Use a save temporarily**: pick **Use temporarily…** on any snapshot in the **Timeline** to
   try it for a while and return to the saves that were live before — either **when the game
   closes**, **when SaveVault closes**, or **only when you press Revert**. Unsaved live progress is
@@ -275,7 +290,19 @@ moved aside: every command, and the window, say so and leave it alone.
 repository is private. A public one is not uploaded to: the backup is made on this PC, `--sync*`
 exits with `3`, and the window asks. Confirm in the window, or run once with `--allow-public-repo`;
 the answer is kept for that repository. When GitHub cannot be asked (offline, a token without the
-right scope) the upload goes ahead with a warning.
+right scope) the upload goes ahead with a warning. The same check runs before a restore, a rewritten
+history, a deleted snapshot or an import, which upload too: on a public repository they change this PC
+only.
+
+**The repository folder.** SaveVault keeps its git repository in one folder (*Settings > Cloud > Local
+repository path*; an empty or new folder is what it wants). It refuses a folder that is already a git
+repository SaveVault did not make, such as one of your own projects, and a folder with files of yours in
+it and no repository at all, such as `~/Documents`: SaveVault commits every file in its folder, even ones
+git ignores, uploads them, and puts the folder back to the last snapshot. A `.git` git cannot read is
+reported too, never repaired and never swapped for the repository around it. Nothing in such a folder is
+committed, reset, cleaned or uploaded, every command that needs it says so (exit code `1`; `--doctor`
+warns), and the window shows why next to the path. Repositories older versions made are recognised and
+marked.
 
 ### Using it from a launcher
 
@@ -297,7 +324,28 @@ folds everything older than the chosen age into a single starting snapshot. Snap
 a label always stay, as does everything newer. Before anything changes, the complete history is
 written to one file in `history_backups/` next to the repository (`git clone <file>` brings it
 back; delete it to actually free the space). With a cloud copy the shortened history replaces
-it, and your other PCs switch over on their next sync, keeping any saves they had not uploaded.
+it, and your other PCs switch over on their next sync. A PC that had snapshots it had not uploaded
+yet gets them back one by one, on top of the shortened history, with their labels. The history moves
+in one step: the new tip, with the note that says it was rewritten, is built first and the branch
+is pointed at it at once. A SaveVault that is stopped in the middle (a power cut, a killed window)
+leaves the old history or the finished one, and the next job puts the repository folder back to the
+last snapshot before it starts. If two PCs rewrote the history on their own, both are told apart:
+the later rewrite wins on both, and the other PC's new saves are carried over onto it.
+
+### Several PCs
+
+Edits made on one PC reach the others through the catalog (`sgm_repo_metadata.json`): a label you
+change keeps the newest text on every PC, and what you delete (a profile, a game removed together with
+its backups, the label or version pin of a snapshot you delete) is deleted on the other PCs too,
+instead of coming back from the next PC that still lists it. **Every PC that shares a repository needs
+the version of SaveVault that knows this (the release after 1.0.0-rc.4 and newer):** an older one
+writes the catalog without the list of what was deleted. A PC that has this version keeps that list
+in its own settings and writes it back with its next catalog, so an older PC cannot make it forget;
+it cannot make an older PC delete anything, though, and may hand a deleted item back to a PC that
+had not yet heard of it, until a PC with this version has synced.
+Looking at a shared repository (Import > Shared Repository) keeps one copy per address in the
+`external_repo_cache` folder of SaveVault's data folder, an exact mirror of that address, never
+mixed with another.
 
 ### Moving from Ludusavi
 
@@ -344,7 +392,7 @@ flowchart TD
 | `src/providers.rs`, `src/launchers/` | Launcher scanning (Steam incl. binary `shortcuts.vdf`, Heroic stores, Legendary, Epic v1/v2, GOG, Lutris, Bottles, Faugus, EA app, Ubisoft Connect, Microsoft Store, Rockstar, Battle.net, Humble; delegates RetroArch to `src/retroarch/`). |
 | `src/retroarch/`, `src/kbm/`, `src/bin/retroarch_mkb_bridge.rs` | RetroArch playlist/ROM discovery, core/override resolution, reversible per-game `.cfg`/`.opt` fencing, KBM profile registry, and the Linux `evdev`/`uinput` mouse-look bridge. |
 | `src/sync_engine.rs` | Fingerprints, the sync decision table, mirroring, restore + preview, conflicts, cloud catalog, history compaction, health states. |
-| `src/git_ops.rs` | Non-interactive git: no hooks / signing / line-ending conversion, credentials via environment and scoped to `github.com`, per-game integration of remote history, history compaction, extraction without touching the working tree. |
+| `src/git_ops.rs`, `src/git_ops/publish.rs` | Non-interactive git: no hooks / signing / line-ending conversion, nothing that can ask a question, snapshots flushed to disk, a deadline on every call to the remote, credentials via environment and scoped to `github.com`, per-game integration of remote history, history compaction, extraction without touching the working tree; every move of the branch (merge, switch to another PC's rewritten history, compaction, deleting a snapshot) goes through `publish_head`: the whole commit first, then one compare-and-swap. |
 | `src/live_files.rs` | The files a save folder holds right now, plus every place that could not be read (kept apart from "no files"). |
 | `src/overwrite/` | `LiveOverwrite`, the one way saves are replaced or deleted: refusals, safety zip, atomic writes, deletion only of files a backup holds, the recovery note and its roll-back at the next job. |
 | `src/profiles.rs` | Create / switch / rename / delete profiles. |
@@ -352,8 +400,9 @@ flowchart TD
 | `src/safety.rs` | Safety zips with retention (UTC, collision-free names; refused when a place cannot be read); undo from a safety zip; zip / tar extraction that cannot escape its destination, bounded unless the archive lies in SaveVault's own folders. |
 | `src/registry.rs` | Per-game Wine/Proton (`user.reg`/`system.reg`) and native Windows registry export/restore. |
 | `src/ludusavi_import.rs` | Inspect and import Ludusavi backup folders/zips (full + differential) into tracked games. |
-| `src/watcher.rs` | Recognises running games from process command lines; session tracking; periodic save-change polling. |
+| `src/watcher.rs` | Recognises running games from process command lines; session tracking; periodic save-change polling; says why it stopped. |
 | `src/config.rs`, `src/config/edits.rs`, `src/models.rs`, `src/instance.rs` | Data models (`Provider`, `GameId`, `AppConfig`), atomic `0600` config writes, schema migration with secret-redacted backup (a newer schema is refused, never rewritten), credentials in `secrets.json`, `ConfigEdits` (what a job changed, put onto the current settings), cross-process `flock` locks (job lock beside the repository). |
+| `src/tombstones.rs` | What was deleted (profile, game, label, version pin) and when, kept in the catalog and in each PC's settings so the other PCs delete it too. |
 | `src/remote_guard.rs` | Reads whether the GitHub repository is private before saves are uploaded; refuses a public one unless confirmed. |
 | `src/steam_accounts.rs` | Steam3 AccountID / SteamID64 canonicalization, `loginusers.vdf` / `userdata` discovery, and multi-account save subfolder splitting. |
 | `src/pattern.rs` | Include / exclude matching (globs, case-insensitive, built-in excludes incl. `.sgm.bak`). |
@@ -362,7 +411,7 @@ flowchart TD
 ### Repository layout
 
 ```text
-sgm_repo_metadata.json                         catalog: games, templates, profiles, labels
+sgm_repo_metadata.json                         catalog: games, templates, profiles, labels, what was deleted
 steam/elden_ring/…                             main profile, primary save folder
 steam/elden_ring/@sgm_roots/config/…           an extra folder of the main profile
 steam/elden_ring/@sgm_profiles/mage/…          profile "mage"
@@ -489,8 +538,9 @@ Ludusavi and uses the Ludusavi manifest; see [THIRD_PARTY_NOTICES.md](./THIRD_PA
 - A store name written by a newer SaveVault is read as "Other" by this version, so shared
   configs and repositories stay readable across versions.
 - History is only shortened when you ask (Settings > History size, or `--compact-history`).
-  Every PC that shares the repository must run a SaveVault version that knows about compaction;
-  an older one would merge the old history back in.
+  Every PC that shares the repository must run a SaveVault version that knows about compaction
+  (and, for deletions and edited labels to reach the other PCs, the catalog format 3 of the release
+  after 1.0.0-rc.4); an older one would merge the old history back in or hand deleted items back.
 - `--wrap` is command-line only.
 - Mouse look is Linux-only and relies on RetroArch's `udev` or `sdl2` joypad driver. Keeping the
   virtual pad on port 1 while a real controller is connected needs RetroArch 1.17 or newer.

@@ -278,6 +278,11 @@ pub enum WatchEvent {
     VersionChanged {
         game_id: GameId,
     },
+    /// The watcher thread ended by itself and sends nothing more. The window should say so
+    /// and start another.
+    Stopped {
+        reason: String,
+    },
 }
 
 /// Handle to the background watcher thread.
@@ -301,12 +306,43 @@ impl Drop for WatcherHandle {
     }
 }
 
+/// How often the watcher looks.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchIntervals {
+    /// Running games.
+    pub processes: Duration,
+    /// Save files and installed game versions.
+    pub files: Duration,
+}
+
+impl Default for WatchIntervals {
+    fn default() -> Self {
+        Self {
+            processes: Duration::from_secs(4),
+            files: Duration::from_secs(20),
+        }
+    }
+}
+
 /// Starts the watcher. `wake` is called after every event so the UI can repaint.
+///
+/// When the thread ends for any reason but being dropped (a panic, a poisoned lock) the last
+/// thing it sends is [`WatchEvent::Stopped`]; a thread that cannot be started is an error.
 pub fn spawn_watcher(
     config: &AppConfig,
     tx: Sender<WatchEvent>,
     wake: Box<dyn Fn() + Send>,
-) -> WatcherHandle {
+) -> std::io::Result<WatcherHandle> {
+    spawn_watcher_every(WatchIntervals::default(), config, tx, wake)
+}
+
+/// [`spawn_watcher`] with its own intervals.
+pub fn spawn_watcher_every(
+    intervals: WatchIntervals,
+    config: &AppConfig,
+    tx: Sender<WatchEvent>,
+    wake: Box<dyn Fn() + Send>,
+) -> std::io::Result<WatcherHandle> {
     let shared = Arc::new(Mutex::new(config.clone()));
     let stop = Arc::new(AtomicBool::new(false));
     let handle = WatcherHandle {
@@ -317,81 +353,110 @@ pub fn spawn_watcher(
     thread::Builder::new()
         .name("savevault-watcher".to_string())
         .spawn(move || {
-            const PROCESS_INTERVAL: Duration = Duration::from_secs(4);
-            const FILES_INTERVAL: Duration = Duration::from_secs(20);
-            let mut lister = ProcessLister::new();
-            let mut tracker = SessionTracker::new(2);
-            let mut last_files: Option<Instant> = None;
-            let mut last_versions: HashMap<GameId, VersionKey> = HashMap::new();
-
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    break;
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    watch_until_stopped(intervals, &shared, &stop, &tx, &*wake)
+                }));
+            let reason = match outcome {
+                Ok(WatchEnd::AskedToStop | WatchEnd::NobodyListening) => return,
+                Ok(WatchEnd::SettingsLockBroken) => {
+                    "its copy of the settings became unusable".to_string()
                 }
-                let config = match shared.lock() {
-                    Ok(c) => c.clone(),
-                    Err(_) => break,
-                };
-
-                let probes = probes_for(&config.games);
-                let running = running_games(&probes, &lister.cmdlines());
-                let mut woke = false;
-                for event in tracker.update(&running, SystemTime::now()) {
-                    if tx.send(WatchEvent::Session(event)).is_err() {
-                        return;
-                    }
-                    woke = true;
-                }
-
-                if last_files.is_none_or(|t| t.elapsed() >= FILES_INTERVAL) {
-                    last_files = Some(Instant::now());
-                    let states: HashMap<GameId, LiveState> = config
-                        .games
-                        .iter()
-                        .filter(|g| !g.is_placeholder())
-                        .map(|g| (g.id.clone(), live_state(&config, g)))
-                        .collect();
-                    if tx.send(WatchEvent::LiveStates(states)).is_err() {
-                        return;
-                    }
-                    for g in config.games.iter().filter(|g| {
-                        !g.is_placeholder()
-                            && g.version_tracking != VersionTracking::Off
-                    }) {
-                        let roots = provider_roots_for(&config, g.provider);
-                        let Some(detected) =
-                            detect_installed_version_with_meta(g, &roots)
-                        else {
-                            continue;
-                        };
-                        let key = detected.version.key;
-                        let remembered = last_versions.get(&g.id).or_else(|| {
-                            g.version_state.installed.as_ref().map(|v| &v.key)
-                        });
-                        if let Some(prev) = remembered
-                            && *prev != key
-                            && tx
-                                .send(WatchEvent::VersionChanged {
-                                    game_id: g.id.clone(),
-                                })
-                                .is_err()
-                        {
-                            return;
-                        }
-                        last_versions.insert(g.id.clone(), key);
-                    }
-                    woke = true;
-                }
-
-                if woke {
-                    wake();
-                }
-                thread::sleep(PROCESS_INTERVAL);
+                Err(payload) => format!(
+                    "it crashed ({})",
+                    crate::log::panic_message(payload.as_ref())
+                ),
+            };
+            if tx.send(WatchEvent::Stopped { reason }).is_ok() {
+                wake();
             }
-        })
-        .ok();
+        })?;
 
-    handle
+    Ok(handle)
+}
+
+/// Why the watching loop ended.
+enum WatchEnd {
+    AskedToStop,
+    /// The window is gone.
+    NobodyListening,
+    SettingsLockBroken,
+}
+
+fn watch_until_stopped(
+    intervals: WatchIntervals,
+    shared: &Mutex<AppConfig>,
+    stop: &AtomicBool,
+    tx: &Sender<WatchEvent>,
+    wake: &dyn Fn(),
+) -> WatchEnd {
+    let mut lister = ProcessLister::new();
+    let mut tracker = SessionTracker::new(2);
+    let mut last_files: Option<Instant> = None;
+    let mut last_versions: HashMap<GameId, VersionKey> = HashMap::new();
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return WatchEnd::AskedToStop;
+        }
+        let config = match shared.lock() {
+            Ok(c) => c.clone(),
+            Err(_) => return WatchEnd::SettingsLockBroken,
+        };
+
+        let probes = probes_for(&config.games);
+        let running = running_games(&probes, &lister.cmdlines());
+        let mut woke = false;
+        for event in tracker.update(&running, SystemTime::now()) {
+            if tx.send(WatchEvent::Session(event)).is_err() {
+                return WatchEnd::NobodyListening;
+            }
+            woke = true;
+        }
+
+        if last_files.is_none_or(|t| t.elapsed() >= intervals.files) {
+            last_files = Some(Instant::now());
+            let states: HashMap<GameId, LiveState> = config
+                .games
+                .iter()
+                .filter(|g| !g.is_placeholder())
+                .map(|g| (g.id.clone(), live_state(&config, g)))
+                .collect();
+            if tx.send(WatchEvent::LiveStates(states)).is_err() {
+                return WatchEnd::NobodyListening;
+            }
+            for g in config.games.iter().filter(|g| {
+                !g.is_placeholder() && g.version_tracking != VersionTracking::Off
+            }) {
+                let roots = provider_roots_for(&config, g.provider);
+                let Some(detected) = detect_installed_version_with_meta(g, &roots)
+                else {
+                    continue;
+                };
+                let key = detected.version.key;
+                let remembered = last_versions
+                    .get(&g.id)
+                    .or_else(|| g.version_state.installed.as_ref().map(|v| &v.key));
+                if let Some(prev) = remembered
+                    && *prev != key
+                    && tx
+                        .send(WatchEvent::VersionChanged {
+                            game_id: g.id.clone(),
+                        })
+                        .is_err()
+                {
+                    return WatchEnd::NobodyListening;
+                }
+                last_versions.insert(g.id.clone(), key);
+            }
+            woke = true;
+        }
+
+        if woke {
+            wake();
+        }
+        thread::sleep(intervals.processes);
+    }
 }
 
 #[cfg(test)]
@@ -577,5 +642,62 @@ mod tests {
             }]
         );
         assert!(t.running_ids().is_empty());
+    }
+
+    #[test]
+    fn a_watcher_that_stops_on_its_own_says_why_before_it_goes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let intervals = WatchIntervals {
+            processes: Duration::from_millis(10),
+            files: Duration::from_millis(10),
+        };
+        let handle = spawn_watcher_every(
+            intervals,
+            &crate::config::default_config(),
+            tx,
+            Box::new(|| {}),
+        )
+        .unwrap();
+        // Something panics while it holds the settings: the watcher cannot read them again.
+        let shared = handle.shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = shared.lock().unwrap();
+            panic!("poisoned on purpose");
+        })
+        .join();
+
+        let events: Vec<WatchEvent> = rx.iter().collect();
+
+        let last = events.last().expect("the watcher said something");
+        assert!(
+            matches!(last, WatchEvent::Stopped { reason } if reason.contains("settings")),
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn a_watcher_that_is_dropped_goes_quietly() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let intervals = WatchIntervals {
+            processes: Duration::from_millis(10),
+            files: Duration::from_millis(10),
+        };
+        let handle = spawn_watcher_every(
+            intervals,
+            &crate::config::default_config(),
+            tx,
+            Box::new(|| {}),
+        )
+        .unwrap();
+
+        drop(handle);
+        let events: Vec<WatchEvent> = rx.iter().collect();
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, WatchEvent::Stopped { .. })),
+            "{events:?}"
+        );
     }
 }

@@ -6,7 +6,6 @@ use crate::models::{
 use crate::providers::parse_steam_acf;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::fs;
 use std::path::PathBuf;
 
 /// Version fields read from a Steam `appmanifest_<id>.acf`.
@@ -209,7 +208,7 @@ fn detect_steam(
         if !path.is_file() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some(raw) = crate::launchers::read_launcher_text(&path) else {
             continue;
         };
         if let Some(build) = read_steam_build(&raw) {
@@ -238,7 +237,7 @@ fn detect_from_installed_json(
         if !path.is_file() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some(raw) = crate::launchers::read_launcher_text(&path) else {
             continue;
         };
         if let Some(version) = parser(&raw, app_id) {
@@ -255,6 +254,7 @@ fn detect_from_installed_json(
 mod tests {
     use super::*;
     use crate::models::Provider;
+    use std::fs;
     use tempfile::TempDir;
 
     #[test]

@@ -11,11 +11,18 @@ use crate::git_program::git_program;
 use crate::models::{AuthMethod, CommitInfo, Provider};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+mod publish;
+pub use publish::{NewHead, UnfinishedStep, publish_head, settle_unfinished_step};
+use publish::{
+    TreeEdit, move_branch, new_rewrite_id, tree_after, tree_changes, tree_of,
+    tree_with_file, write_commit,
+};
 
 /// A git commit hash or other revision (`HEAD`, or a short hash typed on the command line).
 /// Its own type so it cannot be swapped with a game or profile id, which are plain strings.
@@ -48,6 +55,11 @@ pub const SNAPSHOT_META_FILE: &str = "@sgm_snapshot.json";
 const GITATTRIBUTES_LEGACY: &str = "*.sgm_part.* binary\n*.sav binary\n*.bin binary\n";
 /// Save files are opaque: never convert line endings, never diff, never merge.
 const GITATTRIBUTES: &str = "* -text -diff -merge\n";
+/// True for a root `.gitattributes` that SaveVault wrote, in this or an older version.
+pub(crate) fn is_savevault_gitattributes(text: &str) -> bool {
+    text == GITATTRIBUTES || text == GITATTRIBUTES_LEGACY
+}
+
 /// Same rules, but in `.git/info/attributes`, which outranks every `.gitattributes` in the
 /// tree, including the ones that belong to a game's save folder. Also switches off filters
 /// (LFS, smudge), keyword expansion, re-encoding and `archive` exclusions that such a file
@@ -81,6 +93,34 @@ pub struct HistoryMarker {
     /// Snapshots older than this were folded into the first snapshot of the history.
     #[serde(default)]
     pub kept_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Names this rewrite of the history, different for every rewrite on every PC. Two PCs
+    /// that each rewrote the history count the same generation; the ids tell them apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_id: Option<String>,
+}
+
+impl HistoryMarker {
+    /// True when `self` and `other` come from different rewrites of the history, so their
+    /// commits cannot be merged the ordinary way. A history that was never rewritten (no id,
+    /// generation 0) is the same on every PC.
+    pub fn is_other_rewrite(&self, other: &HistoryMarker) -> bool {
+        self.generation != other.generation
+            || matches!(
+                (&self.rewrite_id, &other.rewrite_id),
+                (Some(mine), Some(theirs)) if mine != theirs
+            )
+    }
+
+    /// True when `self` is the rewrite that wins over `other`: the one with the higher
+    /// generation, and between rewrites of the same generation the later one, then the one
+    /// with the greater id. Both PCs read the same two markers, so both pick the same winner.
+    pub fn supersedes(&self, other: &HistoryMarker) -> bool {
+        self.is_other_rewrite(other) && self.rank() > other.rank()
+    }
+
+    fn rank(&self) -> (u64, Option<chrono::DateTime<chrono::Utc>>, Option<&String>) {
+        (self.generation, self.compacted_at, self.rewrite_id.as_ref())
+    }
 }
 
 /// Reads `sgm_history.json` as of `rev` (defaults to generation 0 when absent).
@@ -106,6 +146,9 @@ fn sync_base(repo_path: &Path) -> Option<String> {
 /// Drops everything no branch or reference points at any more and repacks. Only called after a
 /// compaction has fully replaced the old history.
 pub fn prune_unreachable(repo_path: &Path) {
+    if crate::repo_folder::ensure_savevault_repository(repo_path).is_err() {
+        return;
+    }
     let _ = git_ok(repo_path, &["reflog", "expire", "--expire=now", "--all"]);
     let _ = git_ok(repo_path, &["gc", "--quiet", "--prune=now"]);
 }
@@ -134,21 +177,56 @@ pub(crate) fn git_command() -> Command {
         "http.lowSpeedLimit=1000",
         "-c",
         "http.lowSpeedTime=60",
+        // A snapshot is on disk when git says it is: git's default leaves loose objects to
+        // the operating system's cache, so a power cut could lose one the settings name.
+        "-c",
+        "core.fsync=all",
     ]);
     #[cfg(unix)]
     cmd.args(["-c", "core.hooksPath=/dev/null"]);
     #[cfg(windows)]
     cmd.args(["-c", "core.longpaths=true"]);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    // Nothing may open a dialog or wait on a terminal: an expired token has to fail, not hang
+    // the job (and its lock). An empty value also stops git from falling back to
+    // `core.askPass` and `SSH_ASKPASS`.
+    cmd.env("GIT_ASKPASS", "");
+    cmd.env("SSH_ASKPASS", "");
+    cmd.env("SSH_ASKPASS_REQUIRE", "never");
+    cmd.env("GCM_INTERACTIVE", "never");
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.env("LC_ALL", "C");
+    for inherited in LOCATION_VARIABLES {
+        cmd.env_remove(inherited);
+    }
     cmd.stdin(Stdio::null());
     cmd
 }
 
-fn git_base(repo_path: &Path) -> Command {
+/// Variables that would point git at another repository, folder or object store than the
+/// one a command names (SaveVault started from a git hook inherits them).
+const LOCATION_VARIABLES: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// A git command for the repository in `repo_path`, and only that one.
+///
+/// Git finds its repository by walking up from the folder until a folder looks like one. A
+/// `.git` that is damaged does not look like one, so the walk would reach a repository around
+/// it (a dotfiles repository in the home folder, say) and add, reset and push that one. Naming
+/// the git folder and the working folder stops the walk: a damaged repository is an error.
+pub(crate) fn git_base(repo_path: &Path) -> Command {
+    let folder =
+        std::path::absolute(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
     let mut cmd = git_command();
-    cmd.arg("-C").arg(repo_path);
+    cmd.arg("--git-dir").arg(folder.join(".git"));
+    cmd.arg("--work-tree").arg(&folder);
+    cmd.arg("-C").arg(&folder);
     cmd
 }
 
@@ -204,7 +282,7 @@ pub fn apply_remote_auth(
     apply_auth_to_git_command(cmd, auth);
 }
 
-fn run_git_checked(mut cmd: Command, desc: &str) -> Result<String> {
+pub(crate) fn run_git_checked(mut cmd: Command, desc: &str) -> Result<String> {
     let out = cmd
         .output()
         .with_context(|| format!("Failed to run git ({desc}). Is git installed?"))?;
@@ -220,7 +298,106 @@ fn run_git_checked(mut cmd: Command, desc: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn git_ok(repo_path: &Path, args: &[&str]) -> bool {
+/// How long one call to the remote (fetch, push, a reachability check) may take. The transfer
+/// limits in [`git_command`] stop a stalled connection after a minute; this stops everything
+/// else (a server that accepts and never answers, a sign-in git cannot ask for).
+pub const REMOTE_CALL_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+/// Runs a git command that talks to the remote, and stops it after
+/// [`REMOTE_CALL_DEADLINE`].
+pub fn run_remote_git(cmd: Command, desc: &str) -> Result<String> {
+    run_git_with_deadline(cmd, desc, REMOTE_CALL_DEADLINE)
+}
+
+/// Runs `cmd`; when it has not finished within `deadline`, kills it and every process it
+/// started (git starts a helper for each transfer) and says so. The job and its lock are then
+/// free again, and nothing the command had not finished is left half done: git's own writes
+/// are atomic.
+pub(crate) fn run_git_with_deadline(
+    mut cmd: Command,
+    desc: &str,
+    deadline: std::time::Duration,
+) -> Result<String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to run git ({desc}). Is git installed?"))?;
+    let read_stdout = drain_in_background(child.stdout.take());
+    let read_stderr = drain_in_background(child.stderr.take());
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= deadline {
+            kill_with_helpers(&mut child);
+            bail!(
+                "git {desc} did not finish within {} and was stopped. The server may be slow or not answering, or want a sign-in that cannot be asked for. Nothing was lost: the snapshots stay on this PC and the next sync tries again.",
+                describe_wait(deadline)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = read_stdout.join().unwrap_or_default();
+    let stderr = read_stderr.join().unwrap_or_default();
+    if !status.success() {
+        let stderr =
+            crate::config::scrub_credentials_in_text(&String::from_utf8_lossy(&stderr));
+        let stdout =
+            crate::config::scrub_credentials_in_text(&String::from_utf8_lossy(&stdout));
+        bail!("git {desc} failed: {} {}", stderr.trim(), stdout.trim());
+    }
+    Ok(String::from_utf8_lossy(&stdout).to_string())
+}
+
+fn describe_wait(wait: std::time::Duration) -> String {
+    match wait.as_secs() {
+        secs if secs >= 120 => format!("{} minutes", secs / 60),
+        1 => "a second".to_string(),
+        secs if secs > 1 => format!("{secs} seconds"),
+        _ => "a moment".to_string(),
+    }
+}
+
+/// Reads a child's pipe to the end on its own thread, so a full pipe never stops the child.
+fn drain_in_background<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// Kills `child` and the processes it started. Unix: the whole process group (the child was
+/// made its leader). Windows: `taskkill /T` takes the tree.
+fn kill_with_helpers(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: plain signal to a process group this function created.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub(crate) fn git_ok(repo_path: &Path, args: &[&str]) -> bool {
     git_base(repo_path)
         .args(args)
         .stderr(Stdio::null())
@@ -229,7 +406,7 @@ fn git_ok(repo_path: &Path, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn git_out(repo_path: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_out(repo_path: &Path, args: &[&str]) -> Option<String> {
     git_base(repo_path)
         .args(args)
         .stderr(Stdio::null())
@@ -250,6 +427,8 @@ pub fn init_or_open_local_repo(
     repo_path: &Path,
     remote_url: Option<&str>,
 ) -> Result<()> {
+    // Before anything is created or changed: a git project somebody else made is not ours.
+    crate::repo_folder::ensure_savevault_repository(repo_path)?;
     fs::create_dir_all(repo_path).with_context(|| {
         format!("Failed to create local repo dir {}", repo_path.display())
     })?;
@@ -262,6 +441,7 @@ pub fn init_or_open_local_repo(
             fallback.arg("init").arg(repo_path);
             run_git_checked(fallback, "init")?;
         }
+        crate::repo_folder::mark_as_savevaults(repo_path)?;
     }
 
     // Ensure repo-local git author identity exists so commits never fail on fresh systems.
@@ -324,6 +504,9 @@ pub fn init_or_open_local_repo(
 /// reads or writes file content through git calls this first, because a repository is not
 /// always opened through [`init_or_open_local_repo`] before it is used.
 pub fn ensure_save_attributes(repo_path: &Path) -> Result<()> {
+    // Every function that changes the repository starts here, so this is also where a git
+    // project that is not SaveVault's is turned away before anything in it is touched.
+    crate::repo_folder::ensure_savevault_repository(repo_path)?;
     let git_dir = repo_path.join(".git");
     if !git_dir.is_dir() {
         return Ok(());
@@ -381,6 +564,17 @@ pub fn commit_all_if_changed(
     Ok(head_commit(repo_path))
 }
 
+/// Turns a stored path into a pathspec that matches exactly that path. Git reads `save[1].dat`
+/// as a pattern that also matches `save1.dat`; a file name is not a pattern. Spec that only
+/// carves paths out (`:(exclude)folder`) keeps working, still as a literal folder name.
+/// Globs SaveVault means as globs (`never_commit_pathspecs`) never go through here.
+pub(crate) fn literal_pathspec(spec: &str) -> String {
+    match spec.strip_prefix(":(exclude)") {
+        Some(path) => format!(":(exclude,literal){path}"),
+        None => format!(":(literal){spec}"),
+    }
+}
+
 /// True for a pathspec that only removes paths from a selection (`:(exclude)folder`).
 fn is_exclude_pathspec(spec: &str) -> bool {
     spec.starts_with(":(exclude") || spec.starts_with(":!") || spec.starts_with(":^")
@@ -418,12 +612,22 @@ pub fn discard_uncommitted_under(repo_path: &Path, paths: &[PathBuf]) -> Result<
     if !tracked.is_empty() {
         let mut restore = git_base(repo_path);
         restore.args(["checkout", "-q", "HEAD", "--"]);
-        restore.args(tracked.iter().chain(carve_outs.iter()));
+        restore.args(
+            tracked
+                .iter()
+                .chain(carve_outs.iter())
+                .map(|spec| literal_pathspec(spec)),
+        );
         run_git_checked(restore, "checkout HEAD (discard partial copy)")?;
     }
     let mut clean = git_base(repo_path);
     clean.args(["clean", "-fdqx", "--"]);
-    clean.args(folders.iter().chain(carve_outs.iter()));
+    clean.args(
+        folders
+            .iter()
+            .chain(carve_outs.iter())
+            .map(|spec| literal_pathspec(spec)),
+    );
     run_git_checked(clean, "clean (discard partial copy)")?;
     Ok(())
 }
@@ -437,6 +641,8 @@ pub fn clone_without_checkout(source: &Path, destination: &Path) -> Result<()> {
         .arg(source)
         .arg(destination);
     run_git_checked(clone, "clone")?;
+    // SaveVault made this folder, whatever the repository it was cloned from.
+    crate::repo_folder::mark_as_savevaults(destination)?;
     ensure_save_attributes(destination)
 }
 
@@ -482,6 +688,10 @@ pub fn clear_stale_index_lock(
     repo_path: &Path,
     _job_lock: &crate::instance::JobLock,
 ) -> Result<IndexLockCleanup> {
+    if !crate::repo_folder::classify(repo_path).is_usable() {
+        // The lock may belong to the git of whoever owns that project.
+        return Ok(IndexLockCleanup::LeftAlone);
+    }
     remove_index_lock_older_than(repo_path, STALE_INDEX_LOCK_AGE)
 }
 
@@ -588,6 +798,7 @@ pub fn push_to_remote_with_url(
     auth: &AuthMethod,
     custom_remote: Option<&str>,
 ) -> Result<()> {
+    crate::repo_folder::ensure_savevault_repository(repo_path)?;
     if !has_origin_remote(repo_path) {
         bail!(
             "No 'origin' remote is configured for {}",
@@ -603,8 +814,8 @@ pub fn push_to_remote_with_url(
     // After compacting here, the remote still holds the old history and has to be replaced.
     // The lease makes that fail if another PC uploaded something this PC has not seen yet.
     let replace_remote = remote.as_deref().is_some_and(|remote_sha| {
-        history_generation(repo_path, "HEAD")
-            > history_generation(repo_path, remote_sha)
+        read_history_marker(repo_path, "HEAD")
+            .supersedes(&read_history_marker(repo_path, remote_sha))
     });
     let mut cmd = git_base(repo_path);
     apply_remote_auth(&mut cmd, auth, custom_remote);
@@ -613,7 +824,7 @@ pub fn push_to_remote_with_url(
         cmd.arg(format!("--force-with-lease={branch}:{remote_sha}"));
     }
     cmd.args(["origin", &branch]);
-    run_git_checked(cmd, "push")?;
+    run_remote_git(cmd, "push")?;
     if let Some(head) = head_commit(repo_path) {
         set_sync_base(repo_path, &head);
     }
@@ -645,13 +856,14 @@ pub fn fetch_remote_with_url(
     auth: &AuthMethod,
     custom_remote: Option<&str>,
 ) -> Result<bool> {
+    crate::repo_folder::ensure_savevault_repository(repo_path)?;
     if !has_origin_remote(repo_path) {
         return Ok(false);
     }
     let mut fetch = git_base(repo_path);
     apply_remote_auth(&mut fetch, auth, custom_remote);
     fetch.args(["fetch", "-q", "--prune", "origin"]);
-    run_git_checked(fetch, "fetch origin")?;
+    run_remote_git(fetch, "fetch origin")?;
     let branch = current_branch(repo_path)?;
     Ok(rev_parse(repo_path, &format!("origin/{branch}")).is_some())
 }
@@ -685,6 +897,9 @@ pub struct IntegrationOutcome {
     /// Profile folders whose content now comes from the remote.
     pub updated_units: BTreeSet<String>,
     pub conflicts: Vec<UnitConflict>,
+    /// Snapshots of this PC that were copied onto another history (the old id and the new
+    /// one), so labels and pins that name them can follow.
+    pub remap: BTreeMap<String, String>,
 }
 
 /// Maps a repository file path to the profile folder ("unit") it belongs to:
@@ -705,32 +920,15 @@ pub fn unit_of_path(path: &str) -> Option<String> {
     Some(unit)
 }
 
-fn diff_name_status(
-    repo_path: &Path,
-    from: &str,
-    to: &str,
-) -> Result<Vec<(char, String)>> {
-    let mut cmd = git_base(repo_path);
-    cmd.args(["diff", "--name-status", "--no-renames", "-z", from, to]);
-    let raw = run_git_checked(cmd, "diff --name-status")?;
-    let mut out = Vec::new();
-    let mut parts = raw.split('\0');
-    while let Some(status) = parts.next() {
-        if status.is_empty() {
-            continue;
-        }
-        let Some(path) = parts.next() else { break };
-        out.push((status.chars().next().unwrap_or('M'), path.to_string()));
-    }
-    Ok(out)
-}
-
 /// Brings `origin/<branch>` into the local repository after a fetch.
 ///
 /// The working tree only mirrors save folders, so integration is done per game profile
 /// rather than per text hunk: a profile changed only by the remote is taken from the remote,
 /// one changed only locally stays, and one changed by both is reported as a conflict with the
 /// local version kept (the remote version stays reachable in history).
+///
+/// Every outcome is one new tip published in one step ([`publish_head`]), so a stop halfway
+/// leaves the branch where it was or on the finished result, never between.
 pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
     ensure_save_attributes(repo_path)?;
     let branch = current_branch(repo_path)?;
@@ -741,10 +939,10 @@ pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOu
     let outcome = match head_commit(repo_path) {
         Some(head)
             if head != theirs
-                && history_generation(repo_path, &head)
-                    != history_generation(repo_path, &theirs) =>
+                && read_history_marker(repo_path, &head)
+                    .is_other_rewrite(&read_history_marker(repo_path, &theirs)) =>
         {
-            integrate_across_compaction(repo_path, machine, &branch, &head, &theirs)?
+            integrate_across_rewrite(repo_path, machine, &head, &theirs)?
         }
         _ => integrate_shared_history(repo_path, machine)?,
     };
@@ -753,25 +951,26 @@ pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOu
     Ok(outcome)
 }
 
-/// Combines this repository with a remote whose history was compacted on one side.
+/// Combines this repository with a remote whose history was rewritten (compacted, a snapshot
+/// deleted, a game purged) on one side, or on both.
 ///
 /// The two histories share no commits, so a git merge would glue the old history back on.
 /// Instead the content is combined game by game against the last state both sides agreed on,
-/// and the result is one ordinary commit on top of whichever side has the newer generation.
-fn integrate_across_compaction(
+/// on top of whichever side's rewrite wins (see [`HistoryMarker::supersedes`]).
+fn integrate_across_rewrite(
     repo_path: &Path,
     machine: &str,
-    branch: &str,
     head: &str,
     theirs: &str,
 ) -> Result<IntegrationOutcome> {
     reset_working_tree(repo_path)?;
 
-    let adopt_theirs =
-        history_generation(repo_path, theirs) > history_generation(repo_path, head);
-    let base = gather_compaction_base(repo_path, branch, head, theirs);
+    let adopt_theirs = read_history_marker(repo_path, theirs)
+        .supersedes(&read_history_marker(repo_path, head));
+    let branch = current_branch(repo_path)?;
+    let base = gather_compaction_base(repo_path, &branch, head, theirs);
 
-    let their_changes = diff_name_status(repo_path, &base, theirs)?;
+    let their_changes = tree_changes(repo_path, &base, theirs)?;
     let our_units = gather_changed_units(repo_path, &base, head)?;
 
     let plan = prepare_their_change_plan(their_changes, &our_units);
@@ -783,15 +982,16 @@ fn integrate_across_compaction(
     };
     let conflicts = gather_unit_conflicts(&sides, &plan.conflict_units);
 
-    let kind = if adopt_theirs {
-        adopt_compacted_history(&sides, branch, &our_units)?
+    let (kind, remap) = if adopt_theirs {
+        adopt_rewritten_history(&sides, &base, &our_units)?
     } else {
-        snapshot_remote_saves(&sides, &plan)?
+        (snapshot_remote_saves(&sides, &plan)?, BTreeMap::new())
     };
     Ok(IntegrationOutcome {
         kind,
         updated_units: plan.updated_units,
         conflicts,
+        remap,
     })
 }
 
@@ -807,7 +1007,7 @@ fn integrate_shared_history(
 
     let Some(head) = head_commit(repo_path) else {
         // Fresh local repository: adopt the remote history as-is.
-        return adopt_remote_history(repo_path, &branch, &remote_ref);
+        return adopt_remote_history(repo_path, &theirs);
     };
 
     if head == theirs {
@@ -853,9 +1053,7 @@ struct IntegrationSides<'a> {
 #[derive(Default)]
 struct TheirChangePlan {
     /// Their changed files in games this side did not touch.
-    take: Vec<String>,
-    /// Their deleted files in games this side did not touch.
-    remove: Vec<String>,
+    take: Vec<TreeEdit>,
     updated_units: BTreeSet<String>,
     /// Profile folders both sides changed.
     conflict_units: BTreeSet<String>,
@@ -893,19 +1091,19 @@ fn gather_changed_units(
     base: &str,
     rev: &str,
 ) -> Result<BTreeSet<String>> {
-    Ok(diff_name_status(repo_path, base, rev)?
+    Ok(tree_changes(repo_path, base, rev)?
         .iter()
-        .filter_map(|(_, p)| unit_of_path(p))
+        .filter_map(|change| unit_of_path(change.path()))
         .collect())
 }
 
 fn prepare_their_change_plan(
-    their_changes: Vec<(char, String)>,
+    their_changes: Vec<TreeEdit>,
     our_units: &BTreeSet<String>,
 ) -> TheirChangePlan {
     let mut plan = TheirChangePlan::default();
-    for (status, path) in their_changes {
-        let Some(unit) = unit_of_path(&path) else {
+    for change in their_changes {
+        let Some(unit) = unit_of_path(change.path()) else {
             continue; // repository-level files are regenerated locally
         };
         if our_units.contains(&unit) {
@@ -913,11 +1111,7 @@ fn prepare_their_change_plan(
             continue;
         }
         plan.updated_units.insert(unit);
-        if status == 'D' {
-            plan.remove.push(path);
-        } else {
-            plan.take.push(path);
-        }
+        plan.take.push(change);
     }
     plan
 }
@@ -930,7 +1124,8 @@ fn gather_unit_conflicts(
     let mut conflicts = Vec::new();
     for unit in conflict_units {
         let same = git_base(sides.repo_path)
-            .args(["diff", "--quiet", sides.head, sides.theirs, "--", unit])
+            .args(["diff", "--quiet", sides.head, sides.theirs, "--"])
+            .arg(literal_pathspec(unit))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -944,119 +1139,143 @@ fn gather_unit_conflicts(
     conflicts
 }
 
-fn checkout_paths_from(
-    repo_path: &Path,
-    rev: &str,
-    paths: &[String],
-    step_desc: &str,
-) -> Result<()> {
-    for chunk in paths.chunks(100) {
-        let mut co = git_base(repo_path);
-        co.args(["checkout", "-q", rev, "--"]);
-        co.args(chunk);
-        run_git_checked(co, step_desc)?;
-    }
-    Ok(())
-}
-
-fn remove_tracked_paths(
-    repo_path: &Path,
-    paths: &[String],
-    step_desc: &str,
-) -> Result<()> {
-    for chunk in paths.chunks(100) {
-        let mut rm = git_base(repo_path);
-        rm.args(["rm", "-q", "-f", "--ignore-unmatch", "--"]);
-        rm.args(chunk);
-        run_git_checked(rm, step_desc)?;
-    }
-    Ok(())
-}
-
-fn adopt_compacted_history(
+/// Switches to the history the remote's rewrite produced, and puts this PC's own snapshots
+/// that the remote has not seen on top of it, one by one with their messages, authors and
+/// dates, so their labels survive (the returned map says which new commit holds each).
+///
+/// A game this PC did not change since the last sync comes from the remote as it is; a game
+/// it did change keeps this PC's files (a game both changed is reported as a conflict by the
+/// caller, with the cloud's version one commit back). All of it is built first and published
+/// in one step: until then the branch is where it was.
+fn adopt_rewritten_history(
     sides: &IntegrationSides,
-    branch: &str,
+    base: &str,
     our_units: &BTreeSet<String>,
-) -> Result<IntegrationKind> {
-    // Move onto the compacted history, then put back every game this PC changed since the
-    // last sync (those snapshots exist nowhere else).
-    let mut co = git_base(sides.repo_path);
-    co.args(["checkout", "-q", "-f", "-B", branch, sides.theirs]);
-    run_git_checked(co, "checkout compacted history")?;
-    let kind = if our_units.is_empty() {
-        IntegrationKind::FastForward
-    } else {
-        carry_over_local_units(sides, our_units)?;
-        IntegrationKind::Merged
-    };
+) -> Result<(IntegrationKind, BTreeMap<String, String>)> {
+    if our_units.is_empty() {
+        move_branch(sides.repo_path, sides.theirs, Some(sides.head))?;
+        finish_adopting(sides);
+        return Ok((IntegrationKind::FastForward, BTreeMap::new()));
+    }
+    let (tip, remap) = replay_local_snapshots(sides, base, our_units)?;
+    move_branch(sides.repo_path, &tip, Some(sides.head))?;
+    finish_adopting(sides);
+    Ok((IntegrationKind::Merged, remap))
+}
+
+fn finish_adopting(sides: &IntegrationSides) {
     // Move the sync-base ref first so it no longer pins the replaced history during pruning.
     set_sync_base(sides.repo_path, sides.theirs);
     // The old history now hangs off nothing here; its saves live on in the commits above.
     prune_unreachable(sides.repo_path);
-    Ok(kind)
 }
 
-fn carry_over_local_units(
+/// Builds, on top of `theirs`, a copy of every snapshot this PC made since `base` that
+/// touched a game in `our_units`, then a last commit when the result still differs from this
+/// PC's files in those games. Nothing is published. Returns the new tip and old -> new ids.
+fn replay_local_snapshots(
     sides: &IntegrationSides,
+    base: &str,
     our_units: &BTreeSet<String>,
-) -> Result<()> {
-    let mut ours_take = Vec::new();
-    let mut ours_remove = Vec::new();
-    for (status, path) in diff_name_status(sides.repo_path, sides.theirs, sides.head)? {
-        if unit_of_path(&path).is_some_and(|u| our_units.contains(&u)) {
-            // Relative to their tree, 'D' means the file is absent on this PC.
-            if status == 'D' {
-                ours_remove.push(path);
-            } else {
-                ours_take.push(path);
-            }
+) -> Result<(String, BTreeMap<String, String>)> {
+    let own_snapshots = if rev_parse(sides.repo_path, base).is_some() {
+        read_commits(
+            sides.repo_path,
+            &[
+                "--first-parent",
+                "--no-merges",
+                &format!("{base}..{}", sides.head),
+            ],
+        )?
+    } else {
+        read_commits(
+            sides.repo_path,
+            &["--first-parent", "--no-merges", sides.head],
+        )?
+    };
+    let mut tip = sides.theirs.to_string();
+    let mut tip_tree = tree_of(sides.repo_path, &tip)?;
+    let mut remap = BTreeMap::new();
+    for snapshot in &own_snapshots {
+        let from = snapshot.parents.first().map_or(EMPTY_TREE, String::as_str);
+        let edits = own_edits(sides.repo_path, from, &snapshot.hash, our_units)?;
+        let tree = tree_after(sides.repo_path, &tip_tree, &edits)?;
+        if tree == tip_tree {
+            continue;
         }
+        tip = recommit_tree(
+            sides.repo_path,
+            &tree,
+            snapshot,
+            std::slice::from_ref(&tip),
+        )?;
+        tip_tree = tree;
+        remap.insert(snapshot.hash.clone(), tip.clone());
     }
-    checkout_paths_from(sides.repo_path, sides.head, &ours_take, "checkout files")?;
-    remove_tracked_paths(sides.repo_path, &ours_remove, "rm files")?;
-    commit_all_if_changed(
+    let own_files = own_edits(sides.repo_path, sides.theirs, sides.head, our_units)?;
+    let final_tree = tree_after(
         sides.repo_path,
-        &format!(
-            "Carry over this PC's saves after the history was compacted\n\nMachine: {}",
-            sides.machine
-        ),
+        &tree_of(sides.repo_path, sides.theirs)?,
+        &own_files,
     )?;
-    Ok(())
+    if final_tree != tip_tree {
+        let message = format!(
+            "Carry over this PC's saves after the history was rewritten\n\nMachine: {}",
+            sides.machine
+        );
+        tip = write_commit(sides.repo_path, &final_tree, &[tip], &message)?;
+    }
+    Ok((tip, remap))
 }
 
+/// The changes between two trees that fall in the games in `units`.
+fn own_edits(
+    repo_path: &Path,
+    from: &str,
+    to: &str,
+    units: &BTreeSet<String>,
+) -> Result<Vec<TreeEdit>> {
+    Ok(tree_changes(repo_path, from, to)?
+        .into_iter()
+        .filter(|change| {
+            unit_of_path(change.path()).is_some_and(|u| units.contains(&u))
+        })
+        .collect())
+}
+
+/// This PC rewrote the history (and the rewrite wins); the remote still has the old history
+/// plus something new. The new saves become one ordinary snapshot on top; the next upload
+/// replaces the remote history.
 fn snapshot_remote_saves(
     sides: &IntegrationSides,
     plan: &TheirChangePlan,
 ) -> Result<IntegrationKind> {
-    // This PC compacted; the remote still has the old history plus something new. Take the
-    // new saves as an ordinary snapshot; the next upload replaces the remote history.
-    if plan.take.is_empty() && plan.remove.is_empty() {
+    if plan.take.is_empty() {
         return Ok(IntegrationKind::LocalAhead);
     }
-    checkout_paths_from(sides.repo_path, sides.theirs, &plan.take, "checkout files")?;
-    remove_tracked_paths(sides.repo_path, &plan.remove, "rm files")?;
-    commit_all_if_changed(
+    let tree = tree_after(sides.repo_path, sides.head, &plan.take)?;
+    let message = format!("Combine saves from the cloud\n\nMachine: {}", sides.machine);
+    publish_head(
         sides.repo_path,
-        &format!("Combine saves from the cloud\n\nMachine: {}", sides.machine),
+        NewHead {
+            tree: &tree,
+            parents: &[sides.head.to_string()],
+            message: &message,
+            replaces: Some(sides.head),
+        },
     )?;
     Ok(IntegrationKind::Merged)
 }
 
-fn adopt_remote_history(
-    repo_path: &Path,
-    branch: &str,
-    remote_ref: &str,
-) -> Result<IntegrationOutcome> {
-    let mut co = git_base(repo_path);
-    co.args(["checkout", "-q", "-f", "-B", branch, remote_ref]);
-    run_git_checked(co, "checkout remote branch")?;
+fn adopt_remote_history(repo_path: &Path, theirs: &str) -> Result<IntegrationOutcome> {
+    move_branch(repo_path, theirs, None)?;
     let mut cmd = git_base(repo_path);
     cmd.args(["ls-tree", "-r", "--name-only", "-z", "HEAD"]);
     let listing = run_git_checked(cmd, "ls-tree")?;
     Ok(IntegrationOutcome {
         kind: IntegrationKind::FastForward,
         updated_units: listing.split('\0').filter_map(unit_of_path).collect(),
-        conflicts: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -1065,42 +1284,47 @@ fn fast_forward_to_remote(
     head: &str,
     theirs: &str,
 ) -> Result<IntegrationOutcome> {
-    let changed = diff_name_status(repo_path, head, theirs)?;
-    let mut ff = git_base(repo_path);
-    ff.args(["merge", "-q", "--ff-only", theirs]);
-    run_git_checked(ff, "merge --ff-only")?;
+    let changed = tree_changes(repo_path, head, theirs)?;
+    move_branch(repo_path, theirs, Some(head))?;
     Ok(IntegrationOutcome {
         kind: IntegrationKind::FastForward,
         updated_units: changed
             .iter()
-            .filter_map(|(_, p)| unit_of_path(p))
+            .filter_map(|change| unit_of_path(change.path()))
             .collect(),
-        conflicts: Vec::new(),
+        ..Default::default()
     })
 }
 
+/// Records `theirs` as merged while taking its files for the games this side did not touch:
+/// one merge commit, built whole, then published.
 fn merge_diverged_history(
     sides: &IntegrationSides,
     base: Option<String>,
 ) -> Result<IntegrationOutcome> {
-    let base_rev = base.clone().unwrap_or_else(|| EMPTY_TREE.to_string());
-    let their_changes = diff_name_status(sides.repo_path, &base_rev, sides.theirs)?;
+    let base_rev = base.unwrap_or_else(|| EMPTY_TREE.to_string());
+    let their_changes = tree_changes(sides.repo_path, &base_rev, sides.theirs)?;
     let our_units = gather_changed_units(sides.repo_path, &base_rev, sides.head)?;
-
-    start_ours_merge(sides.repo_path, sides.theirs, base.as_deref())?;
 
     let plan = prepare_their_change_plan(their_changes, &our_units);
     let conflicts = gather_unit_conflicts(sides, &plan.conflict_units);
 
-    // A merge left half done would block every later sync; undo it if any step fails.
-    if let Err(err) = finish_cloud_merge(sides, &plan) {
-        abort_merge(sides.repo_path);
-        return Err(err);
-    }
+    let tree = tree_after(sides.repo_path, sides.head, &plan.take)?;
+    let message = format!("Combine saves from the cloud\n\nMachine: {}", sides.machine);
+    publish_head(
+        sides.repo_path,
+        NewHead {
+            tree: &tree,
+            parents: &[sides.head.to_string(), sides.theirs.to_string()],
+            message: &message,
+            replaces: Some(sides.head),
+        },
+    )?;
     Ok(IntegrationOutcome {
         kind: IntegrationKind::Merged,
         updated_units: plan.updated_units,
         conflicts,
+        ..Default::default()
     })
 }
 
@@ -1121,25 +1345,17 @@ fn restrict_git_config_to_owner(repo_path: &Path) {
     }
 }
 
-/// Takes their changes to games this side did not touch, and commits the merge.
-fn finish_cloud_merge(sides: &IntegrationSides, plan: &TheirChangePlan) -> Result<()> {
-    checkout_paths_from(
-        sides.repo_path,
-        sides.theirs,
-        &plan.take,
-        "checkout remote files",
-    )?;
-    remove_tracked_paths(sides.repo_path, &plan.remove, "rm remote-deleted files")?;
-    commit_cloud_merge(sides.repo_path, sides.machine)
-}
-
+/// Ends a merge git left in the middle (an older SaveVault stopped between `merge --no-commit`
+/// and its commit).
 fn abort_merge(repo_path: &Path) {
     if !git_ok(repo_path, &["merge", "--abort"]) {
         let _ = git_ok(repo_path, &["reset", "--hard", "HEAD"]);
     }
 }
 
-/// Records `theirs` as merged while keeping this side's tree; files are then taken per profile.
+/// How older versions started a merge and could be stopped in the middle of it. Kept for the
+/// test that leaves one half done.
+#[cfg(test)]
 fn start_ours_merge(repo_path: &Path, theirs: &str, base: Option<&str>) -> Result<()> {
     let mut merge = git_base(repo_path);
     merge.args(["merge", "-q", "-s", "ours", "--no-commit"]);
@@ -1151,17 +1367,22 @@ fn start_ours_merge(repo_path: &Path, theirs: &str, base: Option<&str>) -> Resul
     Ok(())
 }
 
-fn commit_cloud_merge(repo_path: &Path, machine: &str) -> Result<()> {
-    let mut commit = git_base(repo_path);
-    commit.args([
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        &format!("Combine saves from the cloud\n\nMachine: {machine}"),
-    ]);
-    run_git_checked(commit, "commit merge")?;
-    Ok(())
+/// Fetches `origin` into a repository that only mirrors it (the cache of a repository
+/// somebody shared) and makes its branch exactly the remote's, never a merge with what was
+/// there: whatever the cache held before is not part of the remote.
+pub fn mirror_remote_with_url(
+    repo_path: &Path,
+    auth: &AuthMethod,
+    custom_remote: Option<&str>,
+) -> Result<()> {
+    if !fetch_remote_with_url(repo_path, auth, custom_remote)? {
+        return Ok(());
+    }
+    let branch = current_branch(repo_path)?;
+    let Some(theirs) = rev_parse(repo_path, &format!("origin/{branch}")) else {
+        return Ok(());
+    };
+    move_branch(repo_path, &theirs, head_commit(repo_path).as_deref())
 }
 
 /// Fetches and integrates `origin` into `repo_path` (see [`integrate_remote`]).
@@ -1213,7 +1434,7 @@ pub fn list_commits_for_paths(
         "--",
     ]);
     for p in relative_paths {
-        log_cmd.arg(normalize_rel_path(p));
+        log_cmd.arg(literal_pathspec(&normalize_rel_path(p)));
     }
     let raw = run_git_checked(log_cmd, "log")?;
 
@@ -1480,7 +1701,7 @@ pub fn tree_size_bytes_at(
         commit_hash,
     ]);
     if !norm_subpath.is_empty() {
-        cmd.args(["--", &norm_subpath]);
+        cmd.args(["--"]).arg(literal_pathspec(&norm_subpath));
     }
     let raw = run_git_checked(cmd, "ls-tree -r -l")?;
 
@@ -1561,7 +1782,8 @@ pub fn checkout_path_at_commit(
     }
 
     let mut rm_cmd = git_base(repo_path);
-    rm_cmd.args(["rm", "-rqf", "--ignore-unmatch", "--", &subpath_str]);
+    rm_cmd.args(["rm", "-rqf", "--ignore-unmatch", "--"]);
+    rm_cmd.arg(literal_pathspec(&subpath_str));
     run_git_checked(rm_cmd, "rm before checkout")?;
 
     let full_subpath = repo_path.join(relative_subpath);
@@ -1574,7 +1796,8 @@ pub fn checkout_path_at_commit(
     }
 
     let mut co_cmd = git_base(repo_path);
-    co_cmd.args(["checkout", "-q", commit_hash, "--", &subpath_str]);
+    co_cmd.args(["checkout", "-q", commit_hash, "--"]);
+    co_cmd.arg(literal_pathspec(&subpath_str));
     run_git_checked(co_cmd, "checkout path at commit")?;
 
     Ok(())
@@ -1704,7 +1927,8 @@ pub fn extract_path_at(
     fs::create_dir_all(dst_dir)?;
     let rel = normalize_rel_path(relative_path);
     let mut child = git_base(repo_path)
-        .args(["archive", "--format=tar", rev, "--", &rel])
+        .args(["archive", "--format=tar", rev, "--"])
+        .arg(literal_pathspec(&rel))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1878,6 +2102,180 @@ mod tests {
         assert!(repo.join(".git/MERGE_HEAD").exists());
         abort_merge(&repo);
         assert!(!repo.join(".git/MERGE_HEAD").exists());
+    }
+
+    #[test]
+    fn a_stored_path_with_brackets_names_that_path_and_no_other() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        for folder in ["steam/game[1]", "steam/game1"] {
+            fs::create_dir_all(repo.join(folder)).unwrap();
+            fs::write(repo.join(folder).join("a.sav"), b"first").unwrap();
+            fs::write(repo.join(folder).join("save[1].dat"), b"first").unwrap();
+            fs::write(repo.join(folder).join("save1.dat"), b"first").unwrap();
+        }
+        let first = commit_all_if_changed(&repo, "first").unwrap().unwrap();
+        fs::write(repo.join("steam/game1/a.sav"), b"second").unwrap();
+        commit_all_if_changed(&repo, "second").unwrap();
+
+        let commits =
+            list_commits_for_paths(&repo, &[PathBuf::from("steam/game[1]")], 10)
+                .unwrap();
+        fs::write(repo.join("steam/game[1]/a.sav"), b"edited").unwrap();
+        fs::write(repo.join("steam/game1/a.sav"), b"edited").unwrap();
+        discard_uncommitted_under(&repo, &[PathBuf::from("steam/game[1]")]).unwrap();
+        let after_discard = fs::read(repo.join("steam/game1/a.sav")).unwrap();
+        fs::write(repo.join("steam/game1/a.sav"), b"second").unwrap();
+        checkout_path_at_commit(&repo, &first, Path::new("steam/game[1]")).unwrap();
+        let after_checkout = fs::read(repo.join("steam/game1/a.sav")).unwrap();
+        let without = tree_after(
+            &repo,
+            "HEAD",
+            &[TreeEdit::Remove {
+                path: "steam/game1/save[1].dat".to_string(),
+            }],
+        )
+        .unwrap();
+        let left = git_out(&repo, &["ls-tree", "-r", "--name-only", &without]).unwrap();
+
+        assert_eq!(commits.len(), 1, "only the first commit touched game[1]");
+        assert_eq!(after_discard, b"edited", "game1 was not game[1]");
+        assert_eq!(after_checkout, b"second", "game1 was not game[1]");
+        assert!(!left.lines().any(|path| path == "steam/game1/save[1].dat"));
+        assert!(left.lines().any(|path| path == "steam/game1/save1.dat"));
+        assert!(left.lines().any(|path| path == "steam/game[1]/save[1].dat"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_call_that_does_not_finish_is_stopped_with_its_helpers_and_says_so() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let helper_pid = tmp.path().join("helper.pid");
+        let mut stuck = Command::new("sh");
+        stuck.arg("-c").arg(format!(
+            "sleep 60 & echo $! > '{}'; wait",
+            helper_pid.display()
+        ));
+        let started = std::time::Instant::now();
+
+        let result = run_git_with_deadline(
+            stuck,
+            "fetch origin",
+            std::time::Duration::from_millis(400),
+        );
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("did not finish"), "{message}");
+        assert!(message.contains("fetch origin"), "{message}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let pid = fs::read_to_string(&helper_pid).unwrap().trim().to_string();
+        // Gone, or killed and only waiting to be reaped (no /proc on macOS: nothing to check).
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|stat| stat.contains(") Z"))
+                .unwrap_or(true)
+        });
+        assert!(gone, "the helper process {pid} was left running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_call_that_finishes_in_time_returns_its_output_or_its_error() {
+        let mut fine = Command::new("sh");
+        fine.args(["-c", "echo hello; echo trouble >&2"]);
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "echo trouble >&2; exit 3"]);
+
+        let ok = run_git_with_deadline(fine, "x", std::time::Duration::from_secs(30));
+        let err =
+            run_git_with_deadline(failing, "y", std::time::Duration::from_secs(30));
+
+        assert_eq!(ok.unwrap().trim(), "hello");
+        assert!(format!("{:#}", err.unwrap_err()).contains("git y failed: trouble"));
+    }
+
+    #[test]
+    fn git_runs_with_snapshots_flushed_and_nothing_that_could_ask_a_question() {
+        let command = git_command();
+        let env: HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        let mut flushed = git_command();
+        flushed.args(["config", "--get", "core.fsync"]);
+        let setting = run_git_checked(flushed, "config core.fsync").unwrap();
+
+        assert_eq!(setting.trim(), "all");
+        for ask in ["GIT_ASKPASS", "SSH_ASKPASS"] {
+            assert_eq!(env[ask].as_deref(), Some(""), "{ask} must be set and empty");
+        }
+        assert_eq!(env["GIT_TERMINAL_PROMPT"].as_deref(), Some("0"));
+        assert_eq!(env["SSH_ASKPASS_REQUIRE"].as_deref(), Some("never"));
+        assert_eq!(env["GCM_INTERACTIVE"].as_deref(), Some("never"));
+    }
+
+    #[test]
+    fn markers_from_different_rewrites_are_told_apart_and_both_pcs_pick_one_winner() {
+        let at = |secs: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0);
+        let marker = |generation: u64, secs: i64, id: Option<&str>| HistoryMarker {
+            generation,
+            compacted_at: at(secs),
+            rewrite_id: id.map(str::to_string),
+            ..Default::default()
+        };
+        let never = HistoryMarker::default();
+        let mine = marker(1, 100, Some("aaaa"));
+        let theirs = marker(1, 100, Some("bbbb"));
+        let later = marker(1, 200, Some("0000"));
+        let old_version = marker(1, 100, None);
+
+        assert!(
+            !never.is_other_rewrite(&never),
+            "never rewritten: the same everywhere"
+        );
+        assert!(!mine.is_other_rewrite(&mine));
+        assert!(
+            mine.is_other_rewrite(&theirs),
+            "same generation, other rewrite"
+        );
+        assert!(
+            !mine.is_other_rewrite(&old_version),
+            "no id to tell them apart by"
+        );
+        assert!(mine.is_other_rewrite(&marker(2, 50, Some("aaaa"))));
+        assert!(
+            theirs.supersedes(&mine) && !mine.supersedes(&theirs),
+            "greater id wins a tie"
+        );
+        assert!(
+            later.supersedes(&theirs) && !theirs.supersedes(&later),
+            "the later rewrite wins"
+        );
+        assert!(
+            marker(2, 1, None).supersedes(&later),
+            "a higher generation wins"
+        );
+        assert!(!mine.supersedes(&mine));
+    }
+
+    #[test]
+    fn a_marker_an_older_version_wrote_still_reads_and_carries_no_rewrite_id() {
+        let old: HistoryMarker = serde_json::from_str(
+            r#"{"generation":2,"compacted_at":"2026-01-01T00:00:00Z","compacted_by":"pc","kept_since":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!(old.generation, 2);
+        assert_eq!(old.rewrite_id, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("rewrite_id"));
     }
 
     fn git_blob_exists(repo: &Path, sha: &str) -> bool {
@@ -2613,8 +3011,36 @@ fn recommit(
     recommit_tree(repo_path, &original.tree, original, parents)
 }
 
-/// Moves the active branch to `new_head`, increments `HistoryMarker.generation` (preserving
-/// `kept_since`), commits `sgm_history.json`, and prunes unreachable objects when local-only.
+/// Puts `marker` into the tree of the rewritten history's tip as one more commit, and moves
+/// the branch from `old_head` to it in one step. Marker and history are never apart: a stop
+/// before the move leaves the old history, a stop after it leaves the finished one.
+fn publish_rewrite(
+    repo_path: &Path,
+    old_head: &str,
+    new_tip: &str,
+    marker: &HistoryMarker,
+    message: &str,
+) -> Result<()> {
+    let tree = tree_with_file(
+        repo_path,
+        &tree_of(repo_path, new_tip)?,
+        HISTORY_FILE,
+        serde_json::to_string_pretty(marker)?.as_bytes(),
+    )?;
+    publish_head(
+        repo_path,
+        NewHead {
+            tree: &tree,
+            parents: &[new_tip.to_string()],
+            message,
+            replaces: Some(old_head),
+        },
+    )?;
+    Ok(())
+}
+
+/// Publishes the rewritten history `new_head`, with the generation raised by one and a new
+/// `rewrite_id` (keeping `kept_since`), and prunes unreachable objects when local-only.
 fn finalize_history_rewrite(
     repo_path: &Path,
     old_head: &str,
@@ -2624,31 +3050,19 @@ fn finalize_history_rewrite(
 ) -> Result<u64> {
     let old_marker = read_history_marker(repo_path, old_head);
     let generation = old_marker.generation + 1;
-
-    let mut move_branch = git_base(repo_path);
-    move_branch.args(["reset", "-q", "--hard", new_head]);
-    run_git_checked(move_branch, "move branch to rewritten history")?;
-    let mut clean = git_base(repo_path);
-    clean.args(["clean", "-q", "-fd"]);
-    run_git_checked(clean, "clean after rewrite")?;
-
     let marker = HistoryMarker {
         generation,
         compacted_at: Some(chrono::Utc::now()),
         compacted_by: Some(machine.to_string()),
         kept_since: old_marker.kept_since,
+        rewrite_id: Some(new_rewrite_id(machine)),
     };
-    crate::files::write_file_atomically(
-        &repo_path.join(HISTORY_FILE),
-        serde_json::to_string_pretty(&marker)?.as_bytes(),
-        crate::files::FileAccess::KeepExisting,
-    )?;
     let msg = if machine.trim().is_empty() {
         subject.to_string()
     } else {
         format!("{subject}\n\nMachine: {machine}")
     };
-    commit_all_if_changed(repo_path, &msg)?;
+    publish_rewrite(repo_path, old_head, new_head, &marker, &msg)?;
     if !has_origin_remote(repo_path) {
         // Without a remote, nothing else needs the old history as a merge base: drop it now.
         let _ = git_ok(repo_path, &["update-ref", "-d", SYNC_BASE_REF]);
@@ -2760,22 +3174,18 @@ pub fn compact_history(
         .context("new history has no tip")?;
 
     let generation = history_generation(repo_path, &head) + 1;
-    let mut move_branch = git_base(repo_path);
-    move_branch.args(["reset", "-q", "--hard", &new_head]);
-    run_git_checked(move_branch, "move branch to compacted history")?;
     let marker = HistoryMarker {
         generation,
         compacted_at: Some(chrono::Utc::now()),
         compacted_by: Some(machine.to_string()),
         kept_since: Some(cutoff),
+        rewrite_id: Some(new_rewrite_id(machine)),
     };
-    crate::files::write_file_atomically(
-        &repo_path.join(HISTORY_FILE),
-        serde_json::to_string_pretty(&marker)?.as_bytes(),
-        crate::files::FileAccess::KeepExisting,
-    )?;
-    commit_all_if_changed(
+    publish_rewrite(
         repo_path,
+        &head,
+        &new_head,
+        &marker,
         &format!(
             "Compact history older than {}\n\nMachine: {machine}",
             cutoff.format("%Y-%m-%d")
@@ -2890,7 +3300,8 @@ fn ls_tree_scope(
         return Ok(Vec::new());
     }
     let mut cmd = git_base(repo_path);
-    cmd.args(["ls-tree", "-r", "-z", rev, "--", &prefix]);
+    cmd.args(["ls-tree", "-r", "-z", rev, "--"]);
+    cmd.arg(literal_pathspec(&prefix));
     let out = cmd.output().context("Failed to run git ls-tree")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3225,7 +3636,8 @@ pub fn purge_path_from_history(
         return Ok(None);
     }
     let mut check_cmd = git_base(repo_path);
-    check_cmd.args(["log", "-n", "1", "--format=%H", "HEAD", "--", &prefix]);
+    check_cmd.args(["log", "-n", "1", "--format=%H", "HEAD", "--"]);
+    check_cmd.arg(literal_pathspec(&prefix));
     if run_git_checked(check_cmd, "log check scope")?
         .trim()
         .is_empty()

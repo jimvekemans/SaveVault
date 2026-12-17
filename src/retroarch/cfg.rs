@@ -1,7 +1,9 @@
 //! RetroArch configuration parsing, core/directory resolution, and atomic per-game
 //! `.cfg` / `.opt` override management.
 
-use crate::config::write_private_atomic;
+use crate::files::{
+    read_text_if_present, replace_file_keeping_link, validate_file_name,
+};
 use crate::kbm::keys::{
     KbmAction, KbmProfile, RetroArchHotkey, binding_to_retroarch_cfg,
 };
@@ -108,6 +110,9 @@ pub struct RetroArchConfig {
     pub sort_savefiles_by_content_enable: Option<bool>,
     pub sort_savestates_enable: Option<bool>,
     pub sort_savestates_by_content_enable: Option<bool>,
+    /// Save files go next to the ROM, whatever the folder settings say.
+    pub savefiles_in_content_dir: Option<bool>,
+    pub savestates_in_content_dir: Option<bool>,
 }
 
 fn unquote_cfg_val(raw: &str) -> &str {
@@ -147,11 +152,26 @@ fn parse_ra_bool(val: &str) -> Option<bool> {
 }
 
 impl RetroArchConfig {
-    /// Parses `ra_root/retroarch.cfg` if present; falls back to RetroArch defaults when absent.
+    /// Parses `ra_root/retroarch.cfg`. Without the file RetroArch's defaults apply; a file
+    /// that is there but cannot be read gives the defaults too, with a warning in the log
+    /// (see [`Self::try_load`] to tell the two apart).
     pub fn load(ra_root: &Path) -> Self {
+        Self::try_load(ra_root).unwrap_or_else(|err| {
+            tracing::warn!("{err}; RetroArch's default folders are assumed");
+            Self::default()
+        })
+    }
+
+    /// Parses `ra_root/retroarch.cfg`; the defaults when there is no such file, an error when
+    /// there is one that cannot be read.
+    pub fn try_load(
+        ra_root: &Path,
+    ) -> Result<Self, crate::launchers::LauncherFileError> {
         let mut cfg = Self::default();
-        let Ok(raw) = fs::read_to_string(ra_root.join("retroarch.cfg")) else {
-            return cfg;
+        let Some(raw) =
+            crate::launchers::read_launcher_file(&ra_root.join("retroarch.cfg"))?
+        else {
+            return Ok(cfg);
         };
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -182,10 +202,16 @@ impl RetroArchConfig {
                 "sort_savestates_by_content_enable" => {
                     cfg.sort_savestates_by_content_enable = parse_ra_bool(v);
                 }
+                "savefiles_in_content_dir" => {
+                    cfg.savefiles_in_content_dir = parse_ra_bool(v)
+                }
+                "savestates_in_content_dir" => {
+                    cfg.savestates_in_content_dir = parse_ra_bool(v)
+                }
                 _ => {}
             }
         }
-        cfg
+        Ok(cfg)
     }
 
     fn resolve_dir(
@@ -222,6 +248,11 @@ impl RetroArchConfig {
         core_name: &str,
         rom_path: &Path,
     ) -> PathBuf {
+        if self.savefiles_in_content_dir == Some(true)
+            && let Some(rom_folder) = rom_path.parent()
+        {
+            return rom_folder.to_path_buf();
+        }
         Self::resolve_dir(
             ra_root,
             self.savefile_directory.as_ref(),
@@ -240,6 +271,11 @@ impl RetroArchConfig {
         core_name: &str,
         rom_path: &Path,
     ) -> PathBuf {
+        if self.savestates_in_content_dir == Some(true)
+            && let Some(rom_folder) = rom_path.parent()
+        {
+            return rom_folder.to_path_buf();
+        }
         Self::resolve_dir(
             ra_root,
             self.savestate_directory.as_ref(),
@@ -335,27 +371,31 @@ fn rom_has_dir_component(rom_path: &Path, targets: &[&str]) -> bool {
     })
 }
 
+/// The folder name RetroArch uses for a core, from the playlist's core name or the core's
+/// file name. A name that is not a plain folder name (`../..`, one with a slash) is never
+/// used: the playlist is not SaveVault's, and the name is joined to RetroArch's folders.
 fn infer_generic_core_name(core_name_hint: Option<&str>, core_path: &Path) -> String {
-    if let Some(hint) = core_name_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "DETECT")
-    {
-        if let (Some(start), Some(end)) = (hint.rfind('('), hint.rfind(')'))
-            && end > start + 1
-        {
-            let inner = hint[start + 1..end].trim();
-            if !inner.is_empty() {
-                return inner.to_string();
-            }
+    let from_hint = standardize_core_hint(core_name_hint).map(|hint| {
+        let in_brackets = match (hint.rfind('('), hint.rfind(')')) {
+            (Some(start), Some(end)) if end > start + 1 => hint[start + 1..end].trim(),
+            _ => "",
+        };
+        if in_brackets.is_empty() {
+            hint
+        } else {
+            in_brackets
         }
-        return hint.to_string();
-    }
-    core_path
+    });
+    let from_file = core_path
         .file_stem()
         .and_then(|s| s.to_str())
-        .map(|s| s.trim_end_matches("_libretro").to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "RetroArch".to_string())
+        .map(|s| s.trim_end_matches("_libretro"));
+    [from_hint, from_file]
+        .into_iter()
+        .flatten()
+        .find(|name| validate_file_name(name).is_ok())
+        .unwrap_or("RetroArch")
+        .to_string()
 }
 
 /// How a system is recognised from a playlist entry, and which RetroArch cores run it.
@@ -669,7 +709,7 @@ fn sync_opt_axis_scale(opt_path: &Path, force_100: bool) -> Result<()> {
 
     if modified {
         let out = format!("{}\n", next_lines.join("\n"));
-        write_private_atomic(opt_path, out.as_bytes())
+        replace_file_keeping_link(opt_path, out.as_bytes())
             .with_context(|| format!("Failed to update {}", opt_path.display()))?;
     }
     Ok(())
@@ -850,7 +890,12 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
     let force_opt_100 = meta.kbm_enabled && meta.kbm_profile.aiming_overhaul_enabled;
     sync_opt_axis_scale(&cfg_path.with_extension("opt"), force_opt_100)?;
 
-    let existing = fs::read_to_string(&cfg_path).ok();
+    let existing = read_text_if_present(&cfg_path).with_context(|| {
+        format!(
+            "RetroArch's settings for this game, {}, could not be read, so SaveVault left them as they are",
+            cfg_path.display()
+        )
+    })?;
     let settings = override_settings(&meta.kbm_profile);
 
     if !meta.kbm_enabled {
@@ -887,7 +932,7 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
             return Ok(None);
         }
         let rendered = format!("{}\n", remaining.join("\n"));
-        write_private_atomic(&cfg_path, rendered.as_bytes())
+        replace_file_keeping_link(&cfg_path, rendered.as_bytes())
             .with_context(|| format!("Failed to write {}", cfg_path.display()))?;
         return Ok(Some(cfg_path));
     }
@@ -926,7 +971,7 @@ pub fn apply_kbm_profile_to_retroarch(game: &GameEntry) -> Result<Option<PathBuf
 
     let rendered = format!("{}\n", out.join("\n"));
     if existing.as_deref() != Some(rendered.as_str()) {
-        write_private_atomic(&cfg_path, rendered.as_bytes())
+        replace_file_keeping_link(&cfg_path, rendered.as_bytes())
             .with_context(|| format!("Failed to write {}", cfg_path.display()))?;
     }
     Ok(Some(cfg_path))

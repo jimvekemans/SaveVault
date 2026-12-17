@@ -1,12 +1,13 @@
 //! Cloud synchronization repository settings and GitHub SSH/PAT sign-in controls.
 
 use super::{SettingsEffects, SettingsStatus};
+use crate::app::cloud_draft::{CloudDraft, CloudFields};
 use crate::app::{
     AuthKindChoice, ExternalLink, SaveVaultApp, SettingsHighlight, StatusTone,
     detect_existing_ssh_keys, open_external_url, open_folder, validate_external_url,
 };
 use crate::auth::{generate_ssh_keypair, public_key_path_for};
-use crate::models::{AppConfig, AuthMethod, RemoteMode, RemoteUrl, Secret};
+use crate::models::{AppConfig, AuthMethod, RemoteMode, Secret};
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, ButtonState, CardHeader, Disclosure,
     DisclosureState, FormGrid, JizihubPalette, TrailingActionRow, UiDensity,
@@ -261,6 +262,26 @@ struct SignInActions {
     pull_remote_clicked: bool,
 }
 
+/// What the sign-in card draws and fills in.
+struct SignInCard<'a> {
+    density: UiDensity,
+    banner: CloudBannerState,
+    fields: &'a mut CloudFields,
+    effects: &'a mut SettingsEffects,
+    actions: &'a mut SignInActions,
+}
+
+impl SignInActions {
+    /// True when a button was pressed that starts a job from the cloud settings: what the
+    /// player typed is put into the settings first.
+    fn starts_a_job(&self) -> bool {
+        self.upload_key_request.is_some()
+            || self.verify_token_request.is_some()
+            || self.ensure_repo_clicked
+            || self.pull_remote_clicked
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloudBannerState {
     Hidden,
@@ -286,20 +307,68 @@ impl SaveVaultApp {
         };
         let density = UiDensity::from_width(ui.available_width());
 
-        self.render_cloud_repo_card(ui, pal, density, banner, &mut effects);
+        // The fields edit this draft, not the settings: see [`CloudDraft`].
+        let mut draft = self
+            .cloud_draft
+            .take()
+            .unwrap_or_else(|| CloudDraft::start(&self.config));
+        self.cloud_draft_shown = true;
+        self.render_cloud_repo_card(ui, pal, density, banner, &mut draft, &mut effects);
         ui.add_space(density.section_gap);
 
         let mut actions = SignInActions::default();
         self.render_github_sign_in_card(
             ui,
             pal,
-            density,
-            banner,
-            &mut effects,
-            &mut actions,
+            SignInCard {
+                density,
+                banner,
+                fields: &mut draft.edited,
+                effects: &mut effects,
+                actions: &mut actions,
+            },
         );
+        self.settle_cloud_draft(ui, draft, actions.starts_a_job(), &mut effects);
         self.apply_cloud_sign_in_actions(actions);
         effects
+    }
+
+    /// What the player typed goes into the settings once they leave the field (or press a
+    /// button that needs it); until then nothing is saved and no git command runs.
+    fn settle_cloud_draft(
+        &mut self,
+        ui: &egui::Ui,
+        mut draft: CloudDraft,
+        needed_now: bool,
+        effects: &mut SettingsEffects,
+    ) {
+        let typing = ui.ctx().text_edit_focused() && !needed_now;
+        if typing {
+            effects.changed = false;
+            effects.refresh_storage = false;
+            effects.refresh_ssh = false;
+        } else if draft.has_news() {
+            self.commit_cloud_draft(&mut draft, effects);
+        }
+        self.cloud_draft = (!draft.is_unchanged()).then_some(draft);
+    }
+
+    /// Puts the draft's complete values into the settings and says what was refused.
+    fn commit_cloud_draft(
+        &mut self,
+        draft: &mut CloudDraft,
+        effects: &mut SettingsEffects,
+    ) {
+        let committed = draft.commit(&mut self.config);
+        effects.changed |= committed.changed;
+        effects.refresh_storage |= committed.repository_changed;
+        effects.refresh_ssh |= committed.sign_in_changed;
+        if committed.repository_changed {
+            self.refresh_repo_folder_problem();
+        }
+        for problem in committed.problems {
+            self.set_error_status(problem);
+        }
     }
 
     fn render_cloud_repo_card(
@@ -308,6 +377,7 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
         density: UiDensity,
         banner: CloudBannerState,
+        draft: &mut CloudDraft,
         effects: &mut SettingsEffects,
     ) {
         let mut browse_local_repo = false;
@@ -349,7 +419,7 @@ impl SaveVaultApp {
                 ui,
                 pal,
                 active_repo.as_ref(),
-                effects,
+                &mut draft.edited,
                 &mut browse_local_repo,
             );
         });
@@ -361,9 +431,11 @@ impl SaveVaultApp {
             self.scroll_to_settings_highlight = false;
         }
         if browse_local_repo && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.config.local_repo_path = dir;
-            effects.changed = true;
-            effects.refresh_storage = true;
+            // A git project that is not SaveVault's is never taken, so nothing is saved.
+            match crate::repo_folder::check_folder(&dir) {
+                Ok(_) => draft.edited.local_repo_path = dir,
+                Err(refusal) => self.set_error_status(refusal.to_string()),
+            }
         }
     }
 
@@ -415,7 +487,7 @@ impl SaveVaultApp {
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
         active_repo: Option<&CloudRepoTarget>,
-        effects: &mut SettingsEffects,
+        fields: &mut CloudFields,
         browse_local_repo: &mut bool,
     ) {
         FormGrid::new("settings_cloud_repo_grid")
@@ -430,15 +502,10 @@ impl SaveVaultApp {
 
                 rows.row("GitHub private repository", |ui| {
                     ui.vertical(|ui| {
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.config.repo_name)
-                                    .desired_width(ui.available_width().min(320.0)),
-                            )
-                            .changed()
-                        {
-                            effects.changed = true;
-                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut fields.repo_name)
+                                .desired_width(ui.available_width().min(320.0)),
+                        );
                         ExternalLink {
                             label: "Create a new repository on GitHub (github.com/new)",
                             url: "https://github.com/new",
@@ -448,56 +515,50 @@ impl SaveVaultApp {
                 });
 
                 rows.row("Local repository path", |ui| {
-                    TrailingActionRow::new("settings_local_repo_path")
-                        .stack_below(380.0)
-                        .show(
-                            ui,
-                            |ui| {
-                                let mut repo_str =
-                                    self.config.local_repo_path.display().to_string();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut repo_str)
-                                            .desired_width(ui.available_width()),
-                                    )
-                                    .changed()
-                                {
-                                    self.config.local_repo_path =
-                                        PathBuf::from(repo_str);
-                                    effects.changed = true;
-                                    effects.refresh_storage = true;
-                                }
-                            },
-                            |ui| {
-                                if ui.button("Browse...").clicked() {
-                                    *browse_local_repo = true;
-                                }
-                            },
-                        );
+                    ui.vertical(|ui| {
+                        TrailingActionRow::new("settings_local_repo_path")
+                            .stack_below(380.0)
+                            .show(
+                                ui,
+                                |ui| {
+                                    let mut repo_str =
+                                        fields.local_repo_path.display().to_string();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut repo_str)
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .changed()
+                                    {
+                                        fields.local_repo_path =
+                                            PathBuf::from(repo_str);
+                                    }
+                                },
+                                |ui| {
+                                    if ui.button("Browse...").clicked() {
+                                        *browse_local_repo = true;
+                                    }
+                                },
+                            );
+                        if let Some(problem) = &self.repo_folder_problem {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(problem).color(pal.warn_fg),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
                 });
 
                 rows.row("Custom remote URL", |ui| {
-                    let mut custom = self
-                        .config
-                        .custom_remote_url
-                        .as_ref()
-                        .map(|u| u.expose().to_string())
-                        .unwrap_or_default();
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut custom)
-                                .hint_text("Optional instead of GitHub, e.g. /mnt/nas/saves.git")
-                                .desired_width(ui.available_width().min(420.0)),
-                        )
-                        .changed()
-                    {
-                        self.config.custom_remote_url = if custom.trim().is_empty() {
-                            None
-                        } else {
-                            Some(RemoteUrl::new(custom.trim()))
-                        };
-                        effects.changed = true;
-                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut fields.custom_remote_url)
+                            .hint_text(
+                                "Optional instead of GitHub, e.g. /mnt/nas/saves.git",
+                            )
+                            .desired_width(ui.available_width().min(420.0)),
+                    );
                 });
             });
     }
@@ -506,11 +567,15 @@ impl SaveVaultApp {
         &mut self,
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
-        density: UiDensity,
-        banner: CloudBannerState,
-        effects: &mut SettingsEffects,
-        actions: &mut SignInActions,
+        card: SignInCard<'_>,
     ) {
+        let SignInCard {
+            density,
+            banner,
+            fields,
+            effects,
+            actions,
+        } = card;
         let is_busy = self.busy;
         let pub_preview_snapshot = self.ssh_pub_key_preview.clone();
         let detected_keys = detect_existing_ssh_keys();
@@ -525,13 +590,13 @@ impl SaveVaultApp {
                 )
                 .show(ui, pal);
 
-            render_auth_method_selector(&mut self.config.auth, ui, effects);
+            render_auth_method_selector(&mut fields.auth, ui, effects);
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
 
             let mut view = AuthMethodFieldsView {
-                auth: &mut self.config.auth,
+                auth: &mut fields.auth,
                 pub_preview: &pub_preview_snapshot,
                 detected_keys: &detected_keys,
                 busy_state: ButtonState::from(!is_busy),
@@ -1315,6 +1380,7 @@ fn render_connected_repo_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RemoteUrl;
 
     fn pat_config(user: &str, repo: &str, sync_enabled: bool) -> AppConfig {
         AppConfig {

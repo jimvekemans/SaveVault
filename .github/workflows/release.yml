@@ -195,6 +195,15 @@ jobs:
           tested on a real Mac, and signed ad hoc only: the first time, right-click the app and
           choose Open.
 
+          **Upgrading from 1.0.0-rc.4 or earlier**: every PC that shares one repository needs this
+          version. It adds a list of what was deleted (profiles, games, labels, version pins) to the
+          catalog and a name for every history rewrite, so edits and deletions reach the other PCs.
+          An older version rewrites the catalog without that list and can hand a deleted item back
+          to a PC that has not synced yet; update all PCs together. SaveVault also now refuses a
+          repository folder that holds other files of yours and no git repository (such as
+          \`~/Documents\`) or whose \`.git\` is damaged; choose an empty folder for the repository
+          in Settings › Cloud if you see that message.
+
           Every package includes git, so nothing else needs installing. Signing in to GitHub with
           an SSH key uses the system's OpenSSH (built into Windows 10/11 and macOS).
 

@@ -2,6 +2,8 @@
 
 use super::GameAction;
 use crate::app::SaveVaultApp;
+use crate::app::draft_text::FieldFocus;
+use crate::app::views::field_focus;
 use crate::detect::mods::scan_mod_fingerprint;
 use crate::detect::template::{PathContext, tokenize_path};
 use crate::models::{
@@ -15,7 +17,6 @@ use crate::ui::{
 };
 use eframe::egui;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 const COLLAPSED_FILE_PREVIEW_LIMIT: usize = 12;
 
@@ -115,8 +116,8 @@ impl SaveVaultApp {
         actions: &mut Vec<GameAction>,
     ) {
         card_title(ui, pal, "Save folder");
-        let mut path_text = game.save_dir.display().to_string();
-        let mut lost_focus_commit = false;
+        let current = game.save_dir.display().to_string();
+        let mut focus = FieldFocus::Idle;
         let mut open_clicked = false;
         let mut browse_clicked = false;
         TrailingActionRow::new(("primary_save_folder", game.id.as_str()))
@@ -124,13 +125,14 @@ impl SaveVaultApp {
             .show(
                 ui,
                 |ui| {
+                    // What is typed stays in the draft until the player leaves the field.
+                    let text =
+                        self.save_folder_draft.text_mut(game.id.as_str(), &current);
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut path_text)
+                        egui::TextEdit::singleline(text)
                             .desired_width(ui.available_width()),
                     );
-                    if resp.lost_focus() {
-                        lost_focus_commit = true;
-                    }
+                    focus = field_focus(ui, &resp);
                 },
                 |ui| {
                     if ui.button("Open").clicked() {
@@ -147,11 +149,8 @@ impl SaveVaultApp {
         if browse_clicked {
             actions.push(GameAction::ChooseFolder);
         }
-        if lost_focus_commit
-            && path_text.trim() != game.save_dir.display().to_string()
-            && !path_text.trim().is_empty()
-        {
-            self.set_manual_location(&game.id, PathBuf::from(path_text.trim()));
+        if let Some(typed) = self.save_folder_draft.after_field(focus) {
+            self.apply_typed_save_folder(typed);
         }
 
         if let Some(t) = &game.save_dir_template {
@@ -272,7 +271,6 @@ impl SaveVaultApp {
                     }
                 }
             });
-            self.exclude_buffer = None;
         }
     }
 
@@ -395,27 +393,18 @@ impl SaveVaultApp {
             )
             .color(pal.text_3),
         );
-        if self.exclude_buffer.as_ref().map(|(g, _)| g) != Some(&game.id) {
-            self.exclude_buffer =
-                Some((game.id.clone(), game.exclude_globs.join("\n")));
-        }
-        if let Some((_, text)) = self.exclude_buffer.as_mut() {
-            let resp = ui.add(
-                egui::TextEdit::multiline(text)
-                    .desired_rows(2)
-                    .desired_width(ui.available_width()),
-            );
-            if resp.lost_focus() {
-                let list: Vec<String> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                if list != game.exclude_globs {
-                    self.with_game_mut(&game.id, |g| g.exclude_globs = list);
-                }
-            }
+        let current = game.exclude_globs.join("\n");
+        let text = self
+            .game_excludes_draft
+            .text_mut(game.id.as_str(), &current);
+        let resp = ui.add(
+            egui::TextEdit::multiline(text)
+                .desired_rows(2)
+                .desired_width(ui.available_width()),
+        );
+        let focus = field_focus(ui, &resp);
+        if let Some(typed) = self.game_excludes_draft.after_field(focus) {
+            self.apply_typed_game_excludes(typed);
         }
     }
 

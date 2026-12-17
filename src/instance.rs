@@ -167,7 +167,18 @@ pub enum JobLockError {
 /// clearing a git lock a crashed run left behind, ask for one.
 #[derive(Debug)]
 pub struct JobLock {
-    _files: Vec<File>,
+    files: Vec<File>,
+}
+
+/// A lock lives as long as any copy of its open file does, and a program being started on
+/// another thread holds a copy until it replaces itself. Closing the file is therefore not
+/// enough to release it at once: unlocking is.
+impl Drop for JobLock {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = file.unlock();
+        }
+    }
 }
 
 impl JobLock {
@@ -176,24 +187,25 @@ impl JobLock {
     /// A file that cannot be created (a read-only folder) is left out; the lock still holds
     /// through the others. Only when none can be created is there no lock to take.
     pub fn try_acquire(spec: &JobLockSpec) -> Result<Self, JobLockError> {
-        let mut files = Vec::new();
+        // Until it is complete the lock is released by its own `Drop`, on every way out.
+        let mut lock = JobLock { files: Vec::new() };
         let mut unusable = Vec::new();
         for path in spec.lock_files() {
             match lock_at(&path) {
-                Ok(file) => files.push(file),
+                Ok(file) => lock.files.push(file),
                 Err(LockError::Held { path }) => return Err(JobLockError::Busy(path)),
                 Err(unavailable) => unusable.push(unavailable),
             }
         }
-        if files.is_empty() {
+        if lock.files.is_empty() {
             return Err(JobLockError::Unavailable(unusable));
         }
-        Ok(JobLock { _files: files })
+        Ok(lock)
     }
 
     /// Takes the job lock kept in `path` only, without waiting.
     pub fn try_acquire_at(path: &Path) -> Option<Self> {
-        try_lock_at(path).map(|file| JobLock { _files: vec![file] })
+        try_lock_at(path).map(|file| JobLock { files: vec![file] })
     }
 }
 
@@ -204,7 +216,18 @@ pub fn is_locked(name: &str) -> bool {
 
 /// True when another process (or another handle) currently holds the lock at `path`.
 pub fn is_locked_at(path: &Path) -> bool {
-    path.exists() && matches!(lock_at(path), Err(LockError::Held { .. }))
+    if !path.exists() {
+        return false;
+    }
+    match lock_at(path) {
+        Err(LockError::Held { .. }) => true,
+        Err(LockError::Unavailable { .. }) => false,
+        Ok(probe) => {
+            // Taken only to find out: it must not look held to the next one who asks.
+            let _ = probe.unlock();
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +439,45 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    /// A program started on another thread shares our open files until it replaces itself,
+    /// and a lock lives as long as any copy of the open file does, so closing the file is
+    /// not enough to release it.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_lock_is_free_the_moment_it_is_dropped_even_while_programs_start_elsewhere()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let spec = spec(tmp.path(), "data/repo");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let starter = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            })
+        };
+
+        let mut still_held = 0;
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_millis(500) {
+            match JobLock::try_acquire(&spec) {
+                Ok(lock) => drop(lock),
+                Err(_) => still_held += 1,
+            }
+            if is_locked_at(&spec.lock_file()) {
+                still_held += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        starter.join().unwrap();
+
+        assert_eq!(
+            still_held, 0,
+            "the lock outlived its holder {still_held} times"
+        );
     }
 
     /// Other tests start git processes in parallel; a child that has not yet replaced itself

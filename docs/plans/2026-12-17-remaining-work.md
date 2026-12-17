@@ -1,5 +1,11 @@
 # Remaining work after hardening phases 0-3 (2026-12-17)
 
+> **Status 2026-12-17, end of day:** section 1 (phase 3 close-off), the guard before phase 4, and
+> phases 4, 5 and 6 are done in the working tree on top of `3315d03`, uncommitted. 717 tests pass,
+> clippy is clean on Linux, Windows and macOS, and all 30 repro tests pass. Still open: the hand
+> checks in section 1, the deferred items listed in the phase 5 and 6 reports, and section 4
+> (cleanup and features, phases 7-9).
+
 Replaces the open parts of `2026-12-17-hardening-and-simplification.md`. Phases 0-3 are in the
 working tree on top of `e2631fd`, **uncommitted**; 543 tests pass.
 

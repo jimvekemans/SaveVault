@@ -297,14 +297,13 @@ pub fn ensure_remote_repo_exists(
         if !key_path.exists() {
             bail!("SSH private key not found at {}", key_path.display());
         }
-        let ls = crate::git_ops::git_command()
+        let mut ls_remote = crate::git_ops::git_command();
+        ls_remote
             .arg("ls-remote")
             .arg(&remote_url)
-            .env("GIT_SSH_COMMAND", git_ssh_command_for_key(key_path))
-            .output()
-            .context("Failed to run git ls-remote over SSH")?;
-
-        if ls.status.success() {
+            .env("GIT_SSH_COMMAND", git_ssh_command_for_key(key_path));
+        let ls = crate::git_ops::run_remote_git(ls_remote, "ls-remote over SSH");
+        if ls.is_ok() {
             return Ok(RepoEnsureResult::AlreadyExists { remote_url });
         }
 
@@ -319,7 +318,7 @@ pub fn ensure_remote_repo_exists(
         }
 
         let stderr = crate::config::scrub_credentials_in_text(
-            String::from_utf8_lossy(&ls.stderr).trim(),
+            &ls.err().map(|err| format!("{err:#}")).unwrap_or_default(),
         );
         return Ok(RepoEnsureResult::NeedsPatOrManual {
             remote_url,

@@ -8,7 +8,7 @@ use crate::config::{
 };
 use crate::git_ops::{
     apply_remote_auth, commit_all_if_changed, fetch_remote, git_command,
-    init_or_open_local_repo, push_to_remote,
+    init_or_open_local_repo, push_to_remote, run_remote_git,
 };
 use crate::git_program::git_program;
 use crate::models::{AuthMethod, Secret};
@@ -76,7 +76,7 @@ fn check_remote_reachable(url: &str) -> Result<()> {
     let mut ls_remote = git_command();
     apply_remote_auth(&mut ls_remote, &no_credentials, Some(url));
     ls_remote.args(["ls-remote", concat!("--", "exit-code"), &clean_url, "HEAD"]);
-    ensure_success(ls_remote, &format!("ls-remote {redacted}"))
+    run_remote_git(ls_remote, &format!("ls-remote {redacted}")).map(|_| ())
 }
 
 fn ensure_success(mut cmd: std::process::Command, desc: &str) -> Result<()> {

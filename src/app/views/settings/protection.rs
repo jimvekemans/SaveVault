@@ -2,6 +2,7 @@
 
 use super::SettingsEffects;
 use crate::app::SaveVaultApp;
+use crate::app::views::field_focus;
 use crate::models::{ConflictPolicy, SyncRate};
 use crate::ui::{
     ActionButton, Badge, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
@@ -196,6 +197,7 @@ impl SaveVaultApp {
         let is_busy = self.busy;
         let mut update_db_clicked = false;
         let db_ref = &self.db;
+        let mut typed_excludes = None;
 
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -266,25 +268,20 @@ impl SaveVaultApp {
             });
             ui.add_space(8.0);
             ui.label("Never back up, for any game (one pattern per line):");
-            let mut text = self.config.global_exclude_globs.join("\n");
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut text)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("e.g. *.log\nScreenshots"),
-                )
-                .changed()
-            {
-                self.config.global_exclude_globs = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                effects.changed = true;
-            }
+            let current = self.config.global_exclude_globs.join("\n");
+            let text = self.global_excludes_draft.text_mut("global", &current);
+            let resp = ui.add(
+                egui::TextEdit::multiline(text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("e.g. *.log\nScreenshots"),
+            );
+            let focus = field_focus(ui, &resp);
+            typed_excludes = self.global_excludes_draft.after_field(focus);
         });
+        if let Some(typed) = typed_excludes {
+            self.apply_typed_global_excludes(typed);
+        }
         if update_db_clicked {
             self.start_db_update();
         }

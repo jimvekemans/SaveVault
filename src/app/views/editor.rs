@@ -2,7 +2,7 @@
 
 use crate::app::{BinaryViewMode, EditorMessage, SaveVaultApp, StatusTone};
 use crate::save_editor::{
-    EditBackup, LoadedSaveFile, SaveFileFormat, format_json_content, save_edited_file,
+    EditBackup, LoadedSaveFile, SaveFileFormat, format_json_content,
     validate_save_content,
 };
 use crate::ui::{
@@ -309,38 +309,34 @@ impl SaveVaultApp {
     }
 
     fn handle_editor_save(&mut self, loaded: &LoadedSaveFile) {
+        let Some(opened_as) = loaded.disk_hash.clone() else {
+            self.set_editor_message(
+                "This file cannot be saved from the editor.",
+                StatusTone::Error,
+            );
+            return;
+        };
         let backup = if self.save_editor.create_backup_on_save {
             EditBackup::Create
         } else {
             EditBackup::Skip
         };
-        match save_edited_file(
-            &loaded.path,
-            loaded.format,
-            &self.save_editor.edit_buffer,
+        // Written in a job: it waits for the job lock, takes the safety zip and checks the
+        // file is still what was opened. The text stays here until it is saved.
+        self.start_editor_save(crate::app::EditorSave {
+            path: loaded.path.clone(),
+            format: loaded.format,
+            content: self.save_editor.edit_buffer.clone(),
+            opened_as,
             backup,
-        ) {
-            Ok(bak_opt) => {
-                self.save_editor.dirty = false;
-                let bak_note = bak_opt
-                    .map(|p| format!(" (backup: {})", p.display()))
-                    .unwrap_or_default();
-                let msg =
-                    format!("Saved changes to {}{}", loaded.path.display(), bak_note);
-                self.set_editor_message(msg, StatusTone::Normal);
-                self.open_file_in_editor(&loaded.path);
-                self.refresh_selected_game_files();
-            }
-            Err(err) => {
-                self.set_editor_message(
-                    format!("Failed to save file: {err}"),
-                    StatusTone::Error,
-                );
-            }
-        }
+        });
     }
 
-    fn set_editor_message(&mut self, msg: impl Into<String>, tone: StatusTone) {
+    pub(in crate::app) fn set_editor_message(
+        &mut self,
+        msg: impl Into<String>,
+        tone: StatusTone,
+    ) {
         let text = msg.into();
         self.save_editor.last_message = Some(EditorMessage {
             text: text.clone(),

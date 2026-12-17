@@ -30,7 +30,9 @@ Corrupt file protection:
 Saving settings:
   A command or a background job saves only what it changed, onto the file as it is
   by then (config.json.lock is held for that moment), so settings changed in the
-  window while a command runs are not lost.
+  window while a command runs are not lost. When the window and a command both
+  changed the same field, the window keeps what was typed in it. A file that has
+  gone is written whole.
 
 Per-game version tracking fields (inside each game entry in config.json):
   - version_tracking: "Off" (default), "Auto" (read Steam/Heroic/Legendary/Nile build),

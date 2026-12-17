@@ -9,7 +9,103 @@ use crate::models::{GameEntry, Platform, Provider};
 use crate::providers::{
     make_game_entry, normalize_prefix_dir, resolve_generic_save_dir,
 };
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Largest launcher file read into memory (Epic's catalog cache is the biggest in practice).
+const MAX_LAUNCHER_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Why a launcher's file could not be used. A file that is not there is not an error.
+#[derive(Debug, thiserror::Error)]
+pub enum LauncherFileError {
+    #[error("{path} could not be read: {source}")]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path} is larger than {limit_bytes} bytes")]
+    TooLarge { path: PathBuf, limit_bytes: u64 },
+}
+
+/// Text of a file a launcher keeps; `None` when the file is not there. A byte order mark is
+/// dropped and bytes that are not valid text become replacement characters, so one odd byte
+/// does not make a launcher look uninstalled.
+pub fn read_launcher_file(path: &Path) -> Result<Option<String>, LauncherFileError> {
+    read_launcher_file_up_to(path, MAX_LAUNCHER_FILE_BYTES)
+}
+
+/// [`read_launcher_file`] for a file that is never larger than `limit_bytes` when it is
+/// what it should be.
+pub fn read_launcher_file_up_to(
+    path: &Path,
+    limit_bytes: u64,
+) -> Result<Option<String>, LauncherFileError> {
+    let unreadable = |source| LauncherFileError::Unreadable {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(unreadable(err)),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > limit_bytes {
+        return Err(LauncherFileError::TooLarge {
+            path: path.to_path_buf(),
+            limit_bytes,
+        });
+    }
+    Ok(Some(decode_launcher_text(&bytes)))
+}
+
+fn decode_launcher_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], from_pair: fn([u8; 2]) -> u16| {
+        let (pairs, _) = rest.as_chunks::<2>();
+        let units = pairs.iter().map(|pair| from_pair(*pair));
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// [`read_launcher_text`] of a JSON file; text that is not JSON is a warning too.
+pub fn read_launcher_json(path: &Path) -> Option<serde_json::Value> {
+    let text = read_launcher_text(path)?;
+    match serde_json::from_str(&text) {
+        Ok(json) => Some(json),
+        Err(err) => {
+            tracing::warn!(
+                "{} is not valid JSON ({err}); its games are left out of this scan",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// [`read_launcher_file`] for a scan: a missing file is a launcher that is not installed;
+/// any other failure is a warning in the log, because the player's games are then missing
+/// from the list for a reason that can be fixed.
+pub fn read_launcher_text(path: &Path) -> Option<String> {
+    match read_launcher_file(path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!("{err}; its games are left out of this scan");
+            None
+        }
+    }
+}
 
 /// One Windows file system to look in: the real `C:\`, or a Wine prefix's `drive_c`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +292,89 @@ mod tests {
     use super::*;
     use crate::models::GameId;
     use std::fs;
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
+
+    /// A log sink that keeps what is written to it.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Runs `work` and returns what it logged.
+    fn logged_during(work: impl FnOnce()) -> String {
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, work);
+        let bytes = capture.0.lock().unwrap().clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn a_launcher_file_that_is_not_there_is_not_a_warning() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("installed.json");
+
+        let log = logged_during(|| assert_eq!(read_launcher_text(&missing), None));
+
+        assert_eq!(log, "");
+    }
+
+    #[test]
+    fn a_launcher_file_that_cannot_be_read_is_a_warning_naming_it() {
+        let tmp = TempDir::new().unwrap();
+        let folder_not_file = tmp.path().join("installed.json");
+        fs::create_dir(&folder_not_file).unwrap();
+
+        let log =
+            logged_during(|| assert_eq!(read_launcher_text(&folder_not_file), None));
+
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("installed.json"), "{log}");
+    }
+
+    #[test]
+    fn launcher_text_survives_a_byte_order_mark_and_a_stray_byte() {
+        let tmp = TempDir::new().unwrap();
+        let with_bom = tmp.path().join("bom.json");
+        fs::write(&with_bom, b"\xEF\xBB\xBF{\"name\": \"Hades\"}").unwrap();
+        let stray = tmp.path().join("stray.json");
+        fs::write(&stray, b"{\"name\": \"Caf\xe9\"}").unwrap();
+        let utf16 = tmp.path().join("utf16.json");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "{\"name\": \"Hades\"}".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16, bytes).unwrap();
+
+        assert_eq!(
+            read_launcher_text(&with_bom).unwrap(),
+            "{\"name\": \"Hades\"}"
+        );
+        assert_eq!(
+            read_launcher_text(&stray).unwrap(),
+            "{\"name\": \"Caf\u{fffd}\"}"
+        );
+        assert_eq!(read_launcher_text(&utf16).unwrap(), "{\"name\": \"Hades\"}");
+    }
 
     fn make_prefix(path: &Path) -> PathBuf {
         fs::create_dir_all(path.join("drive_c")).unwrap();

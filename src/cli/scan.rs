@@ -9,9 +9,10 @@ use crate::detect::db::{
 };
 use crate::detect::{
     AUTO_ENABLE_CONFIDENCE, Detection, LARGE_SECONDARY_ROOT_BYTES, ScanSummary,
-    merge_scan_results, scan_installed_games,
+    merge_scan_results_on, scan_installed_games_on,
 };
 use crate::models::{AccountSync, AppConfig, GameEntry};
+use crate::providers::{locate_tracked_game, older_game_id};
 use crate::retroarch::{BridgeLifetime, launch_retroarch_game};
 use crate::steam_accounts::{
     DiscoveredSteamAccount, display_name_of, gather_steam_accounts,
@@ -22,14 +23,15 @@ use std::path::Path;
 pub(super) fn run_scan(ctx: &AppContext) -> CliResult<Exit> {
     let (loaded, mut config) = load_for_update(ctx)?;
     let db = ensure_db(ctx, &config);
-    let scanned = scan_installed_games(
+    let scanned = scan_installed_games_on(
+        ctx.host_dirs(),
         &config.provider_libraries,
         db.as_ref(),
         config.config_roots(),
     );
     print_scanned_games(&config, &scanned);
 
-    let summary = merge_scan_results(&mut config, scanned);
+    let summary = merge_scan_results_on(ctx.host_dirs(), &mut config, scanned);
     print_scan_summary(&config, &summary);
     loaded.save(ctx, &config)?;
     outln!("\n{}", ctx.config_store().describe_save(&config));
@@ -142,19 +144,23 @@ pub(super) fn run_protect(ctx: &AppContext, args: &[String]) -> CliResult<Exit> 
     let needle = arg(args, 1, "game or provider")?.to_lowercase();
     let (loaded, mut config) = load_for_update(ctx)?;
     let db = load_db(ctx);
-    let scanned = scan_installed_games(
+    let scanned = scan_installed_games_on(
+        ctx.host_dirs(),
         &config.provider_libraries,
         db.as_ref(),
         config.config_roots(),
     );
     let mut added = Vec::new();
-    for (game, _) in scanned {
+    for (mut game, _) in scanned {
         let matches = game.id.as_str().to_lowercase().contains(&needle)
             || game.name.to_lowercase().contains(&needle)
             || game.provider.slug() == needle;
-        let already_tracked = config.games.iter().any(|tracked| tracked.id == game.id);
+        let already_tracked = locate_tracked_game(&config.games, &mut game).is_some();
         if matches && !already_tracked {
-            config.ignored_game_ids.retain(|id| id != &game.id);
+            let older_id = older_game_id(game.provider, &game.name);
+            config
+                .ignored_game_ids
+                .retain(|id| id != &game.id && *id != older_id);
             added.push(game.id.clone());
             config.games.push(game);
         }

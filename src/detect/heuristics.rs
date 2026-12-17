@@ -670,6 +670,8 @@ mod tests {
             home: tmp.join("home"),
             xdg_data: tmp.join("home/.local/share"),
             xdg_config: tmp.join("home/.config"),
+            data_local: tmp.join("home/.local/share"),
+            documents: tmp.join("home/Documents"),
             install_dir: Some(tmp.join("steamapps/common/Cool Quest")),
             library_root: Some(tmp.to_path_buf()),
             prefix_dir: Some(prefix),

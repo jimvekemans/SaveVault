@@ -240,6 +240,15 @@ pub fn info(component: &str, message: &str) {
     tracing::info!(component, "{clean}");
 }
 
+/// What a caught panic said, for a message to the player or the log.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
 /// Emits an observational warning event with any URL credentials scrubbed.
 pub fn warn(component: &str, message: &str) {
     let clean = scrub_credentials_in_text(message);

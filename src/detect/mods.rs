@@ -326,6 +326,8 @@ mod tests {
             home: tmp.path().join("home"),
             xdg_data: tmp.path().join("d"),
             xdg_config: tmp.path().join("c"),
+            data_local: tmp.path().join("d"),
+            documents: tmp.path().join("docs"),
             install_dir: Some(install.clone()),
             library_root: None,
             prefix_dir: Some(prefix),

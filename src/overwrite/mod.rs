@@ -67,6 +67,8 @@ pub enum OverwriteReason {
     TrialStart,
     TrialEnd,
     TrialResult,
+    /// An edit made in the save editor.
+    SaveEditor,
 }
 
 impl OverwriteReason {
@@ -84,6 +86,7 @@ impl OverwriteReason {
             OverwriteReason::TrialStart => "before temporary trial",
             OverwriteReason::TrialEnd => "before reverting trial",
             OverwriteReason::TrialResult => "before putting back a trial result",
+            OverwriteReason::SaveEditor => "before editing a save",
         }
     }
 
@@ -101,6 +104,7 @@ impl OverwriteReason {
             OverwriteReason::TrialStart => "start of a temporary trial",
             OverwriteReason::TrialEnd => "end of a temporary trial",
             OverwriteReason::TrialResult => "putting back of a trial result",
+            OverwriteReason::SaveEditor => "edit in the save editor",
         }
     }
 }

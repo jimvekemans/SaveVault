@@ -1,6 +1,7 @@
 //! Snapshots and profiles: `--history`, `--restore`, `--delete-snapshot`, `--delete-backup`,
 //! `--compact-history`, `--profiles`, `--new-profile`, `--switch-profile`.
 
+use super::sync::remote_for_upload;
 use super::{
     CliError, CliResult, Exit, Output, arg, find_game_id, load, load_for_update,
     print_json, running_game_ids,
@@ -181,7 +182,7 @@ pub(super) fn run_restore(
             outln!("Warning: {}", m.summary());
         }
     }
-    let remote = config.remote_mode();
+    let remote = remote_for_upload(&config);
     // `--force` is the player's word that nothing is writing to the folder.
     let running = if force {
         RunningGames::CheckedByCaller
@@ -224,7 +225,7 @@ pub(super) fn run_compact_history(
                 )
             })?;
     let (loaded, mut config) = load_for_update(ctx)?;
-    let remote = config.remote_mode();
+    let remote = remote_for_upload(&config);
     let result = compact_snapshot_history(&mut config, keep_days, remote);
     loaded.save(ctx, &config)?;
     let summary = result?;
@@ -332,7 +333,7 @@ pub(super) fn run_switch_profile(ctx: &AppContext, args: &[String]) -> CliResult
     if running_ids.contains(&id) {
         return Err(anyhow::anyhow!("Close the game before switching profiles.").into());
     }
-    let remote = config.remote_mode();
+    let remote = remote_for_upload(&config);
     let placed = switch_profile(
         &mut config,
         &id,
@@ -392,7 +393,7 @@ pub(super) fn run_delete_snapshot(
         Some(wanted) => resolve_profile_id(game, wanted)?,
         None => game.active_profile.clone(),
     };
-    let remote = config.remote_mode();
+    let remote = remote_for_upload(&config);
     let result = delete_snapshot(
         &mut config,
         &id,
@@ -466,7 +467,7 @@ pub(super) fn run_delete_backup(
     } else {
         GameTracking::KeepTracked
     };
-    let remote = config.remote_mode();
+    let remote = remote_for_upload(&config);
     let result = purge_game_backups(&mut config, &id, tracking, remote);
     loaded.save(ctx, &config)?;
     let outcome = result?;

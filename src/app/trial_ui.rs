@@ -38,6 +38,8 @@ pub(super) struct TrialDialog {
     pub game_id: GameId,
     pub commit: CommitInfo,
     pub preview: Option<RestorePreview>,
+    /// Why there is no preview (see `RestoreDialog::preview_problem`).
+    pub preview_problem: Option<String>,
     pub mod_diff: ModDiff,
     pub version_mismatch: Option<VersionMismatch>,
     pub revert: TrialRevert,
@@ -97,6 +99,7 @@ impl SaveVaultApp {
             game_id: game_id.clone(),
             commit,
             preview: None,
+            preview_problem: None,
             mod_diff: ModDiff::default(),
             version_mismatch: None,
             revert: TrialRevert::Manual,
@@ -198,7 +201,8 @@ impl SaveVaultApp {
             TrialEnd::Revert => "Reverting temporary save",
             TrialEnd::Keep => "Keeping the trial's saves",
         };
-        self.run_job(title, move |cfg, _| {
+        self.run_job(title, move |cfg, ctx| {
+            let remote = ctx.upload_mode(cfg, remote);
             let report = trial::end_trial(
                 cfg,
                 &game_id,
@@ -227,7 +231,8 @@ impl SaveVaultApp {
     /// A game with a trial closed: record what it changed and, if asked, revert.
     pub(super) fn begin_trial_game_closed(&mut self, game_id: GameId) {
         let remote = self.config.remote_mode();
-        self.run_job("Finishing the trial after playing", move |cfg, _| {
+        self.run_job("Finishing the trial after playing", move |cfg, ctx| {
+            let remote = ctx.upload_mode(cfg, remote);
             let Some(session) = cfg
                 .games
                 .iter()
@@ -360,7 +365,8 @@ impl SaveVaultApp {
         }
         let remote = self.config.remote_mode();
         let name = format!("Trial result {}", Local::now().format("%Y-%m-%d %H:%M"));
-        self.run_job("Saving the trial's result as a profile", move |cfg, _| {
+        self.run_job("Saving the trial's result as a profile", move |cfg, ctx| {
+            let remote = ctx.upload_mode(cfg, remote);
             let files = trial::checkpoint_to_new_profile(
                 cfg, &game_id, &trial_id, n, &name, remote,
             )?;
@@ -436,7 +442,8 @@ impl SaveVaultApp {
     fn revert_for_close(&mut self, ids: Vec<GameId>) {
         let remote = self.config.remote_mode();
         self.close.revert_started = true;
-        if !self.run_job("Reverting temporary save", move |cfg, _| {
+        if !self.run_job("Reverting temporary save", move |cfg, ctx| {
+            let remote = ctx.upload_mode(cfg, remote);
             for id in &ids {
                 trial::end_trial(
                     cfg,
@@ -470,6 +477,12 @@ impl SaveVaultApp {
                     format!("Waiting for \"{job}\" to finish before closing."),
                     StatusTone::Normal,
                 );
+                return;
+            }
+            // Closing throws away what was typed in the save editor and not saved.
+            let unsaved = self.unsaved_editor_file();
+            if !self.editor_prompt.close_window(unsaved.as_deref()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
             if self.app_mode_trials().is_empty() {
@@ -860,6 +873,10 @@ fn render_trial_dialog_meta(
     });
     ui.add_space(4.0);
     match &dialog.preview {
+        None if dialog.preview_problem.is_some() => {
+            let problem = dialog.preview_problem.as_deref().unwrap_or_default();
+            ui.colored_label(pal.error_fg, problem);
+        }
         None => {
             ui.horizontal(|ui| {
                 ui.spinner();

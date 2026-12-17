@@ -84,6 +84,32 @@ pub fn resolve_symlink_target(path: &Path) -> PathBuf {
     }
 }
 
+/// Replaces the file `path` names with `contents`, atomically: through a link, so the link
+/// stays, and with the permissions the file had. For files that belong to the player and
+/// other programs (a RetroArch override, a playlist), where [`FileAccess::OwnerOnly`] and a
+/// link turned into a plain file would be a change the player did not ask for.
+pub fn replace_file_keeping_link(
+    path: &Path,
+    contents: &[u8],
+) -> Result<(), FileError> {
+    write_file_atomically(
+        &resolve_symlink_target(path),
+        contents,
+        FileAccess::KeepExisting,
+    )
+}
+
+/// Reads a text file that may not exist: `None` when it is not there, an error for anything
+/// else (no permission, not UTF-8, a folder), so a file that cannot be read is never taken
+/// for an empty one.
+pub fn read_text_if_present(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Writes `contents` to a unique temporary file (`O_EXCL`) beside `path` and renames it over
 /// `path`, so a reader (or a crash) sees the old file or the new one, never half of each.
 pub fn write_file_atomically(

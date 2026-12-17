@@ -31,8 +31,8 @@ use crate::git_ops::{
 use crate::live_files::{UnreadablePath, gather_live_files};
 use crate::models::GameId;
 use crate::models::{
-    AppConfig, CatalogRoot, CommitInfo, ConflictInfo, ConflictPolicy, DetectionInfo,
-    DetectionSource, GameEntry, GameVersion, LargeFileWarning, LogLevel,
+    AppConfig, CATALOG_VERSION, CatalogRoot, CommitInfo, ConflictInfo, ConflictPolicy,
+    DetectionInfo, DetectionSource, GameEntry, GameVersion, LargeFileWarning, LogLevel,
     ModFingerprint, PRIMARY_ROOT_ID, Provider, RemoteMode, RepoGameCatalogEntry,
     RepoLayout, RepoMetadataManifest, RootKind, SaveRoot, SaveStateLabel, StoreState,
     SyncRate, VersionCheckpoint, VersionTracking,
@@ -44,6 +44,7 @@ use crate::overwrite::{
 };
 use crate::pattern::PathFilter;
 use crate::safety::{delete_all_safety_backups, list_safety_backups};
+use crate::tombstones::{Removed, Tombstone, game_is_removed, is_removed};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -1183,10 +1184,15 @@ fn bring_copy_in_line(
 // ---- Portable repository catalog ------------------------------------------------------
 
 /// Builds the portable `RepoMetadataManifest` from the current `AppConfig`.
+///
+/// What was deleted (see [`crate::tombstones`]) is left out of the lists and named in
+/// `removed`, so a PC that still has it can tell it from something new.
 pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest {
+    let gone = &config.catalog_tombstones;
     let mut games: Vec<RepoGameCatalogEntry> = config
         .games
         .iter()
+        .filter(|g| !is_removed_game_without_backups(config, g))
         .map(|g| RepoGameCatalogEntry {
             id: g.id.clone(),
             name: g.name.clone(),
@@ -1199,7 +1205,9 @@ pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest 
             )),
             sync_selection: g.sync_selection.clone(),
             sync_across_providers: g.sync_across_providers,
-            active_save_label: g.active_save_label.clone(),
+            // The label shown beside a game is this PC's own: it follows this PC's latest
+            // snapshot. Written here, two PCs would swap it in the catalog on every pass.
+            active_save_label: None,
             save_dir_template: g.save_dir_template.clone(),
             extra_roots: g
                 .extra_roots
@@ -1216,8 +1224,14 @@ pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest 
                 })
                 .collect(),
             exclude_globs: g.exclude_globs.clone(),
-            profiles: g.profiles.clone(),
+            profiles: g
+                .profiles
+                .iter()
+                .filter(|p| !profile_is_removed(gone, &g.id, p))
+                .cloned()
+                .collect(),
             main_profile_name: g.main_profile_name.clone(),
+            main_profile_renamed_at: g.main_profile_renamed_at,
             favorite: g.favorite,
             categories: g.categories.clone(),
             version_tracking: g.version_tracking,
@@ -1226,7 +1240,12 @@ pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest 
     // Stable order keeps the file identical across machines.
     games.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let mut labels = config.save_state_labels.clone();
+    let mut labels: Vec<SaveStateLabel> = config
+        .save_state_labels
+        .iter()
+        .filter(|l| !label_is_removed(gone, l))
+        .cloned()
+        .collect();
     labels.sort_by(|a, b| {
         (&a.game_id, &a.commit_hash, a.created_at).cmp(&(
             &b.game_id,
@@ -1235,7 +1254,12 @@ pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest 
         ))
     });
 
-    let mut checkpoints = config.version_checkpoints.clone();
+    let mut checkpoints: Vec<VersionCheckpoint> = config
+        .version_checkpoints
+        .iter()
+        .filter(|cp| !checkpoint_is_removed(gone, cp))
+        .cloned()
+        .collect();
     checkpoints.sort_by(|a, b| {
         (
             &a.game_id,
@@ -1254,19 +1278,92 @@ pub fn build_repo_metadata_manifest(config: &AppConfig) -> RepoMetadataManifest 
     });
 
     RepoMetadataManifest {
-        version: 2,
+        version: CATALOG_VERSION,
         separate_folder_per_provider: config.separate_folder_per_provider,
         games,
         save_state_labels: labels,
         categories: config.all_categories(),
         version_checkpoints: checkpoints,
+        removed: config.catalog_tombstones.clone(),
+    }
+}
+
+/// A game that was removed together with its backups, and has none in the repository now
+/// (it was not made again): this PC's entry for it is a leftover, not news.
+fn is_removed_game_without_backups(config: &AppConfig, game: &GameEntry) -> bool {
+    game_is_removed(&config.catalog_tombstones, &game.id)
+        && !config
+            .local_repo_path
+            .join(repo_subpath_for_game(game, config.repo_layout()))
+            .exists()
+}
+
+fn profile_is_removed(
+    gone: &[Tombstone],
+    game_id: &GameId,
+    profile: &crate::models::SaveProfile,
+) -> bool {
+    is_removed(
+        gone,
+        &Removed::Profile {
+            game_id: game_id.clone(),
+            profile_id: profile.id.clone(),
+        },
+        profile.created_at,
+    )
+}
+
+fn label_is_removed(gone: &[Tombstone], label: &SaveStateLabel) -> bool {
+    is_removed(
+        gone,
+        &Removed::Label {
+            game_id: label.game_id.clone(),
+            commit_hash: label.commit_hash.clone(),
+        },
+        label.created_at,
+    )
+}
+
+fn checkpoint_key(pin: &VersionCheckpoint) -> Removed {
+    Removed::Checkpoint {
+        game_id: pin.game_id.clone(),
+        profile_id: pin.profile_id.clone(),
+        version_key: pin.version.key.clone(),
+        commit_hash: pin.commit_hash.clone(),
+    }
+}
+
+fn checkpoint_is_removed(gone: &[Tombstone], pin: &VersionCheckpoint) -> bool {
+    is_removed(gone, &checkpoint_key(pin), pin.pinned_at)
+}
+
+/// The catalog this PC writes: what its settings say, and every deletion the file in the
+/// repository already lists, so writing it can never forget one this PC has not heard of.
+fn catalog_to_write(config: &AppConfig) -> RepoMetadataManifest {
+    let mut manifest = build_repo_metadata_manifest(config);
+    if let Some(on_disk) = read_repo_metadata_manifest(&config.local_repo_path) {
+        crate::tombstones::merge(&mut manifest.removed, &on_disk.removed, Utc::now());
+    }
+    manifest
+}
+
+/// True when the catalog file in the repository says what this PC's settings say. It is not
+/// after a deletion another PC made, or after an older SaveVault rewrote the catalog without
+/// the deletions this PC knows: the next pass writes it again.
+fn catalog_is_current(config: &AppConfig) -> bool {
+    let wanted = serde_json::to_string_pretty(&catalog_to_write(config));
+    let path = config.local_repo_path.join(REPO_METADATA_FILE);
+    match (wanted, fs::read_to_string(path)) {
+        (Ok(wanted), Ok(on_disk)) => wanted == on_disk,
+        (Ok(_), Err(_)) => config.games.is_empty(),
+        (Err(_), _) => true,
     }
 }
 
 /// Writes `sgm_repo_metadata.json` inside `config.local_repo_path`.
 pub fn write_repo_metadata_manifest(config: &AppConfig) -> Result<()> {
     fs::create_dir_all(&config.local_repo_path)?;
-    let manifest = build_repo_metadata_manifest(config);
+    let manifest = catalog_to_write(config);
     let json = serde_json::to_string_pretty(&manifest)?;
     let path = config.local_repo_path.join(REPO_METADATA_FILE);
     if fs::read_to_string(&path).ok().as_deref() != Some(json.as_str()) {
@@ -1301,28 +1398,32 @@ pub fn read_repo_metadata_manifest(repo_path: &Path) -> Option<RepoMetadataManif
 
 /// Merges a catalog written by another machine into the local configuration: unknown games
 /// become placeholders (filled in once the game is found here), and labels / profiles are
-/// unioned. Returns the ids of newly added games.
+/// unioned. What the other PC deleted is deleted here too, and a label edited later on either
+/// PC wins. Returns the ids of newly added games.
 pub fn adopt_catalog(
     config: &mut AppConfig,
     catalog: &RepoMetadataManifest,
 ) -> Vec<GameId> {
+    crate::tombstones::merge(
+        &mut config.catalog_tombstones,
+        &catalog.removed,
+        Utc::now(),
+    );
+    apply_tombstones(config);
     for cat in &catalog.categories {
         config.add_category(cat);
     }
     let mut added = Vec::new();
     for entry in &catalog.games {
         if let Some(existing) = config.games.iter_mut().find(|g| g.id == entry.id) {
-            for p in &entry.profiles {
-                if !existing.profiles.iter().any(|q| q.id == p.id) {
-                    existing.profiles.push(p.clone());
-                }
-            }
-            if existing.main_profile_name.is_none() {
-                existing.main_profile_name = entry.main_profile_name.clone();
-            }
+            adopt_profiles(&config.catalog_tombstones, existing, entry);
+            adopt_main_profile_name(existing, entry);
             if existing.save_dir_template.is_none() {
                 existing.save_dir_template = entry.save_dir_template.clone();
             }
+            continue;
+        }
+        if catalog_game_was_removed(config, entry) {
             continue;
         }
         let mut categories = entry.categories.clone();
@@ -1330,6 +1431,12 @@ pub fn adopt_catalog(
         for cat in &categories {
             config.add_category(cat);
         }
+        let profiles = entry
+            .profiles
+            .iter()
+            .filter(|p| !profile_is_removed(&config.catalog_tombstones, &entry.id, p))
+            .cloned()
+            .collect();
         config.games.push(GameEntry {
             id: entry.id.clone(),
             name: entry.name.clone(),
@@ -1360,8 +1467,9 @@ pub fn adopt_catalog(
                 })
                 .collect(),
             exclude_globs: entry.exclude_globs.clone(),
-            profiles: entry.profiles.clone(),
+            profiles,
             main_profile_name: entry.main_profile_name.clone(),
+            main_profile_renamed_at: entry.main_profile_renamed_at,
             favorite: entry.favorite,
             categories,
             version_tracking: entry.version_tracking,
@@ -1376,20 +1484,113 @@ pub fn adopt_catalog(
         });
         added.push(entry.id.clone());
     }
+    adopt_labels(config, &catalog.save_state_labels);
+    adopt_checkpoints(config, &catalog.version_checkpoints);
+    added
+}
 
-    let mut known: BTreeSet<(GameId, String)> = config
-        .save_state_labels
+/// A game the catalog lists that was removed together with its backups and has none in the
+/// repository: another PC that still had it listed it again.
+fn catalog_game_was_removed(config: &AppConfig, entry: &RepoGameCatalogEntry) -> bool {
+    game_is_removed(&config.catalog_tombstones, &entry.id)
+        && !config.local_repo_path.join(&entry.repo_subpath).exists()
+}
+
+/// Applies what is known to be deleted to what this PC holds. A profile that is active here
+/// stays: its files are the game's live saves.
+fn apply_tombstones(config: &mut AppConfig) {
+    let gone = config.catalog_tombstones.clone();
+    for game in &mut config.games {
+        let active = game.active_profile.clone();
+        let id = game.id.clone();
+        game.profiles
+            .retain(|p| p.id == active || !profile_is_removed(&gone, &id, p));
+    }
+    let backups_gone: Vec<GameId> = config
+        .games
         .iter()
-        .map(|l| (l.game_id.clone(), l.commit_hash.clone()))
+        .filter(|g| is_removed_game_without_backups(config, g))
+        .map(|g| g.id.clone())
         .collect();
-    for lbl in &catalog.save_state_labels {
-        if known.insert((lbl.game_id.clone(), lbl.commit_hash.clone())) {
-            config.save_state_labels.push(lbl.clone());
+    config
+        .save_state_labels
+        .retain(|l| !label_is_removed(&gone, l) && !backups_gone.contains(&l.game_id));
+    config.version_checkpoints.retain(|cp| {
+        !checkpoint_is_removed(&gone, cp) && !backups_gone.contains(&cp.game_id)
+    });
+}
+
+fn adopt_profiles(
+    gone: &[Tombstone],
+    existing: &mut GameEntry,
+    entry: &RepoGameCatalogEntry,
+) {
+    for p in &entry.profiles {
+        match existing.profiles.iter_mut().find(|q| q.id == p.id) {
+            // Named on both PCs: the later name wins, here as on the other PC.
+            Some(mine) if p.named_at() > mine.named_at() => {
+                mine.name = p.name.clone();
+                mine.renamed_at = p.renamed_at;
+            }
+            Some(_) => {}
+            None if !profile_is_removed(gone, &existing.id, p) => {
+                existing.profiles.push(p.clone());
+            }
+            None => {}
         }
     }
+}
 
+/// The main profile's name: the later of the two names wins; a name another PC set and this
+/// one never did is taken.
+fn adopt_main_profile_name(existing: &mut GameEntry, entry: &RepoGameCatalogEntry) {
+    let theirs = entry.main_profile_name.is_some();
+    let newer = entry.main_profile_renamed_at > existing.main_profile_renamed_at;
+    if theirs && (existing.main_profile_name.is_none() || newer) {
+        existing.main_profile_name = entry.main_profile_name.clone();
+        existing.main_profile_renamed_at = entry.main_profile_renamed_at;
+    }
+}
+
+/// Adds the labels this PC lacks. For one snapshot both PCs labelled (or one relabelled), the
+/// later edit wins, and the game's shown label follows it.
+fn adopt_labels(config: &mut AppConfig, labels: &[SaveStateLabel]) {
+    for incoming in labels {
+        if label_is_removed(&config.catalog_tombstones, incoming) {
+            continue;
+        }
+        let known = config.save_state_labels.iter_mut().find(|l| {
+            l.game_id == incoming.game_id && l.commit_hash == incoming.commit_hash
+        });
+        match known {
+            None => config.save_state_labels.push(incoming.clone()),
+            Some(known) if incoming.created_at > known.created_at => {
+                let was = std::mem::replace(known, incoming.clone());
+                follow_shown_label(config, &was, incoming);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+fn follow_shown_label(
+    config: &mut AppConfig,
+    was: &SaveStateLabel,
+    now: &SaveStateLabel,
+) {
+    let shown = config.games.iter_mut().find(|g| {
+        g.id == was.game_id
+            && g.active_save_label.as_deref() == Some(was.label.as_str())
+    });
+    if let Some(game) = shown {
+        game.active_save_label =
+            Some(now.label.clone()).filter(|text| !text.trim().is_empty());
+    }
+}
+
+fn adopt_checkpoints(config: &mut AppConfig, pins: &[VersionCheckpoint]) {
     let has_git = config.local_repo_path.join(".git").exists();
-    let mut known_checkpoints: BTreeSet<(GameId, String, String, String)> = config
+    let mut known: BTreeSet<(GameId, String, String, String)> = config
         .version_checkpoints
         .iter()
         .map(|cp| {
@@ -1401,7 +1602,10 @@ pub fn adopt_catalog(
             )
         })
         .collect();
-    for cp in &catalog.version_checkpoints {
+    for cp in pins {
+        if checkpoint_is_removed(&config.catalog_tombstones, cp) {
+            continue;
+        }
         if has_git && resolve_commit(&config.local_repo_path, &cp.commit_hash).is_none()
         {
             continue;
@@ -1412,11 +1616,64 @@ pub fn adopt_catalog(
             cp.version.key.as_str().to_string(),
             cp.commit_hash.clone(),
         );
-        if known_checkpoints.insert(key) {
+        if known.insert(key) {
             config.version_checkpoints.push(cp.clone());
         }
     }
+}
+
+/// Adopts the catalog this repository holds, and the cloud's too when a merge kept only this
+/// PC's: after combining two histories the catalog file is this PC's own, so what the other
+/// PC added or deleted there would be missed.
+fn adopt_catalogs_of_both_sides(config: &mut AppConfig, repo: &Path) -> Vec<GameId> {
+    let mut added = Vec::new();
+    if let Some(theirs) = cloud_catalog(repo) {
+        added.extend(adopt_catalog(config, &theirs));
+    }
+    if let Some(ours) = read_repo_metadata_manifest(repo) {
+        added.extend(adopt_catalog(config, &ours));
+    }
+    added.sort();
+    added.dedup();
     added
+}
+
+/// The catalog on the cloud's side of the last fetch, if the repository has one.
+fn cloud_catalog(repo: &Path) -> Option<RepoMetadataManifest> {
+    let branch = crate::git_ops::current_branch(repo).ok()?;
+    let raw = read_file_at(
+        repo,
+        &format!("origin/{branch}"),
+        Path::new(REPO_METADATA_FILE),
+    )?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Labels, version pins and the conflict note that name one of this PC's snapshots follow it
+/// when integrating copied the snapshot onto another history (see
+/// [`IntegrationOutcome::remap`]).
+fn follow_copied_snapshots(config: &mut AppConfig, integrated: &IntegrationOutcome) {
+    if integrated.remap.is_empty() {
+        return;
+    }
+    let renamed = |old: &str| integrated.remap.get(old).cloned();
+    for label in &mut config.save_state_labels {
+        if let Some(new) = renamed(&label.commit_hash) {
+            label.commit_hash = new;
+        }
+    }
+    for pin in &mut config.version_checkpoints {
+        if let Some(new) = renamed(&pin.commit_hash) {
+            pin.commit_hash = new;
+        }
+    }
+    for game in &mut config.games {
+        if let Some(conflict) = game.sync_state.conflict.as_mut()
+            && let Some(new) = renamed(&conflict.cloud_commit)
+        {
+            conflict.cloud_commit = new;
+        }
+    }
 }
 
 // ---- Games sharing a save folder ------------------------------------------------------
@@ -1543,6 +1800,7 @@ pub fn compact_snapshot_history_before(
         && fetch_remote_with_url(&repo, &config.auth, config.custom_remote())?
     {
         let integrated = integrate_remote(&repo, &config.machine_name)?;
+        follow_copied_snapshots(config, &integrated);
         if !integrated.conflicts.is_empty() {
             bail!(
                 "Some games have different new saves here and in the cloud. Choose which to keep for those first, then compact."
@@ -1591,24 +1849,42 @@ pub fn compact_snapshot_history_before(
             })
             .map(|(_, to)| to.clone())
     };
-    config
-        .save_state_labels
-        .retain_mut(|label| match renamed(&label.commit_hash) {
+    let now = Utc::now();
+    let mut removed = Vec::new();
+    config.save_state_labels.retain_mut(|label| {
+        let old = (label.game_id.clone(), label.commit_hash.clone());
+        let kept = match renamed(&label.commit_hash) {
             Some(new) => {
                 label.commit_hash = new;
                 true
             }
             None => false,
-        });
-    config
-        .version_checkpoints
-        .retain_mut(|cp| match renamed(&cp.commit_hash) {
+        };
+        if !kept || label.commit_hash != old.1 {
+            removed.push(Removed::Label {
+                game_id: old.0,
+                commit_hash: old.1,
+            });
+        }
+        kept
+    });
+    config.version_checkpoints.retain_mut(|cp| {
+        let old = checkpoint_key(cp);
+        let kept = match renamed(&cp.commit_hash) {
             Some(new) => {
                 cp.commit_hash = new;
                 true
             }
             None => false,
-        });
+        };
+        if !kept || checkpoint_key(cp) != old {
+            removed.push(old);
+        }
+        kept
+    });
+    for item in removed {
+        crate::tombstones::note_removed(&mut config.catalog_tombstones, item, now);
+    }
     for game in &mut config.games {
         if let Some(conflict) = game.sync_state.conflict.as_mut()
             && let Some(new) = renamed(&conflict.cloud_commit)
@@ -1698,8 +1974,23 @@ fn with_machine(config: &AppConfig, subject: &str) -> String {
 }
 
 /// Assigns or clears a label for a specific `(game_id, commit_hash)` save state and persists it
-/// into `sgm_repo_metadata.json` in the git repository.
+/// into `sgm_repo_metadata.json` in the git repository. When the label cannot be committed,
+/// `config` is left as it was.
 pub fn set_save_state_label(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    commit_hash: &Revision,
+    label: &str,
+) -> Result<()> {
+    let before = config.clone();
+    let committed = apply_save_state_label(config, game_id, commit_hash, label);
+    if committed.is_err() {
+        *config = before;
+    }
+    committed
+}
+
+fn apply_save_state_label(
     config: &mut AppConfig,
     game_id: &GameId,
     commit_hash: &Revision,
@@ -2571,6 +2862,7 @@ impl<'a> SyncPass<'a> {
                     ),
                     IntegrationKind::UpToDate | IntegrationKind::LocalAhead => {}
                 }
+                follow_copied_snapshots(config, &result);
                 status.integration = result;
             }
             Err(err) => {
@@ -2582,9 +2874,8 @@ impl<'a> SyncPass<'a> {
                 self.outcome.push_error = Some(msg);
             }
         }
-        if let Some(catalog) = read_repo_metadata_manifest(&self.repo) {
-            self.outcome.adopted_from_cloud = adopt_catalog(config, &catalog);
-        }
+        self.outcome.adopted_from_cloud =
+            adopt_catalogs_of_both_sides(config, &self.repo);
         status
     }
 
@@ -3161,7 +3452,9 @@ impl<'a> SyncPass<'a> {
     /// Step 4: commit what was uploaded (plus the catalog). A game counts as synced only once
     /// its snapshot exists and holds every file that was copied for it.
     fn commit_snapshot(&mut self, config: &mut AppConfig) -> Result<()> {
-        if self.outcome.synced_games == 0 && self.outcome.adopted_from_cloud.is_empty()
+        if self.outcome.synced_games == 0
+            && self.outcome.adopted_from_cloud.is_empty()
+            && catalog_is_current(config)
         {
             return Ok(());
         }
@@ -3245,6 +3538,7 @@ impl<'a> SyncPass<'a> {
     fn commit_subject(&self) -> String {
         let base = match &self.opts.subject_override {
             Some(subject) => subject.clone(),
+            None if self.snapshot_names.is_empty() => "Update the catalog".to_string(),
             None if self.snapshot_names.len() == 1 => {
                 format!("Sync {}", self.snapshot_names[0])
             }
@@ -3441,12 +3735,10 @@ pub fn pull_cloud_catalog(config: &mut AppConfig) -> Result<Vec<GameId>> {
         && has_origin_remote(&repo)
         && fetch_remote_with_url(&repo, &config.auth, config.custom_remote())?
     {
-        integrate_remote(&repo, &config.machine_name)?;
+        let integrated = integrate_remote(&repo, &config.machine_name)?;
+        follow_copied_snapshots(config, &integrated);
     }
-    match read_repo_metadata_manifest(&repo) {
-        Some(catalog) => Ok(adopt_catalog(config, &catalog)),
-        None => Ok(Vec::new()),
-    }
+    Ok(adopt_catalogs_of_both_sides(config, &repo))
 }
 
 fn unit_matches(unit: &str, game: &GameEntry, layout: RepoLayout) -> bool {
@@ -3590,11 +3882,7 @@ fn push_commits(
             LogLevel::Info,
             "The cloud changed while syncing; combining and retrying...",
         );
-        result = fetch_remote_with_url(&repo, &config.auth, config.custom_remote())
-            .and_then(|_| integrate_remote(&repo, &config.machine_name))
-            .and_then(|_| {
-                push_to_remote_with_url(&repo, &config.auth, config.custom_remote())
-            });
+        result = retry_after_combining(config, &repo);
     }
     match result {
         Ok(()) => {
@@ -3612,6 +3900,14 @@ fn push_commits(
             outcome.push_error = Some(msg);
         }
     }
+}
+
+/// Fetches what another PC pushed meanwhile, combines it with this history, and pushes again.
+fn retry_after_combining(config: &mut AppConfig, repo: &Path) -> Result<()> {
+    fetch_remote_with_url(repo, &config.auth, config.custom_remote())?;
+    let integrated = integrate_remote(repo, &config.machine_name)?;
+    follow_copied_snapshots(config, &integrated);
+    push_to_remote_with_url(repo, &config.auth, config.custom_remote())
 }
 
 // ---- Restore --------------------------------------------------------------------------
@@ -4064,6 +4360,13 @@ pub fn remove_game_entry(
     config
         .version_checkpoints
         .retain(|cp| cp.game_id != game_id);
+    crate::tombstones::note_removed(
+        &mut config.catalog_tombstones,
+        Removed::Game {
+            game_id: game_id.clone(),
+        },
+        Utc::now(),
+    );
 
     // Only delete the repo subfolder if no remaining tracked game maps to the exact same subpath.
     let subpath_shared_by_remaining = config
@@ -4139,14 +4442,18 @@ pub fn remove_game_entry(
 
 // ---- Full deletion of snapshots and game backups --------------------------------------
 
-fn fetch_for_history_rewrite(config: &AppConfig, remote: RemoteMode) -> Result<bool> {
-    let repo = &config.local_repo_path;
+fn fetch_for_history_rewrite(
+    config: &mut AppConfig,
+    remote: RemoteMode,
+) -> Result<bool> {
+    let repo = config.local_repo_path.clone();
     let remote_ready =
-        remote.uses_remote() && config.remote_configured() && has_origin_remote(repo);
+        remote.uses_remote() && config.remote_configured() && has_origin_remote(&repo);
     if remote_ready
-        && fetch_remote_with_url(repo, &config.auth, config.custom_remote())?
+        && fetch_remote_with_url(&repo, &config.auth, config.custom_remote())?
     {
-        let integrated = integrate_remote(repo, &config.machine_name)?;
+        let integrated = integrate_remote(&repo, &config.machine_name)?;
+        follow_copied_snapshots(config, &integrated);
         if !integrated.conflicts.is_empty() {
             bail!(
                 "Some games have different new saves here and in the cloud. Choose which to keep for those first, then try again."
@@ -4169,36 +4476,53 @@ fn lookup_remapped(
         .map(|(_, to)| to.clone())
 }
 
+/// Follows a history rewrite wherever this PC remembers a snapshot: labels and version pins
+/// get the new id, those whose snapshot is gone are dropped. What no longer exists under its
+/// old id is noted as removed, so the other PCs drop it too instead of bringing it back.
 fn remap_after_rewrite(
     config: &mut AppConfig,
     report: &HistoryRewriteReport,
     drop_label: impl Fn(&SaveStateLabel) -> bool,
     drop_checkpoint: impl Fn(&VersionCheckpoint) -> bool,
 ) {
+    let now = Utc::now();
+    let mut removed = Vec::new();
     config.save_state_labels.retain_mut(|label| {
-        if drop_label(label) {
-            return false;
+        let old = label.clone();
+        let kept = !drop_label(label)
+            && match lookup_remapped(&report.emitted_remap, &label.commit_hash) {
+                Some(new) => {
+                    label.commit_hash = new;
+                    true
+                }
+                None => false,
+            };
+        if !kept || label.commit_hash != old.commit_hash {
+            removed.push(Removed::Label {
+                game_id: old.game_id,
+                commit_hash: old.commit_hash,
+            });
         }
-        match lookup_remapped(&report.emitted_remap, &label.commit_hash) {
-            Some(new) => {
-                label.commit_hash = new;
-                true
-            }
-            None => false,
-        }
+        kept
     });
     config.version_checkpoints.retain_mut(|cp| {
-        if drop_checkpoint(cp) {
-            return false;
+        let old = cp.clone();
+        let kept = !drop_checkpoint(cp)
+            && match lookup_remapped(&report.emitted_remap, &cp.commit_hash) {
+                Some(new) => {
+                    cp.commit_hash = new;
+                    true
+                }
+                None => false,
+            };
+        if !kept || cp.commit_hash != old.commit_hash {
+            removed.push(checkpoint_key(&old));
         }
-        match lookup_remapped(&report.emitted_remap, &cp.commit_hash) {
-            Some(new) => {
-                cp.commit_hash = new;
-                true
-            }
-            None => false,
-        }
+        kept
     });
+    for item in removed {
+        crate::tombstones::note_removed(&mut config.catalog_tombstones, item, now);
+    }
     for game in &mut config.games {
         if let Some(conflict) = game.sync_state.conflict.as_mut() {
             match lookup_remapped(&report.parent_remap, &conflict.cloud_commit) {
@@ -4213,6 +4537,33 @@ fn remap_after_rewrite(
             trial.source_commit = new;
         }
     }
+}
+
+/// Drops every label and version pin of a game whose backups are gone, and notes each as
+/// removed so the other PCs drop theirs.
+fn forget_snapshot_notes_of(config: &mut AppConfig, game_id: &GameId) {
+    let now = Utc::now();
+    let labels = config
+        .save_state_labels
+        .iter()
+        .filter(|l| l.game_id == game_id)
+        .map(|l| Removed::Label {
+            game_id: l.game_id.clone(),
+            commit_hash: l.commit_hash.clone(),
+        });
+    let pins = config
+        .version_checkpoints
+        .iter()
+        .filter(|cp| cp.game_id == game_id)
+        .map(checkpoint_key);
+    let removed: Vec<Removed> = labels.chain(pins).collect();
+    for item in removed {
+        crate::tombstones::note_removed(&mut config.catalog_tombstones, item, now);
+    }
+    config.save_state_labels.retain(|l| l.game_id != game_id);
+    config
+        .version_checkpoints
+        .retain(|cp| cp.game_id != game_id);
 }
 
 /// Summary of permanently deleting one snapshot from history.
@@ -4473,16 +4824,10 @@ pub fn purge_game_backups(
                 |cp| cp.game_id == game_id,
             );
         } else {
-            config.save_state_labels.retain(|l| l.game_id != game_id);
-            config
-                .version_checkpoints
-                .retain(|cp| cp.game_id != game_id);
+            forget_snapshot_notes_of(config, game_id);
         }
     } else {
-        config.save_state_labels.retain(|l| l.game_id != game_id);
-        config
-            .version_checkpoints
-            .retain(|cp| cp.game_id != game_id);
+        forget_snapshot_notes_of(config, game_id);
     }
 
     let repo_game_dir = repo.join(&subpath);
@@ -4512,8 +4857,16 @@ pub fn purge_game_backups(
         false
     };
 
+    let now = Utc::now();
     let removed_from_config = match tracking {
         GameTracking::RemoveGame => {
+            crate::tombstones::note_removed(
+                &mut config.catalog_tombstones,
+                Removed::Game {
+                    game_id: game_id.clone(),
+                },
+                now,
+            );
             config.games.retain(|g| g.id != game_id);
             if !config.ignored_game_ids.contains(game_id) {
                 config.ignored_game_ids.push(game_id.clone());
@@ -4521,6 +4874,16 @@ pub fn purge_game_backups(
             true
         }
         GameTracking::KeepTracked => {
+            for profile in &game.profiles {
+                crate::tombstones::note_removed(
+                    &mut config.catalog_tombstones,
+                    Removed::Profile {
+                        game_id: game_id.clone(),
+                        profile_id: profile.id.clone(),
+                    },
+                    now,
+                );
+            }
             if let Some(g) = config.games.iter_mut().find(|g| g.id == game_id) {
                 g.profiles.clear();
                 g.active_profile.clear();

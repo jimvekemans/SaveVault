@@ -7,7 +7,7 @@
 //! refused: it is used with a warning.
 
 use crate::config::strip_http_url_credentials;
-use crate::models::AppConfig;
+use crate::models::{AppConfig, RemoteMode};
 use serde_json::Value;
 use std::fmt;
 
@@ -87,7 +87,7 @@ pub fn public_repository_warning(repo: &GitHubRepo) -> String {
 /// The refusal shown where the player can act on it: what is at stake and the two ways on.
 pub fn public_repository_refusal(repo: &GitHubRepo) -> String {
     format!(
-        "{} Make it private on GitHub, or confirm that you want to use it anyway (Settings > Cloud in the app, or --allow-public-repo on the command line). Backups are still made on this PC.",
+        "{} Make it private on GitHub, or confirm that you want to use it anyway (Settings > Cloud in the app, or `--sync-all --allow-public-repo` once on the command line). Backups are still made on this PC.",
         public_repository_warning(repo)
     )
 }
@@ -119,22 +119,27 @@ pub fn github_repo_of(config: &AppConfig) -> Option<GitHubRepo> {
     })
 }
 
-/// `owner/name` of a `github.com` URL in any of the forms git accepts.
+/// The hosts that serve GitHub repositories (`ssh.github.com` is the SSH-over-443 address).
+fn is_github_host(host: &str) -> bool {
+    ["github.com", "www.github.com", "ssh.github.com"]
+        .iter()
+        .any(|known| host.eq_ignore_ascii_case(known))
+}
+
+/// `owner/name` of a GitHub URL in any of the forms git accepts: `https://`, `ssh://` and
+/// `git://` URLs, and the short form `[user@]host:owner/name`.
 fn github_repo_in_url(url: &str) -> Option<GitHubRepo> {
     let (clean, _) = strip_http_url_credentials(url.trim());
-    let path = if let Some(rest) = clean.strip_prefix("git@github.com:") {
-        rest.to_string()
-    } else {
-        let (_, after_scheme) = clean.split_once("://")?;
-        let (authority, path) = after_scheme.split_once('/')?;
-        let host = authority.rsplit('@').next()?;
-        let host = host.split(':').next()?;
-        if !host.eq_ignore_ascii_case("github.com")
-            && !host.eq_ignore_ascii_case("www.github.com")
-        {
-            return None;
+    let path = match clean.split_once("://") {
+        Some((_, after_scheme)) => {
+            let (authority, path) = after_scheme.split_once('/')?;
+            let host = authority.rsplit('@').next()?.split(':').next()?;
+            is_github_host(host).then_some(path)?
         }
-        path.to_string()
+        None => {
+            let (host, path) = clean.split_once(':')?;
+            is_github_host(host.rsplit('@').next()?).then_some(path)?
+        }
     };
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -157,6 +162,47 @@ pub fn check_remote(config: &AppConfig, api: &dyn RepoVisibilityApi) -> RemoteCh
         RepoVisibility::Private => RemoteCheck::Allowed,
         RepoVisibility::Public => RemoteCheck::PublicNeedsConfirmation { repo },
         RepoVisibility::Unknown(why) => RemoteCheck::Unverified { repo, why },
+    }
+}
+
+/// What a job that may upload does about the cloud (see [`gate_upload`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadGate {
+    /// The mode the job runs in: local only when the repository is public and the player did
+    /// not confirm that.
+    pub remote: RemoteMode,
+    /// The public repository the job was kept away from.
+    pub refused: Option<GitHubRepo>,
+    /// The repository could not be checked and the job uploads anyway: what to tell.
+    pub warning: Option<String>,
+}
+
+/// Decides, before any job that may upload (a sync, a restore, a rewritten history, a
+/// deleted snapshot, an import), whether it may use the cloud. `remote` is what the settings
+/// ask for; a job that was not going to upload anyway is left as it is.
+pub fn gate_upload(
+    config: &AppConfig,
+    remote: RemoteMode,
+    api: &dyn RepoVisibilityApi,
+) -> UploadGate {
+    if remote != RemoteMode::PushAndPull {
+        return UploadGate {
+            remote,
+            refused: None,
+            warning: None,
+        };
+    }
+    match check_remote(config, api) {
+        RemoteCheck::PublicNeedsConfirmation { repo } => UploadGate {
+            remote: RemoteMode::LocalOnly,
+            refused: Some(repo),
+            warning: None,
+        },
+        other => UploadGate {
+            remote,
+            refused: None,
+            warning: other.warning(),
+        },
     }
 }
 
@@ -349,6 +395,38 @@ mod tests {
         assert_eq!(github_repo_of(&elsewhere), None);
     }
 
+    /// A remote that git reaches on GitHub is a GitHub repository however its address is
+    /// spelled; one that slipped through here would be uploaded to without the check.
+    #[test]
+    fn github_addresses_in_other_spellings_name_their_repository_too() {
+        for url in [
+            "git@GitHub.com:octocat/saves.git",
+            "ssh://git@ssh.github.com:443/octocat/saves.git",
+            "git@ssh.github.com:octocat/saves.git",
+            "github.com:octocat/saves.git",
+            "org-1234@github.com:octocat/saves.git",
+            "https://www.github.com/octocat/saves",
+            "git://github.com/octocat/saves.git",
+        ] {
+            let mut config = github_config();
+            config.custom_remote_url = Some(RemoteUrl::new(url));
+
+            let repo = github_repo_of(&config).unwrap_or_else(|| panic!("{url}"));
+
+            assert_eq!(repo.to_string(), "octocat/saves", "{url}");
+        }
+        for elsewhere in [
+            "C:\\saves\\repo.git",
+            "git@gitlab.com:octocat/saves.git",
+            "git@github.com.example.org:octocat/saves.git",
+            "/mnt/nas/github.com:octocat/saves.git",
+        ] {
+            let mut config = github_config();
+            config.custom_remote_url = Some(RemoteUrl::new(elsewhere));
+            assert_eq!(github_repo_of(&config), None, "{elsewhere}");
+        }
+    }
+
     #[test]
     fn github_answers_are_read_as_visibility() {
         let private = r#"{"private": true}"#;
@@ -439,6 +517,120 @@ mod tests {
             panic!("expected unknown, got {visibility:?}");
         };
         assert!(!why.contains("tok_secret"), "{why}");
+    }
+
+    #[test]
+    fn a_job_that_may_upload_runs_on_this_pc_only_when_the_repository_is_public_and_unconfirmed()
+     {
+        let config = github_config();
+
+        let public = gate_upload(
+            &config,
+            RemoteMode::PushAndPull,
+            &FakeGitHub(RepoVisibility::Public),
+        );
+        let private = gate_upload(
+            &config,
+            RemoteMode::PushAndPull,
+            &FakeGitHub(RepoVisibility::Private),
+        );
+        let unknown = gate_upload(
+            &config,
+            RemoteMode::PushAndPull,
+            &FakeGitHub(RepoVisibility::Unknown("offline".to_string())),
+        );
+        let local = gate_upload(
+            &config,
+            RemoteMode::LocalOnly,
+            &FakeGitHub(RepoVisibility::Public),
+        );
+
+        assert_eq!(public.remote, RemoteMode::LocalOnly);
+        assert_eq!(
+            public.refused.map(|r| r.to_string()).as_deref(),
+            Some("octocat/saves")
+        );
+        assert_eq!(private.remote, RemoteMode::PushAndPull);
+        assert_eq!(private.refused, None);
+        assert_eq!(unknown.remote, RemoteMode::PushAndPull);
+        assert!(unknown.warning.is_some_and(|w| w.contains("offline")));
+        assert_eq!(local.remote, RemoteMode::LocalOnly);
+        assert_eq!(
+            local.refused, None,
+            "nothing to refuse when nothing is uploaded"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_public_repository_keeps_the_job_uploading() {
+        let mut config = github_config();
+        config.public_remote_confirmed = Some("octocat/saves".to_string());
+
+        let gate = gate_upload(
+            &config,
+            RemoteMode::PushAndPull,
+            &FakeGitHub(RepoVisibility::Public),
+        );
+
+        assert_eq!(gate.remote, RemoteMode::PushAndPull);
+        assert_eq!(gate.refused, None);
+    }
+
+    /// Every place that hands a cloud mode to the engine asks `gate_upload` first (through
+    /// the window's `upload_mode` or the command line's `remote_for_upload`): a rewritten
+    /// history or a restore uploads every snapshot made so far, not only the new one.
+    #[test]
+    fn every_job_that_may_upload_checks_the_repository_before_it_does() {
+        const SOURCES: [(&str, &str); 7] = [
+            ("app/mod.rs", include_str!("app/mod.rs")),
+            ("app/trial_ui.rs", include_str!("app/trial_ui.rs")),
+            ("cli/history.rs", include_str!("cli/history.rs")),
+            ("cli/import.rs", include_str!("cli/import.rs")),
+            ("cli/sync.rs", include_str!("cli/sync.rs")),
+            ("cli/trial.rs", include_str!("cli/trial.rs")),
+            ("cli/mod.rs", include_str!("cli/mod.rs")),
+        ];
+        const CHECKS: [&str; 5] = [
+            "upload_mode(",
+            "gate_public_repository(",
+            "remote_for_upload(",
+            "check_remote(",
+            "gate_upload(",
+        ];
+        let mut unchecked = Vec::new();
+        for (file, text) in SOURCES {
+            let mut current: Option<(String, bool, bool)> = None;
+            let mut finish = |entry: Option<(String, bool, bool)>| {
+                if let Some((name, takes_mode, checks)) = entry
+                    && takes_mode
+                    && !checks
+                {
+                    unchecked.push(format!("{file}: {name}"));
+                }
+            };
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                let starts_function =
+                    ["fn ", "pub fn ", "pub(super) fn ", "pub(crate) fn "]
+                        .iter()
+                        .any(|start| trimmed.starts_with(start));
+                if starts_function {
+                    finish(current.take());
+                    current = Some((trimmed.to_string(), false, false));
+                }
+                if let Some((_, takes_mode, checks)) = current.as_mut() {
+                    *takes_mode |= line.contains(".remote_mode()");
+                    *checks |= CHECKS.iter().any(|check| line.contains(check));
+                }
+            }
+            finish(current.take());
+        }
+
+        assert!(
+            unchecked.is_empty(),
+            "these hand the configured cloud mode to the engine without checking the repository:\n{}",
+            unchecked.join("\n")
+        );
     }
 
     #[test]

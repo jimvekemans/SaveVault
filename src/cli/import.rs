@@ -1,5 +1,6 @@
 //! Bringing saves in: `--import-ludusavi`, `--reinstate`.
 
+use super::sync::remote_for_upload;
 use super::{
     CliResult, Exit, Output, arg, find_game_id, load, load_for_update, print_json,
     running_game_ids,
@@ -146,7 +147,7 @@ fn import_ludusavi_backup(
         import_into_game(&config, &source.dir, &id, RunningGames::Known(&running_ids))?;
     // Record the imported state as a snapshot so it shows up in the timeline.
     let options = SyncOptions {
-        remote: config.remote_mode(),
+        remote: remote_for_upload(&config),
         label: Some("Imported from Ludusavi"),
         ..Default::default()
     };

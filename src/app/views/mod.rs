@@ -9,3 +9,20 @@ pub(super) mod import;
 pub(super) mod logs;
 pub(super) mod onboarding;
 pub(super) mod settings;
+
+use crate::app::draft_text::FieldFocus;
+use eframe::egui;
+
+/// What a text field did in this frame, for [`crate::app::draft_text::DraftText`]: Escape
+/// gives the typing up, Enter (in a one-line field) or a click elsewhere hands it in.
+pub(super) fn field_focus(ui: &egui::Ui, response: &egui::Response) -> FieldFocus {
+    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        FieldFocus::Cancelled
+    } else if response.lost_focus() {
+        FieldFocus::Left
+    } else if response.has_focus() {
+        FieldFocus::Typing
+    } else {
+        FieldFocus::Idle
+    }
+}

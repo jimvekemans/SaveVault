@@ -6,7 +6,6 @@ use super::{
 };
 use crate::models::{GameEntry, Provider};
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Where the Humble app keeps its data inside a Windows user profile (new and old Wine names).
@@ -41,7 +40,8 @@ pub fn gather_humble_games(
 
 /// Installed games listed in one data folder's `config.json` whose folder still exists.
 fn gather_installs(data_folder: &Path) -> Vec<LauncherInstall> {
-    let Ok(config_json) = fs::read_to_string(data_folder.join("config.json")) else {
+    let Some(config_json) = super::read_launcher_text(&data_folder.join("config.json"))
+    else {
         return Vec::new();
     };
     let drive = drive_of(data_folder);

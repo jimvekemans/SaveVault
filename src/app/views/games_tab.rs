@@ -7,7 +7,7 @@ use crate::app::{
 use crate::detect::apply_detection;
 use crate::detect::template::{PathContext, tokenize_path};
 use crate::models::{DetectionInfo, DetectionSource, GameEntry, GameId, Provider};
-use crate::providers::slugify_game_name;
+use crate::providers::id_and_slug_for_title;
 use crate::ui::{
     ActionButton, Badge, ButtonState, CollapsiblePanelSpec, FormGrid, JizihubPalette,
     ListVisibility, Noun, SplitLayout, SplitPaneSpec, TrailingActionRow, UiDensity,
@@ -397,8 +397,11 @@ impl SaveVaultApp {
             self.set_error_status("Enter a name and pick the save folder.");
             return;
         }
-        let slug = slugify_game_name(&name);
-        let id = GameId::for_slug(self.add_game_draft.provider, &slug);
+        let (id, slug) = id_and_slug_for_title(
+            &self.config.games,
+            self.add_game_draft.provider,
+            &name,
+        );
         if self.config.games.iter().any(|g| g.id == id) {
             self.set_error_status(format!("'{name}' is already in your list."));
             return;

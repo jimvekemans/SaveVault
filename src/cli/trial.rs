@@ -1,6 +1,7 @@
 //! Temporary trials: `--trial-start`, `--trial-status`, `--trial-end`, plus what `--wrap` and the
 //! sync commands do about a trial.
 
+use super::sync::remote_for_upload;
 use super::{
     CliError, CliResult, Exit, Loaded, Output, arg, find_game_id, load,
     load_for_update, print_json, running_game_ids,
@@ -282,7 +283,7 @@ pub(super) fn run_trial_end(
         )
         .into());
     }
-    let remote = config.remote_mode();
+    let remote = remote_for_upload(&config);
     let end = if keep {
         TrialEnd::Keep
     } else {

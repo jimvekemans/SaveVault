@@ -20,7 +20,9 @@ use crate::context::{
     AppContext, ConfigStore, LiveConfigStore, PreviewConfigStore, ResolvedAppPaths,
 };
 use crate::detect::db::{Refresh, SaveDb, update_database};
-use crate::git_ops::{IndexLockCleanup, clear_stale_index_lock};
+use crate::git_ops::{
+    IndexLockCleanup, UnfinishedStep, clear_stale_index_lock, settle_unfinished_step,
+};
 use crate::git_program::git_program;
 use crate::instance::{JobLock, JobLockError, JobLockSpec};
 use crate::log::{ColorChoice, LogFormat, LogSettings};
@@ -778,6 +780,9 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
     }
     let sign_in_problem = config.missing_sign_in();
     warnings.extend(sign_in_problem.clone());
+    let repo_folder_problem =
+        crate::repo_folder::check_folder(&config.local_repo_path).err();
+    warnings.extend(repo_folder_problem.as_ref().map(ToString::to_string));
 
     if output == Output::Json {
         print_json(&serde_json::json!({
@@ -793,6 +798,7 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
             "data_dir_exists": data_dir_exists,
             "local_repo_path": config.local_repo_path,
             "local_repo_initialized": local_repo_initialized,
+            "local_repo_usable": repo_folder_problem.is_none(),
             "detection_db_games": db_games,
             "cloud_sync_enabled": config.sync_enabled,
             "cloud_sign_in_usable": sign_in_problem.is_none(),
@@ -939,7 +945,7 @@ pub(super) fn load_for_update(ctx: &AppContext) -> Result<(Loaded, AppConfig)> {
 }
 
 fn load_db(ctx: &AppContext) -> Option<SaveDb> {
-    SaveDb::load_from_dir(&ctx.paths().db_dir).ok().flatten()
+    SaveDb::load_cached(&ctx.paths().db_dir)
 }
 
 fn ensure_db(ctx: &AppContext, config: &AppConfig) -> Option<SaveDb> {
@@ -967,13 +973,13 @@ fn find_game_id(config: &AppConfig, needle: &str) -> Result<GameId> {
         return Ok(game.id.clone());
     }
     // Compare on slugs so symbols and capitalisation ("DARK SOULS™ III") do not matter.
-    let wanted = crate::providers::slugify_game_name(needle);
+    let wanted = crate::providers::ascii_game_slug(needle);
     let hits: Vec<&crate::models::GameEntry> = config
         .games
         .iter()
         .filter(|g| {
             g.game_slug.contains(&wanted)
-                || crate::providers::slugify_game_name(&g.name).contains(&wanted)
+                || crate::providers::ascii_game_slug(&g.name).contains(&wanted)
         })
         .collect();
     match hits.as_slice() {
@@ -1009,6 +1015,9 @@ fn job_lock(ctx: &AppContext) -> CliResult<JobLock> {
         interrupt::check()?;
         match JobLock::try_acquire(&spec) {
             Ok(lock) => {
+                // Before anything in the folder is looked at, let alone settled.
+                crate::repo_folder::check_folder(&repository_of(ctx))
+                    .map_err(anyhow::Error::new)?;
                 settle_after_a_crash(ctx, &lock);
                 return Ok(lock);
             }
@@ -1049,6 +1058,15 @@ fn settle_after_a_crash(ctx: &AppContext, job_lock: &JobLock) {
                 "SaveVault: a leftover git lock file could not be removed: {err:#}"
             )
         }
+    }
+    match settle_unfinished_step(&config.local_repo_path, job_lock) {
+        Ok(UnfinishedStep::PutBack) => eprintln!(
+            "SaveVault: an earlier run stopped while it was updating the saved history. The repository folder was put back to the last snapshot; nothing of yours was lost."
+        ),
+        Ok(UnfinishedStep::Nothing) => {}
+        Err(err) => eprintln!(
+            "SaveVault: the repository folder could not be put back to the last snapshot: {err:#}"
+        ),
     }
     crate::trial::sweep_ended_trials(&config);
     if crate::overwrite::interrupted_work_pending(&config) {

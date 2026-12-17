@@ -55,12 +55,12 @@ impl SaveVaultApp {
         ui.add_space(4.0);
 
         if self.commits.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "No snapshots yet. Click \"Back up now\" on the Overview tab.",
-                )
-                .color(pal.text_3),
-            );
+            let note = if self.timeline_is_loading() {
+                "Loading snapshots..."
+            } else {
+                "No snapshots yet. Click \"Back up now\" on the Overview tab."
+            };
+            ui.label(egui::RichText::new(note).color(pal.text_3));
             return;
         }
 

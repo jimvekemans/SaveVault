@@ -12,7 +12,8 @@ use crate::game_version::{
 };
 use crate::models::{AppConfig, GameId, RemoteMode, StoreState};
 use crate::remote_guard::{
-    GitHubApi, RemoteCheck, RepoVisibilityApi, check_remote, public_repository_refusal,
+    GitHubApi, RemoteCheck, RepoVisibilityApi, check_remote, gate_upload,
+    public_repository_refusal,
 };
 use crate::sync_engine::{
     StorePause, SyncOptions, SyncOutcome, games_due_on_startup, pull_cloud_catalog,
@@ -168,6 +169,28 @@ impl CloudPlan {
 /// finds on stderr. A public repository the command line confirms is remembered in `config`.
 fn plan_cloud(config: &mut AppConfig, confirmation: PublicRepoFlag) -> CloudPlan {
     plan_cloud_with(config, confirmation, &GitHubApi::for_config(config))
+}
+
+/// The cloud mode for a command that is not a sync pass but may still upload (a restore,
+/// a rewritten history, a deleted snapshot, an import): what the settings ask for, unless
+/// the GitHub repository is public and the player did not confirm that. Says what it finds
+/// on stderr.
+pub(super) fn remote_for_upload(config: &AppConfig) -> RemoteMode {
+    remote_for_upload_with(config, &GitHubApi::for_config(config))
+}
+
+pub(super) fn remote_for_upload_with(
+    config: &AppConfig,
+    github: &dyn RepoVisibilityApi,
+) -> RemoteMode {
+    let gate = gate_upload(config, config.remote_mode(), github);
+    if let Some(repo) = &gate.refused {
+        eprintln!("SaveVault: {}", public_repository_refusal(repo));
+    }
+    if let Some(warning) = &gate.warning {
+        eprintln!("SaveVault: {warning}");
+    }
+    gate.remote
 }
 
 /// Whether `--allow-public-repo` was given.
@@ -581,6 +604,30 @@ mod tests {
 
         assert_eq!(plan.remote, RemoteMode::PushAndPull);
         assert!(!plan.needs_attention());
+    }
+
+    #[test]
+    fn a_restore_or_a_rewritten_history_does_not_upload_to_a_public_repository_either()
+    {
+        let config = syncing_to_github();
+
+        let mode =
+            remote_for_upload_with(&config, &FakeGitHub(Some(RepoVisibility::Public)));
+
+        assert_eq!(mode, RemoteMode::LocalOnly);
+        let mut confirmed = syncing_to_github();
+        confirmed.public_remote_confirmed = Some("octocat/saves".into());
+        assert_eq!(
+            remote_for_upload_with(&confirmed, &FakeGitHub(None)),
+            RemoteMode::PushAndPull,
+            "a confirmed repository is not asked about again"
+        );
+        let mut off = syncing_to_github();
+        off.sync_enabled = false;
+        assert_eq!(
+            remote_for_upload_with(&off, &FakeGitHub(None)),
+            RemoteMode::LocalOnly
+        );
     }
 
     #[test]

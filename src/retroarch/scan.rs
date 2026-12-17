@@ -1,14 +1,15 @@
 //! RetroArch library scanning (playlists and ROM folders), per-ROM save filtering,
 //! playlist maintenance, and honest save-root detection.
 
-use crate::config::write_private_atomic;
+use crate::context::HostDirs;
 use crate::detect::template::{PathContext, tokenize_path};
 use crate::detect::{DetectedRoot, Detection, measure_root};
+use crate::files::{read_text_if_present, replace_file_keeping_link};
 use crate::models::GameId;
 use crate::models::{
     DetectionInfo, DetectionSource, GameEntry, Provider, RootKind, SyncSelectionMode,
 };
-use crate::providers::slugify_game_name;
+use crate::providers::ascii_game_slug;
 use crate::retroarch::cfg::{
     RetroArchConfig, default_retroarch_config_dir, infer_kbm_from_existing_cfg,
     resolve_core_for_rom_with_root,
@@ -86,6 +87,11 @@ pub fn per_rom_save_includes(rom_stem: &str) -> Vec<String> {
 /// Detects RetroArch primary save and save-state roots for `game` using `retroarch.cfg` paths
 /// and dynamic path templates (`tokenize_path`).
 pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
+    detect_retroarch_roots_on(&HostDirs::from_environment(), game)
+}
+
+/// [`detect_retroarch_roots`] on the PC whose folders are `host`.
+pub fn detect_retroarch_roots_on(host: &HostDirs, game: &GameEntry) -> Detection {
     let Some(meta) = game.retroarch.as_ref() else {
         return Detection::default();
     };
@@ -93,8 +99,13 @@ pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
         .library_root
         .clone()
         .unwrap_or_else(default_retroarch_config_dir);
-    let ra_cfg = RetroArchConfig::load(&ra_root);
-    let ctx = PathContext::for_game(game);
+    let settings = RetroArchConfig::try_load(&ra_root);
+    let settings_unreadable = settings.is_err();
+    let ra_cfg = settings.unwrap_or_else(|err| {
+        tracing::warn!("{err}; RetroArch's default folders are assumed");
+        RetroArchConfig::default()
+    });
+    let ctx = PathContext::for_game_on(host, game);
 
     let rom_stem = meta
         .rom_path
@@ -135,12 +146,23 @@ pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
     Detection {
         info: DetectionInfo {
             source: DetectionSource::Heuristic,
-            confidence: 90,
-            reason: format!(
-                "RetroArch ({}) per-game saves & save states ({}).",
-                meta.core_name,
-                meta.system_name.as_deref().unwrap_or("RetroArch"),
-            ),
+            confidence: if settings_unreadable {
+                UNREADABLE_SETTINGS_CONFIDENCE
+            } else {
+                90
+            },
+            reason: if settings_unreadable {
+                format!(
+                    "RetroArch's settings file could not be read, so these are RetroArch's default folders ({}). Check them before turning protection on.",
+                    meta.core_name,
+                )
+            } else {
+                format!(
+                    "RetroArch ({}) per-game saves & save states ({}).",
+                    meta.core_name,
+                    meta.system_name.as_deref().unwrap_or("RetroArch"),
+                )
+            },
             database_title: None,
         },
         saves: vec![primary, states],
@@ -150,6 +172,10 @@ pub fn detect_retroarch_roots(game: &GameEntry) -> Detection {
         registry_keys: Vec::new(),
     }
 }
+
+/// Confidence of RetroArch's default folders when its settings file exists but could not be
+/// read: below [`crate::detect::AUTO_ENABLE_CONFIDENCE`], so the player confirms them.
+const UNREADABLE_SETTINGS_CONFIDENCE: u8 = 50;
 
 struct DiscoveredRetroGame {
     rom_path: PathBuf,
@@ -210,10 +236,7 @@ fn gather_playlist_games(
         if file_name.contains("history") || file_name.contains("favorites") {
             continue;
         }
-        let Some(playlist) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        else {
+        let Some(playlist) = crate::launchers::read_launcher_json(&path) else {
             continue;
         };
         let playlist_title = path
@@ -336,11 +359,11 @@ fn unique_slug_and_id(
     used_ids: &mut BTreeSet<String>,
 ) -> (String, String) {
     let id_for = |slug: &str| format!("{}:{slug}", Provider::RetroArch.slug());
-    let label_slug = slugify_game_name(&discovered.label);
+    let label_slug = ascii_game_slug(&discovered.label);
     if used_ids.insert(id_for(&label_slug)) {
         return (label_slug.clone(), id_for(&label_slug));
     }
-    let stem_slug = slugify_game_name(
+    let stem_slug = ascii_game_slug(
         discovered
             .rom_path
             .file_stem()
@@ -435,22 +458,7 @@ pub fn ensure_playlist_item(
             format!("Failed to create playlist dir {}", parent.display())
         })?;
     }
-    let mut data: Value = fs::read_to_string(lpl_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| {
-            json!({
-                "version": "1.5",
-                "default_core_path": core_path.display().to_string(),
-                "default_core_name": core_name,
-                "label_display_mode": 0,
-                "right_thumbnail_mode": 0,
-                "left_thumbnail_mode": 0,
-                "thumbnail_match_mode": 0,
-                "sort_mode": 0,
-                "items": []
-            })
-        });
+    let mut data = read_playlist_or_start_one(lpl_path, core_path, core_name)?;
 
     let rom_str = rom_path.display().to_string();
     let db = db_name
@@ -483,9 +491,44 @@ pub fn ensure_playlist_item(
     }
 
     let rendered = format!("{}\n", serde_json::to_string_pretty(&data)?);
-    write_private_atomic(lpl_path, rendered.as_bytes())
+    replace_file_keeping_link(lpl_path, rendered.as_bytes())
         .with_context(|| format!("Failed to write playlist {}", lpl_path.display()))?;
     Ok(())
+}
+
+/// The playlist at `lpl_path`, or a new one when there is none. A playlist that is there but
+/// cannot be read as RetroArch's JSON (its older text format, a compressed one, no
+/// permission) is an error: it is the player's, and a new one would replace it.
+fn read_playlist_or_start_one(
+    lpl_path: &Path,
+    core_path: &Path,
+    core_name: &str,
+) -> Result<Value> {
+    let text = read_text_if_present(lpl_path).with_context(|| {
+        format!(
+            "The playlist {} could not be read, so SaveVault left it as it is",
+            lpl_path.display()
+        )
+    })?;
+    let Some(text) = text else {
+        return Ok(json!({
+            "version": "1.5",
+            "default_core_path": core_path.display().to_string(),
+            "default_core_name": core_name,
+            "label_display_mode": 0,
+            "right_thumbnail_mode": 0,
+            "left_thumbnail_mode": 0,
+            "thumbnail_match_mode": 0,
+            "sort_mode": 0,
+            "items": []
+        }));
+    };
+    serde_json::from_str(&text).with_context(|| {
+        format!(
+            "The playlist {} is not in RetroArch's JSON playlist format (an older or compressed playlist?), so SaveVault left it as it is",
+            lpl_path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -546,6 +589,113 @@ mod tests {
         let meta = nds.retroarch.as_ref().unwrap();
         assert_eq!(meta.playlist_name, None);
         assert_eq!(meta.system_name.as_deref(), Some("Nintendo - Nintendo DS"));
+    }
+
+    fn add_black(lpl: &Path) -> Result<()> {
+        ensure_playlist_item(
+            lpl,
+            Path::new("/roms/ps2/Black.iso"),
+            "Black",
+            Path::new("/cores/lrps2_libretro.so"),
+            "LRPS2",
+            None,
+        )
+    }
+
+    #[test]
+    fn a_new_playlist_is_created_and_an_existing_one_gains_the_game() {
+        let tmp = TempDir::new().unwrap();
+        let lpl = tmp.path().join("playlists/Sony - PlayStation 2.lpl");
+
+        add_black(&lpl).unwrap();
+        add_black(&lpl).unwrap();
+
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(&lpl).unwrap()).unwrap();
+        assert_eq!(doc["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_playlist_in_another_format_is_left_alone_and_reported() {
+        let tmp = TempDir::new().unwrap();
+        let lpl = tmp.path().join("playlists/Sony - PlayStation 2.lpl");
+        fs::create_dir_all(lpl.parent().unwrap()).unwrap();
+        // RetroArch's older text format: six lines per game.
+        let old_format = "/roms/ps2/Gran Turismo.iso\nGran Turismo\n/cores/lrps2_libretro.so\nLRPS2\nDETECT\nSony - PlayStation 2.lpl\n";
+        fs::write(&lpl, old_format).unwrap();
+
+        let err = add_black(&lpl).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("Sony - PlayStation 2.lpl"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(&lpl).unwrap(), old_format);
+    }
+
+    #[test]
+    fn a_playlist_that_cannot_be_read_is_left_alone_and_reported() {
+        let tmp = TempDir::new().unwrap();
+        let lpl = tmp.path().join("playlists/Sony - PlayStation 2.lpl");
+        fs::create_dir_all(lpl.parent().unwrap()).unwrap();
+        let compressed = b"\xff\xfe not text \x00\x01";
+        fs::write(&lpl, compressed).unwrap();
+
+        assert!(add_black(&lpl).is_err());
+
+        assert_eq!(fs::read(&lpl).unwrap(), compressed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_playlist_that_is_a_link_stays_a_link() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("dotfiles/ps2.lpl");
+        let lpl = tmp.path().join("playlists/Sony - PlayStation 2.lpl");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::create_dir_all(lpl.parent().unwrap()).unwrap();
+        fs::write(&real, r#"{"version":"1.5","items":[]}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &lpl).unwrap();
+
+        add_black(&lpl).unwrap();
+
+        assert!(lpl.is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("Black.iso"));
+    }
+
+    #[test]
+    fn a_playlist_cannot_send_a_core_folder_outside_retroarchs_own() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("ra");
+        let rom = tmp.path().join("roms/snes/Chrono Trigger.sfc");
+        touch(&rom);
+        let playlist = serde_json::json!({
+            "items": [{
+                "path": rom,
+                "label": "Chrono Trigger",
+                "core_path": "/cores/snes9x_libretro.so",
+                "core_name": "../../../outside"
+            }]
+        });
+        fs::create_dir_all(ra.join("playlists")).unwrap();
+        fs::write(
+            ra.join("playlists/Super Nintendo.lpl"),
+            playlist.to_string(),
+        )
+        .unwrap();
+
+        let games = scan_retroarch_paths(std::slice::from_ref(&ra));
+
+        assert_eq!(games.len(), 1);
+        let meta = games[0].retroarch.as_ref().unwrap();
+        assert_eq!(meta.core_name, "snes9x");
+        let cfg = crate::retroarch::game_override_cfg_path(&games[0]).unwrap();
+        assert!(cfg.starts_with(ra.join("config")), "{}", cfg.display());
+        assert!(
+            games[0].save_dir.starts_with(&ra),
+            "{}",
+            games[0].save_dir.display()
+        );
     }
 
     #[test]

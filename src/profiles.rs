@@ -226,6 +226,7 @@ pub fn create_profile(
         name: name.to_string(),
         note: note.trim().to_string(),
         created_at: Utc::now(),
+        renamed_at: None,
     });
     let slug = format!("{}/{}", game.provider.slug(), game.game_slug);
     commit(config, &format!("Create profile \"{name}\" for {slug}"))?;
@@ -380,7 +381,8 @@ fn record_switch(
     Ok(())
 }
 
-/// Renames a profile ("" = the main profile).
+/// Renames a profile ("" = the main profile). The new name is kept only when it could be
+/// committed, and carries the time it was set so the other PCs take the newest name.
 pub fn rename_profile(
     config: &mut AppConfig,
     game_id: &GameId,
@@ -391,23 +393,40 @@ pub fn rename_profile(
     if new_name.is_empty() {
         bail!("Give the profile a name.");
     }
+    let before = config.clone();
+    set_profile_name(config, game_id, profile_id, new_name)?;
+    if config.local_repo_path.join(".git").exists()
+        && let Err(err) = commit(config, &format!("Rename profile to \"{new_name}\""))
+    {
+        *config = before;
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn set_profile_name(
+    config: &mut AppConfig,
+    game_id: &GameId,
+    profile_id: &str,
+    name: &str,
+) -> Result<()> {
     let game = config
         .games
         .iter_mut()
         .find(|g| g.id == game_id)
         .with_context(|| format!("Game '{game_id}' not found"))?;
+    let now = Utc::now();
     if profile_id.is_empty() {
-        game.main_profile_name = Some(new_name.to_string());
+        game.main_profile_name = Some(name.to_string());
+        game.main_profile_renamed_at = Some(now);
     } else {
         let p = game
             .profiles
             .iter_mut()
             .find(|p| p.id == profile_id)
             .context("Profile not found.")?;
-        p.name = new_name.to_string();
-    }
-    if config.local_repo_path.join(".git").exists() {
-        commit(config, &format!("Rename profile to \"{new_name}\""))?;
+        p.name = name.to_string();
+        p.renamed_at = Some(now);
     }
     Ok(())
 }
@@ -439,6 +458,15 @@ pub fn delete_profile(
     if let Some(g) = config.games.iter_mut().find(|g| g.id == game_id) {
         g.profiles.retain(|p| p.id != profile_id);
     }
+    // So the other PCs delete it too, instead of handing it back.
+    crate::tombstones::note_removed(
+        &mut config.catalog_tombstones,
+        crate::tombstones::Removed::Profile {
+            game_id: game_id.clone(),
+            profile_id: profile_id.to_string(),
+        },
+        chrono::Utc::now(),
+    );
     if config.local_repo_path.join(".git").exists() {
         let slug = format!("{}/{}", game.provider.slug(), game.game_slug);
         commit(config, &format!("Delete profile \"{name}\" of {slug}"))?;

@@ -27,6 +27,12 @@
 //! The order of a list follows `current`. If the job reordered it (and `current` did not),
 //! the job's order is applied.
 //!
+//! The same rules read the other way round for what the player typed in a window that saves
+//! onto a file a command has saved meanwhile (`apply_as(Owner::User, ..)`): there the edits are
+//! the player's, so typed fields take the edited value (the player is typing now, and a value
+//! that reverted right after it was typed would be worse than losing the command's) and
+//! bookkeeping stays what the file says (a command recorded it).
+//!
 //! Every field of `AppConfig`, `GameEntry`, `GameSyncState` and `GameVersionState` is named in
 //! exactly one list of its `record_fields!` call. A new field does not compile until it has a
 //! rule.
@@ -35,18 +41,22 @@ use crate::models::{
     AppConfig, FinishedTrial, GameEntry, GameId, GameSyncState, GameVersionState,
     ProviderLibraryConfig, SaveProfile, SaveRoot, SaveStateLabel, VersionCheckpoint,
 };
+use crate::tombstones::Tombstone;
 use std::sync::Arc;
 
-/// Who a field belongs to when the job and a newer copy both changed it.
+/// Who a field belongs to when the edits and the copy they are put onto both changed it.
+/// Also who made a set of edits: where the two agree the edited value wins, otherwise the
+/// other copy's does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
-    /// Bookkeeping: the job's value wins.
+    /// Bookkeeping: a job's value wins.
     Job,
-    /// Typed by the player: the newer copy's value wins.
+    /// Typed by the player: the player's value wins.
     User,
 }
 
-type Apply<T> = Arc<dyn Fn(&mut T) + Send + Sync>;
+/// Puts one change onto a `T`; the `Owner` is who made the edits it belongs to.
+type Apply<T> = Arc<dyn Fn(&mut T, Owner) + Send + Sync>;
 type Slot<T, V> = fn(&mut T) -> &mut V;
 
 /// One change, ready to be put onto a `T`.
@@ -119,10 +129,10 @@ impl<T: 'static> Collector<T> {
             .collect();
         self.edits.push(Edit {
             fields,
-            apply: Arc::new(move |target: &mut T| {
+            apply: Arc::new(move |target: &mut T, by: Owner| {
                 let inner_target = slot(target);
                 for edit in &inner {
-                    (edit.apply)(inner_target);
+                    (edit.apply)(inner_target, by);
                 }
             }),
         });
@@ -139,7 +149,9 @@ impl<T: 'static> Collector<T> {
         }
         self.edits.push(Edit {
             fields: list.describe(name),
-            apply: Arc::new(move |target: &mut T| list.apply_to(slot(target))),
+            apply: Arc::new(move |target: &mut T, by: Owner| {
+                list.apply_to(slot(target), by)
+            }),
         });
     }
 }
@@ -157,9 +169,9 @@ where
 {
     Edit {
         fields: vec![name.to_string()],
-        apply: Arc::new(move |target: &mut T| {
+        apply: Arc::new(move |target: &mut T, by: Owner| {
             let current = slot(target);
-            if *current == from || owner == Owner::Job {
+            if *current == from || owner == by {
                 *current = to.clone();
             }
         }),
@@ -169,7 +181,7 @@ where
 /// How to read one kind of list.
 struct ListKind<K, I> {
     key: fn(&I) -> K,
-    /// Who wins when the job and `current` both changed one item, or both added one.
+    /// Who wins when the edits and `current` both changed one item, or both added one.
     owner: Owner,
     /// What changed inside an item that is in both copies.
     inside: ItemChanges<I>,
@@ -289,20 +301,20 @@ where
         fields
     }
 
-    fn apply_to(&self, current: &mut Vec<I>) {
+    fn apply_to(&self, current: &mut Vec<I>, by: Owner) {
         let key = self.key;
         current.retain(|item| !self.removed.contains(&key(item)));
         for (changed_key, edits) in &self.changed {
             if let Some(item) =
                 current.iter_mut().find(|item| key(item) == *changed_key)
             {
-                edits.iter().for_each(|edit| (edit.apply)(item));
+                edits.iter().for_each(|edit| (edit.apply)(item, by));
             }
         }
         for added in &self.added {
             match current.iter().position(|item| key(item) == key(added)) {
                 None => current.push(added.clone()),
-                Some(at) if self.owner == Owner::Job => current[at] = added.clone(),
+                Some(at) if self.owner == by => current[at] = added.clone(),
                 Some(_) => {}
             }
         }
@@ -376,6 +388,7 @@ fn game_edits(base: &GameEntry, edited: &GameEntry) -> Vec<Edit<GameEntry>> {
             name, game_slug, provider, app_id, install_dir, save_dir, enabled,
             sync_selection, sync_rate_override, sync_across_providers, prefix_dir,
             library_root, save_dir_template, exclude_globs, detection, main_profile_name,
+            main_profile_renamed_at,
             mod_sources, backup_on_exit, registry_keys, retroarch,
             primary_steam_account_id, primary_root_enabled, favorite, categories,
             version_tracking, manual_version,
@@ -501,7 +514,7 @@ impl ConfigEdits {
             job: [schema_version, separate_folder_per_provider],
             special: [
                 games, provider_libraries, save_state_labels, version_checkpoints,
-                categories, ignored_game_ids,
+                categories, ignored_game_ids, catalog_tombstones,
             ],
         );
         edits.list(
@@ -578,6 +591,19 @@ impl ConfigEdits {
             |config| &mut config.categories,
         );
         edits.list(
+            "catalog_tombstones",
+            ListEdits::between(
+                ListKind {
+                    key: |tombstone: &Tombstone| tombstone.item.clone(),
+                    owner: Owner::Job,
+                    inside: ItemChanges::Whole,
+                },
+                &base.catalog_tombstones,
+                &edited.catalog_tombstones,
+            ),
+            |config| &mut config.catalog_tombstones,
+        );
+        edits.list(
             "ignored_game_ids",
             ListEdits::between(
                 ListKind {
@@ -593,10 +619,19 @@ impl ConfigEdits {
         Self { edits: edits.edits }
     }
 
-    /// Puts the changes onto `current`, which may have changed in other ways since the base.
+    /// Puts a job's changes onto `current`, which may have changed in other ways since the
+    /// base: bookkeeping the job changed is the job's, what the player typed stays theirs.
     pub fn apply_to(&self, current: &mut AppConfig) {
+        self.apply_as(Owner::Job, current);
+    }
+
+    /// Puts the changes onto `current` as the changes of `author`: where both changed a
+    /// field, the field's owner decides, and the edited value wins when the owner is the
+    /// author. `Owner::User` is a window saving what the player typed onto a file that a
+    /// command may have saved meanwhile.
+    pub fn apply_as(&self, author: Owner, current: &mut AppConfig) {
         for edit in &self.edits {
-            (edit.apply)(current);
+            (edit.apply)(current, author);
         }
     }
 
@@ -945,6 +980,7 @@ mod tests {
             name: "Job".into(),
             note: String::new(),
             created_at: Utc::now(),
+            renamed_at: None,
         });
         let mut current = base.clone();
         current.games[0].profiles.push(SaveProfile {
@@ -952,6 +988,7 @@ mod tests {
             name: "Hand".into(),
             note: String::new(),
             created_at: Utc::now(),
+            renamed_at: None,
         });
         current.games[0].extra_roots.push(SaveRoot {
             id: "cfg".into(),
@@ -966,6 +1003,45 @@ mod tests {
         assert_eq!(profiles, ["made-by-hand", "made-by-job"]);
         assert_eq!(game.trial_history.len(), 1);
         assert_eq!(game.extra_roots.len(), 1);
+    }
+
+    /// The window saves what the player typed onto a file a command saved meanwhile: the
+    /// edits are the player's, so typing wins and the command's bookkeeping stays.
+    #[test]
+    fn typed_edits_win_the_fields_the_player_owns_and_leave_a_commands_bookkeeping() {
+        let base = config_with(&["Alpha"]);
+        let mut typed = base.clone();
+        typed.games[0].save_dir = PathBuf::from("/typed");
+        typed.games[0].last_sync_status = Some("typed".into());
+        typed.games[0].sync_state.mirror_digest = Some("typed".into());
+        typed.categories.push("rpg".into());
+        typed.games.push(GameEntry {
+            save_dir: PathBuf::from("/typed/beta"),
+            ..game("Beta")
+        });
+        let mut file = base.clone();
+        file.games[0].save_dir = PathBuf::from("/command");
+        file.games[0].last_sync_status = Some("command".into());
+        file.games[0].sync_state.mirror_digest = Some("command".into());
+        file.games.push(game("Beta"));
+        file.games.push(game("Gamma"));
+
+        let mut result = file.clone();
+        ConfigEdits::between(&base, &typed).apply_as(Owner::User, &mut result);
+
+        assert_eq!(result.games[0].save_dir, PathBuf::from("/typed"));
+        assert_eq!(result.games[0].last_sync_status.as_deref(), Some("command"));
+        assert_eq!(
+            result.games[0].sync_state.mirror_digest.as_deref(),
+            Some("command")
+        );
+        assert_eq!(ids(&result), ["steam:alpha", "steam:beta", "steam:gamma"]);
+        assert_eq!(
+            result.games[1].save_dir,
+            PathBuf::from("/typed/beta"),
+            "a game both sides added is the player's"
+        );
+        assert_eq!(result.categories, ["rpg"]);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Composition root (`AppContext`), startup path resolution, and `ConfigStore` port.
 
 use crate::config::{
-    ConfigEdits, WindowConfig, default_config, default_config_path, default_data_dir,
-    load_config, load_config_for_window, load_config_read_only, redact_url_credentials,
-    save_config, update_config,
+    ConfigEdits, Owner, SettingsChange, WindowConfig, default_config,
+    default_config_path, default_data_dir, load_config, load_config_for_window,
+    load_config_read_only, redact_url_credentials, save_config, save_settings_change,
+    update_config,
 };
 use crate::files::{FileAccess, write_file_atomically};
 use crate::models::AppConfig;
@@ -19,6 +20,46 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub db_dir: PathBuf,
     pub log_dir: PathBuf,
+}
+
+/// The user's own folders on this PC, read from the system once at startup and passed to
+/// whatever looks for games, so a test can stand in a folder of its own for the real ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDirs {
+    pub home: PathBuf,
+    /// `~/.config`, `%APPDATA%`, `~/Library/Application Support`.
+    pub config: PathBuf,
+    /// `~/.local/share`, `%APPDATA%`, `~/Library/Application Support`.
+    pub data: PathBuf,
+    /// `~/.local/share`, `%LOCALAPPDATA%`, `~/Library/Application Support`.
+    pub data_local: PathBuf,
+    pub documents: PathBuf,
+}
+
+impl HostDirs {
+    /// Asks the system. A folder it cannot name falls back to the usual place under home.
+    pub fn from_environment() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            config: dirs::config_dir().unwrap_or_else(|| home.join(".config")),
+            data: dirs::data_dir().unwrap_or_else(|| home.join(".local/share")),
+            data_local: dirs::data_local_dir()
+                .unwrap_or_else(|| home.join(".local/share")),
+            documents: dirs::document_dir().unwrap_or_else(|| home.join("Documents")),
+            home,
+        }
+    }
+
+    /// The Linux layout beneath `home`, for tests and for running against a copy of a home.
+    pub fn under(home: &Path) -> Self {
+        Self {
+            config: home.join(".config"),
+            data: home.join(".local/share"),
+            data_local: home.join(".local/share"),
+            documents: home.join("Documents"),
+            home: home.to_path_buf(),
+        }
+    }
 }
 
 /// Where a path setting originated.
@@ -120,17 +161,50 @@ pub trait ConfigStore: Send + Sync {
         self.save(path, &current)?;
         Ok(current)
     }
-    /// Saves what `edited` changed since `base`, onto the settings as they are now: what
-    /// anyone saved in the meantime stays (see [`ConfigEdits`] for who wins when both
-    /// changed a field).
+    /// Saves what `change` changed onto the settings as they are now: what anyone saved in
+    /// the meantime stays (see [`ConfigEdits`] for who wins when both changed a field). A
+    /// store on a real file saves the edited copy whole when there is no file.
+    fn save_change(
+        &self,
+        path: &Path,
+        change: &SettingsChange<'_>,
+    ) -> Result<AppConfig> {
+        let edits = ConfigEdits::between(change.base, change.edited);
+        self.update(path, &mut |current| edits.apply_as(change.author, current))
+    }
+    /// A command's edits: where both it and someone else changed a field the player owns,
+    /// the file keeps what is there.
     fn save_edits(
         &self,
         path: &Path,
         base: &AppConfig,
         edited: &AppConfig,
     ) -> Result<AppConfig> {
-        let edits = ConfigEdits::between(base, edited);
-        self.update(path, &mut |current| edits.apply_to(current))
+        self.save_change(
+            path,
+            &SettingsChange {
+                base,
+                edited,
+                author: Owner::Job,
+            },
+        )
+    }
+    /// What the player typed in a window: where both it and a command changed a field the
+    /// player owns, what was typed stays.
+    fn save_typed_edits(
+        &self,
+        path: &Path,
+        base: &AppConfig,
+        edited: &AppConfig,
+    ) -> Result<AppConfig> {
+        self.save_change(
+            path,
+            &SettingsChange {
+                base,
+                edited,
+                author: Owner::User,
+            },
+        )
     }
     fn describe_save(&self, config: &AppConfig) -> String;
     fn preview_artifact(&self) -> Option<&Path> {
@@ -172,6 +246,14 @@ impl ConfigStore for LiveConfigStore {
         change: &mut dyn FnMut(&mut AppConfig),
     ) -> Result<AppConfig> {
         update_config(path, change)
+    }
+
+    fn save_change(
+        &self,
+        path: &Path,
+        change: &SettingsChange<'_>,
+    ) -> Result<AppConfig> {
+        save_settings_change(path, change)
     }
 
     fn describe_save(&self, config: &AppConfig) -> String {
@@ -304,6 +386,7 @@ pub enum ContextError {
 pub struct AppContext {
     resolved: ResolvedAppPaths,
     config_store: Arc<dyn ConfigStore>,
+    host_dirs: HostDirs,
 }
 
 impl AppContext {
@@ -316,7 +399,12 @@ impl AppContext {
         Self {
             resolved: ResolvedAppPaths::resolve_from_env(),
             config_store: Arc::new(LiveConfigStore),
+            host_dirs: HostDirs::from_environment(),
         }
+    }
+
+    pub fn host_dirs(&self) -> &HostDirs {
+        &self.host_dirs
     }
 
     pub fn resolved_paths(&self) -> &ResolvedAppPaths {
@@ -344,6 +432,7 @@ impl AppContext {
 pub struct AppContextBuilder {
     resolved: Option<ResolvedAppPaths>,
     config_store: Option<Arc<dyn ConfigStore>>,
+    host_dirs: Option<HostDirs>,
 }
 
 impl AppContextBuilder {
@@ -357,12 +446,19 @@ impl AppContextBuilder {
         self
     }
 
+    /// The user's folders; the system's own when this is left out.
+    pub fn host_dirs(mut self, host_dirs: HostDirs) -> Self {
+        self.host_dirs = Some(host_dirs);
+        self
+    }
+
     pub fn build(self) -> std::result::Result<AppContext, ContextError> {
         let resolved = self.resolved.ok_or(ContextError::MissingPaths)?;
         let config_store = self.config_store.ok_or(ContextError::MissingConfigStore)?;
         Ok(AppContext {
             resolved,
             config_store,
+            host_dirs: self.host_dirs.unwrap_or_else(HostDirs::from_environment),
         })
     }
 }
@@ -498,55 +594,56 @@ mod tests {
         assert_eq!(saved.games[0].last_sync_status.as_deref(), Some("Synced"));
     }
 
-    /// Proves the gap `save_config` in the app had: storing the whole in-memory copy over
-    /// the file undoes what another process saved in the meantime. The fixed app path uses
-    /// [`ConfigStore::save_edits`] instead.
+    /// A command's first run: there is no settings file, and what it saves is the whole.
     #[test]
-    fn a_whole_config_save_undoes_what_another_writer_saved_in_the_meantime() {
+    fn a_command_saving_before_any_settings_file_exists_writes_what_it_holds() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("config.json");
-        save_config(&path, &default_config()).unwrap();
         let store = LiveConfigStore;
         let base = store.load(&path).unwrap();
-
-        // A command line job finishes and records its bookkeeping.
-        let mut command = base.clone();
-        command.games.push(GameEntry {
+        let mut edited = base.clone();
+        edited.games.push(GameEntry {
             id: GameId::new("steam:alpha"),
             name: "Alpha".into(),
             game_slug: "alpha".into(),
             provider: Provider::Steam,
             save_dir: tmp.path().join("alpha"),
-            last_sync_status: Some("Synced".into()),
             ..Default::default()
         });
-        store.save(&path, &command).unwrap();
 
-        // The window, holding the copy it loaded at startup, saves for some other reason.
-        // This is the old `save_config` behavior, and it undoes the command:
-        let mut window = base.clone();
-        window.sync_enabled = true;
-        store.save(&path, &window).unwrap();
+        let saved = store.save_edits(&path, &base, &edited).unwrap();
 
-        let after_window = store.load(&path).unwrap();
-        assert!(
-            after_window.games.is_empty(),
-            "storing the whole copy loses the command's game: this is the gap"
-        );
+        assert_eq!(saved.games.len(), 1);
+        assert_eq!(store.load(&path).unwrap().games.len(), 1);
+    }
 
-        // Put the command's save back, the way it stands on disk when the fixed
-        // `save_config` runs: the window then merges only its own edits on top.
-        save_config(&path, &command).unwrap();
-        let mut window = base.clone();
-        window.sync_enabled = true;
-        store.save_edits(&path, &base, &window).unwrap();
-        let after = store.load(&path).unwrap();
-        assert!(after.sync_enabled, "the window's edit must land");
-        assert_eq!(
-            after.games[0].last_sync_status.as_deref(),
-            Some("Synced"),
-            "the command's record must stay"
-        );
+    /// A settings file that vanishes while a command works (deleted, or briefly replaced by
+    /// a sync tool) leaves nothing to keep: the command's own copy is the best there is.
+    #[test]
+    fn a_command_whose_settings_file_vanished_meanwhile_saves_its_whole_copy() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut on_disk = default_config();
+        on_disk.games.push(GameEntry {
+            id: GameId::new("steam:alpha"),
+            name: "Alpha".into(),
+            game_slug: "alpha".into(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("alpha"),
+            ..Default::default()
+        });
+        save_config(&path, &on_disk).unwrap();
+        let store = LiveConfigStore;
+        let base = store.load(&path).unwrap();
+        let mut command = base.clone();
+        command.games[0].last_sync_status = Some("Synced".into());
+        std::fs::remove_file(&path).unwrap();
+
+        store.save_edits(&path, &base, &command).unwrap();
+
+        let saved = store.load(&path).unwrap();
+        assert_eq!(saved.games.len(), 1, "the game the command knew stays");
+        assert_eq!(saved.games[0].last_sync_status.as_deref(), Some("Synced"));
     }
 
     #[test]

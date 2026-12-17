@@ -5,8 +5,9 @@
 //! YAML is ~18 MB, so it is converted once into a compact gzip-compressed index that loads
 //! in a fraction of a second, and refreshed with an HTTP conditional request.
 
+use crate::files::{FileAccess, write_file_atomically};
 use crate::net::http_agent;
-use crate::providers::slugify_game_name;
+use crate::providers::ascii_game_slug;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use flate2::Compression;
@@ -15,7 +16,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -189,7 +190,7 @@ struct RawGame {
 
 /// Normalized lookup key for a game title.
 pub fn title_key(name: &str) -> String {
-    let mut slug = slugify_game_name(name);
+    let mut slug = ascii_game_slug(name);
     for junk in ["_tm_", "_r_"] {
         slug = slug.replace(junk, "_");
     }
@@ -458,42 +459,59 @@ impl SaveDb {
         }
     }
 
-    /// Writes the compact index + metadata into `dir`.
+    /// Writes the compact index + metadata into `dir`. Each file is written whole to a
+    /// temporary file of its own and renamed into place, so a second SaveVault or a power cut
+    /// never leaves a half-written index.
     pub fn save_to_dir(&self, dir: &Path) -> Result<()> {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("Failed to create {}", dir.display()))?;
-        let tmp = dir.join(format!("{INDEX_FILE}.tmp"));
-        {
-            let file = File::create(&tmp)
-                .with_context(|| format!("Failed to write {}", tmp.display()))?;
-            let mut enc = GzEncoder::new(BufWriter::new(file), Compression::fast());
-            serde_json::to_writer(&mut enc, &self.games)?;
-            enc.finish()?.flush()?;
-        }
-        fs::rename(&tmp, dir.join(INDEX_FILE))?;
-        fs::write(
-            dir.join(META_FILE),
-            serde_json::to_string_pretty(&self.meta)?,
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &self.games)?;
+        let index = encoder.finish()?;
+        write_file_atomically(&dir.join(INDEX_FILE), &index, FileAccess::KeepExisting)?;
+        write_file_atomically(
+            &dir.join(META_FILE),
+            serde_json::to_string_pretty(&self.meta)?.as_bytes(),
+            FileAccess::KeepExisting,
         )?;
         Ok(())
     }
 
+    /// The cached database, or `None` when there is none or it is damaged. Damage is a
+    /// warning in the log; the next update downloads the database again.
+    pub fn load_cached(dir: &Path) -> Option<Self> {
+        match Self::load_from_dir(dir) {
+            Ok(db) => db,
+            Err(err) => {
+                tracing::warn!(
+                    "{err:#}; the save location database is downloaded again"
+                );
+                None
+            }
+        }
+    }
+
     /// Loads the compact index from `dir`, if one was cached there.
     pub fn load_from_dir(dir: &Path) -> Result<Option<Self>> {
-        let index = dir.join(INDEX_FILE);
-        if !index.is_file() {
+        let Some(games) = read_index_games(dir)? else {
             return Ok(None);
-        }
-        let file = File::open(&index)
-            .with_context(|| format!("Failed to open {}", index.display()))?;
-        let games: Vec<DbGame> =
-            serde_json::from_reader(BufReader::new(GzDecoder::new(file)))
-                .with_context(|| {
-                    format!("Corrupt save location index {}", index.display())
-                })?;
+        };
         let meta = read_meta(dir);
         Ok(Some(Self::from_games(games, meta)))
     }
+}
+
+/// The games of the index cached in `dir`; `None` when none was cached.
+fn read_index_games(dir: &Path) -> Result<Option<Vec<DbGame>>> {
+    let index = dir.join(INDEX_FILE);
+    if !index.is_file() {
+        return Ok(None);
+    }
+    let file = File::open(&index)
+        .with_context(|| format!("Failed to open {}", index.display()))?;
+    let games: Vec<DbGame> = serde_json::from_reader(BufReader::new(GzDecoder::new(
+        file,
+    )))
+    .with_context(|| format!("Corrupt save location index {}", index.display()))?;
+    Ok(Some(games))
 }
 
 fn read_meta(dir: &Path) -> DbMeta {
@@ -529,9 +547,10 @@ pub fn update_database_from(
     refresh: Refresh,
 ) -> Result<UpdateOutcome> {
     let mut meta = read_meta(dir);
-    // An index written by an older build lacks newer fields: fetch it afresh once.
+    // An index written by an older build lacks newer fields: fetch it afresh once. One that
+    // cannot be read is no cache either: "not modified" would keep it for ever.
     let outdated = meta.index_version < INDEX_VERSION;
-    let have_index = dir.join(INDEX_FILE).is_file() && !outdated;
+    let have_index = !outdated && matches!(read_index_games(dir), Ok(Some(_)));
 
     if refresh == Refresh::WhenStale
         && have_index
@@ -552,8 +571,11 @@ pub fn update_database_from(
 
     if resp.status().as_u16() == 304 {
         meta.checked_at = Some(Utc::now());
-        fs::create_dir_all(dir)?;
-        fs::write(dir.join(META_FILE), serde_json::to_string_pretty(&meta)?)?;
+        write_file_atomically(
+            &dir.join(META_FILE),
+            serde_json::to_string_pretty(&meta)?.as_bytes(),
+            FileAccess::KeepExisting,
+        )?;
         return Ok(UpdateOutcome::NotModified);
     }
 
@@ -597,6 +619,7 @@ pub fn import_manifest_file(yaml_path: &Path, dir: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     const SAMPLE: &str = r#"
 "Elden Ring":
@@ -677,6 +700,121 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A one-request web server on this PC: answers `304` to a request that sends
+    /// `If-None-Match`, and `200` with `body` to one that does not. Its thread returns
+    /// whether the request was conditional, or `None` when no request came within 3 seconds.
+    fn serve_manifest_once(
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<Option<bool>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/manifest.yaml", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+            let conditional = request.contains("if-none-match");
+            let reply = if conditional {
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            stream.write_all(reply.as_bytes()).unwrap();
+            Some(conditional)
+        });
+        (url, server)
+    }
+
+    /// A cache folder whose index is damaged but whose notes say it is current.
+    fn cache_with_damaged_index(dir: &Path) {
+        let mut db = SaveDb::from_manifest_yaml(SAMPLE.as_bytes()).unwrap();
+        db.meta.etag = Some("\"v1\"".into());
+        db.meta.checked_at = Some(Utc::now());
+        db.meta.index_version = INDEX_VERSION;
+        db.save_to_dir(dir).unwrap();
+        let index = dir.join(INDEX_FILE);
+        let whole = fs::read(&index).unwrap();
+        fs::write(&index, &whole[..whole.len() / 2]).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_cached_index_is_downloaded_again_when_the_server_says_not_modified() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        cache_with_damaged_index(tmp.path());
+        let (url, server) = serve_manifest_once(SAMPLE);
+
+        let outcome = update_database_from(tmp.path(), &url, Refresh::Now).unwrap();
+
+        assert_eq!(
+            server.join().unwrap(),
+            Some(false),
+            "asked about the damaged copy"
+        );
+        assert_eq!(outcome, UpdateOutcome::Updated { games: 2 });
+        assert!(SaveDb::load_from_dir(tmp.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_damaged_cached_index_is_not_counted_as_recent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        cache_with_damaged_index(tmp.path());
+        let (url, server) = serve_manifest_once(SAMPLE);
+
+        let outcome =
+            update_database_from(tmp.path(), &url, Refresh::WhenStale).unwrap();
+
+        assert_eq!(server.join().unwrap(), Some(false));
+        assert_eq!(outcome, UpdateOutcome::Updated { games: 2 });
+    }
+
+    #[test]
+    fn a_damaged_cached_index_loads_as_no_database_instead_of_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        cache_with_damaged_index(tmp.path());
+
+        assert!(SaveDb::load_from_dir(tmp.path()).is_err());
+        assert!(SaveDb::load_cached(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn saving_the_index_does_not_depend_on_a_fixed_temporary_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = SaveDb::from_manifest_yaml(SAMPLE.as_bytes()).unwrap();
+        // What an older version used as its temporary file, left in the way.
+        fs::create_dir(tmp.path().join(format!("{INDEX_FILE}.tmp"))).unwrap();
+
+        db.save_to_dir(tmp.path()).unwrap();
+        db.save_to_dir(tmp.path()).unwrap();
+
+        assert!(SaveDb::load_from_dir(tmp.path()).unwrap().is_some());
+        let leftovers = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".sgm_tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

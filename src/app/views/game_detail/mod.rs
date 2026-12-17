@@ -7,6 +7,7 @@ mod overview;
 mod profiles;
 mod timeline;
 
+use crate::app::draft_text::Typed;
 use crate::app::trial_ui::TrialBannerView;
 use crate::app::{
     BridgeAction, ConflictChoice, DeleteSnapshotDialog, DetailTab, NewProfileDraft,
@@ -18,8 +19,7 @@ use crate::models::{
     CategoryMembership, CommitInfo, DetectionInfo, DetectionSource, GameEntry, GameId,
     Provider,
 };
-use crate::profiles::rename_profile;
-use crate::sync_engine::{GameHealth, set_save_state_label};
+use crate::sync_engine::GameHealth;
 use crate::ui::{
     ActionButton, Badge, ButtonIcons, ButtonState, FavoriteState, JizihubPalette,
     PillSelection, SegmentedPill, StarButton, VectorIcon, VerticalScroll,
@@ -371,6 +371,42 @@ impl SaveVaultApp {
         }
     }
 
+    /// The player left the save folder field of game `typed.key` with `typed.text` in it.
+    pub(in crate::app) fn apply_typed_save_folder(&mut self, typed: Typed) {
+        let id = GameId::new(typed.key);
+        match crate::app::draft_text::parse_folder_text(&typed.text) {
+            Ok(dir) => {
+                if self
+                    .config
+                    .games
+                    .iter()
+                    .any(|g| g.id == id && g.save_dir != dir)
+                {
+                    self.set_manual_location(&id, dir);
+                }
+            }
+            Err(problem @ crate::app::draft_text::FolderTextProblem::Empty) => {
+                self.set_error_status(problem.to_string());
+            }
+            Err(problem) => self.set_error_status(format!(
+                "The save folder was not changed. {problem}"
+            )),
+        }
+    }
+
+    pub(in crate::app) fn apply_typed_game_excludes(&mut self, typed: Typed) {
+        let list = crate::app::draft_text::exclude_patterns(&typed.text);
+        let id = GameId::new(typed.key);
+        if self
+            .config
+            .games
+            .iter()
+            .any(|g| g.id == id && g.exclude_globs != list)
+        {
+            self.with_game_mut(&id, |g| g.exclude_globs = list);
+        }
+    }
+
     pub(super) fn set_manual_location(&mut self, id: &GameId, dir: PathBuf) {
         self.with_game_mut(id, |g| {
             g.save_dir_template = tokenize_path(&dir, &PathContext::for_game(g));
@@ -650,37 +686,11 @@ impl SaveVaultApp {
     }
 
     fn save_snapshot_label(&mut self, id: &GameId, commit: &str, label: &str) {
-        match set_save_state_label(
-            &mut self.config,
-            id,
-            &crate::git_ops::Revision::new(commit),
-            label,
-        ) {
-            Ok(()) => {
-                self.persist_config();
-                self.editing_label_commit = None;
-                self.commits_loaded_for = None;
-                self.set_status(if label.trim().is_empty() {
-                    "Label cleared."
-                } else {
-                    "Label saved."
-                });
-            }
-            Err(err) => {
-                self.set_error_status(format!("Could not save the label: {err}"));
-            }
-        }
+        self.start_save_label(id.clone(), commit.to_string(), label.to_string());
     }
 
     fn rename_profile_now(&mut self, id: &GameId, pid: &str, name: &str) {
-        match rename_profile(&mut self.config, id, pid, name) {
-            Ok(()) => {
-                self.persist_config();
-                self.renaming_profile = None;
-                self.profile_cache = None;
-            }
-            Err(err) => self.set_error_status(err.to_string()),
-        }
+        self.start_rename_profile(id.clone(), pid.to_string(), name.to_string());
     }
 
     fn delete_safety_backup_now(&mut self, game: &GameEntry, zip: &std::path::Path) {

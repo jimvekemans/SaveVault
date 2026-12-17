@@ -58,6 +58,7 @@ pub fn default_config() -> AppConfig {
         onboarding_done: false,
         custom_remote_url: None,
         ignored_game_ids: Vec::new(),
+        catalog_tombstones: Vec::new(),
         default_kbm_profile: KbmProfile::default(),
         retroarch_binary: default_retroarch_binary(),
         steam_account_labels: BTreeMap::new(),
@@ -823,6 +824,37 @@ pub fn update_config(
     let _lock = lock_config_file(path)?;
     let mut current = load_config(path)?;
     change(&mut current);
+    save_config(path, &current)?;
+    Ok(current)
+}
+
+/// What one writer changed in the settings: its copy as it read them, its copy now, and whose
+/// changes they are (see [`ConfigEdits::apply_as`]).
+#[derive(Clone, Copy)]
+pub struct SettingsChange<'a> {
+    pub base: &'a AppConfig,
+    pub edited: &'a AppConfig,
+    pub author: Owner,
+}
+
+/// Saves what `change` changed onto the settings as they are now, all while no other
+/// SaveVault process writes the file. Returns what was saved.
+///
+/// A file that is not there has nothing to keep: the edited copy is saved whole. Reading a
+/// missing file as defaults and putting the edits on those would leave out everything the
+/// writer holds but did not change, and the writer would then adopt that.
+pub fn save_settings_change(
+    path: &Path,
+    change: &SettingsChange<'_>,
+) -> Result<AppConfig> {
+    let _lock = lock_config_file(path)?;
+    if matches!(path.try_exists(), Ok(false)) {
+        save_config(path, change.edited)?;
+        return Ok(change.edited.clone());
+    }
+    let mut current = load_config(path)?;
+    ConfigEdits::between(change.base, change.edited)
+        .apply_as(change.author, &mut current);
     save_config(path, &current)?;
     Ok(current)
 }

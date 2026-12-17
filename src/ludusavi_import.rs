@@ -214,6 +214,23 @@ fn validate_drive_folder(name: &str) -> Result<()> {
     })
 }
 
+/// Reads a backed-up file, but never more than its mapping says it has, plus one byte to
+/// notice that it has more: a zip entry can unpack to far more than its few kilobytes.
+fn read_at_most(source: impl Read, file: &LatestFile) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source
+        .take(file.size.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > file.size {
+        bail!(
+            "{} is larger in the backup than its mapping says ({} bytes); the backup looks damaged",
+            file.original,
+            file.size
+        );
+    }
+    Ok(bytes)
+}
+
 fn read_backed_up_file(
     game_dir: &Path,
     mapping: &Mapping,
@@ -237,13 +254,14 @@ fn read_backed_up_file(
                 zip_path.display()
             )
         })?;
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        buf
+        read_at_most(&mut entry, file)?
     } else {
         // "." is the simple format's single in-place backup.
         let path = game_dir.join(&file.backup_name).join(&inner);
-        fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?
+        let opened = fs::File::open(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        read_at_most(opened, file)
+            .with_context(|| format!("Failed to read {}", path.display()))?
     };
     if bytes.len() as u64 != file.size {
         bail!(
@@ -676,6 +694,40 @@ backups:
                     .to_vec()
             ))
         );
+    }
+
+    #[test]
+    fn a_zipped_file_larger_than_its_mapping_says_is_not_unpacked_in_full() {
+        use std::io::Write;
+        let tmp = TempDir::new().unwrap();
+        let game_dir = tmp.path().join("BigGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        // A megabyte of zeros is about a kilobyte in a zip: a zip bomb in small.
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut writer =
+            zip::ZipWriter::new(fs::File::create(game_dir.join("backup.zip")).unwrap());
+        writer
+            .start_file("drive-C/Users/alice/Saves/slot1.sav", options)
+            .unwrap();
+        writer.write_all(&vec![0u8; 1 << 20]).unwrap();
+        writer.finish().unwrap();
+        let mapping = Mapping {
+            name: "BigGame".into(),
+            drives: BTreeMap::from([("drive-C".into(), "C:".into())]),
+            backups: Vec::new(),
+        };
+        let file = LatestFile {
+            original: "C:/Users/alice/Saves/slot1.sav".into(),
+            backup_name: "backup.zip".into(),
+            size: 4,
+        };
+
+        let err = read_backed_up_file(&game_dir, &mapping, &file).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains("damaged"), "{message}");
+        assert!(!message.contains("1048576"), "read it all first: {message}");
     }
 
     #[test]

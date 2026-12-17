@@ -5,6 +5,7 @@
 //! Proton prefixes, where Windows paths are matched case-insensitively) and performs the
 //! reverse: turning an absolute path into a template another machine can resolve.
 
+use crate::context::HostDirs;
 use crate::models::{GameEntry, Platform};
 use crate::pattern::{component_matches, has_glob_chars, normalize_pattern};
 use std::fs;
@@ -17,6 +18,9 @@ pub struct PathContext {
     pub home: PathBuf,
     pub xdg_data: PathBuf,
     pub xdg_config: PathBuf,
+    /// `%LOCALAPPDATA%` on Windows.
+    pub data_local: PathBuf,
+    pub documents: PathBuf,
     pub install_dir: Option<PathBuf>,
     pub library_root: Option<PathBuf>,
     /// Folder containing `drive_c`.
@@ -25,14 +29,15 @@ pub struct PathContext {
 }
 
 impl PathContext {
-    /// Context for the current machine without any game specifics.
-    pub fn host_only() -> Self {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    /// Context for this PC's folders without any game specifics.
+    pub fn on(host: &HostDirs) -> Self {
         Self {
             host: Platform::current(),
-            xdg_data: dirs::data_dir().unwrap_or_else(|| home.join(".local/share")),
-            xdg_config: dirs::config_dir().unwrap_or_else(|| home.join(".config")),
-            home,
+            home: host.home.clone(),
+            xdg_data: host.data.clone(),
+            xdg_config: host.config.clone(),
+            data_local: host.data_local.clone(),
+            documents: host.documents.clone(),
             install_dir: None,
             library_root: None,
             prefix_dir: None,
@@ -40,8 +45,14 @@ impl PathContext {
         }
     }
 
+    /// [`Self::for_game_on`] with the folders the system reports now, for callers that have
+    /// no [`HostDirs`] to hand.
     pub fn for_game(game: &GameEntry) -> Self {
-        let mut ctx = Self::host_only();
+        Self::for_game_on(&HostDirs::from_environment(), game)
+    }
+
+    pub fn for_game_on(host: &HostDirs, game: &GameEntry) -> Self {
+        let mut ctx = Self::on(host);
         ctx.install_dir = game.install_dir.clone();
         ctx.library_root = game.library_root.clone();
         ctx.prefix_dir = game.prefix_dir.clone().filter(|p| drive_c_of(p).is_some());
@@ -51,6 +62,17 @@ impl PathContext {
 
     pub fn drive_c(&self) -> Option<PathBuf> {
         self.prefix_dir.as_deref().and_then(drive_c_of)
+    }
+
+    /// True when `path` is inside the game's install folder or its Wine prefix, once every
+    /// link on the way is followed: a link in a game's folder that leads to `~/.ssh` is not
+    /// inside the game.
+    pub fn is_inside_game(&self, path: &Path) -> bool {
+        let real = real_path_of(path);
+        [self.install_dir.as_deref(), self.prefix_dir.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|game_folder| real.starts_with(real_path_of(game_folder)))
     }
 
     /// Windows user profile folders inside the prefix (`drive_c/users/<name>`), the Proton
@@ -156,18 +178,14 @@ impl PathContext {
                 if wine {
                     per_home(&["AppData", "Roaming"])
                 } else {
-                    dirs::data_dir()
-                        .map(|p| vec![(p, CaseMatch::Insensitive)])
-                        .unwrap_or_default()
+                    vec![(self.xdg_data.clone(), CaseMatch::Insensitive)]
                 }
             }
             "<winLocalAppData>" if windows_view => {
                 if wine {
                     per_home(&["AppData", "Local"])
                 } else {
-                    dirs::data_local_dir()
-                        .map(|p| vec![(p, CaseMatch::Insensitive)])
-                        .unwrap_or_default()
+                    vec![(self.data_local.clone(), CaseMatch::Insensitive)]
                 }
             }
             "<winLocalAppDataLow>" if windows_view => {
@@ -177,9 +195,7 @@ impl PathContext {
                 if wine {
                     per_home(&["Documents"])
                 } else {
-                    dirs::document_dir()
-                        .map(|p| vec![(p, CaseMatch::Insensitive)])
-                        .unwrap_or_default()
+                    vec![(self.documents.clone(), CaseMatch::Insensitive)]
                 }
             }
             "<winPublic>" if windows_view => {
@@ -255,6 +271,25 @@ pub fn descend<S: AsRef<str>>(
     (cur, found)
 }
 
+/// `path` with links followed as far as it exists; the part that does not exist yet is kept
+/// as written.
+fn real_path_of(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = fs::canonicalize(existing) {
+            return missing.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// A template resolved to a folder on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPath {
@@ -280,7 +315,53 @@ fn looks_like_file_name(name: &str) -> bool {
     }
 }
 
-/// Resolves a database / SaveVault template for `ctx`.
+/// Placeholders for a folder every program of the user shares. A manifest names something
+/// beneath one of them, never the folder itself.
+const SHARED_PLACEHOLDERS: [&str; 12] = [
+    "<home>",
+    "<nativeHome>",
+    "<xdgData>",
+    "<xdgConfig>",
+    "<winAppData>",
+    "<winLocalAppData>",
+    "<winLocalAppDataLow>",
+    "<winDocuments>",
+    "<winPublic>",
+    "<winProgramData>",
+    "<winDir>",
+    "<root>",
+];
+
+/// A path from a manifest (the save database, or one a game or mod ships) stays beneath its
+/// placeholder: no folder of its own to start from, no `..`, and not a whole shared folder.
+fn is_confined_manifest_path(template: &str) -> bool {
+    let cleaned = template.trim().replace('\\', "/");
+    let mut parts = cleaned.split('/').filter(|p| !p.is_empty());
+    let Some(token) = parts.next() else {
+        return false;
+    };
+    let names_something = parts
+        .clone()
+        .any(|part| !part.chars().all(|c| matches!(c, '*' | '?')));
+    !(SHARED_PLACEHOLDERS.contains(&token) && !names_something)
+}
+
+/// Resolves a path from a manifest for `ctx`. Only placeholder paths resolve: an absolute
+/// path, `..`, or a whole shared folder such as `<home>` resolves to nothing, so a manifest
+/// cannot point SaveVault at `~/.ssh`.
+pub fn resolve_manifest_template(
+    template: &str,
+    ctx: &PathContext,
+    view: PathView,
+) -> Vec<ResolvedPath> {
+    if !is_confined_manifest_path(template) {
+        return Vec::new();
+    }
+    resolve_template(template, ctx, view)
+}
+
+/// Resolves a database / SaveVault template for `ctx`; a path that does not start with a
+/// placeholder, or that holds `..`, resolves to nothing.
 ///
 /// `PathView::Windows` selects the Windows reading of `<home>` and the `<win…>`
 /// placeholders (inside the prefix on Linux / macOS).
@@ -290,21 +371,14 @@ pub fn resolve_template(
     view: PathView,
 ) -> Vec<ResolvedPath> {
     let cleaned = template.trim().replace('\\', "/");
+    if cleaned.split('/').any(|part| part == "..") {
+        return Vec::new();
+    }
     let mut parts = cleaned.split('/').filter(|p| !p.is_empty());
     let Some(token) = parts.next() else {
         return Vec::new();
     };
     if !(token.starts_with('<') && token.ends_with('>')) {
-        // Absolute literal path (only produced by SaveVault itself for unmapped locations).
-        let p = PathBuf::from(&cleaned);
-        if p.is_absolute() {
-            return vec![ResolvedPath {
-                exists: p.is_dir(),
-                root: p,
-                include: None,
-                template: cleaned,
-            }];
-        }
         return Vec::new();
     }
 
@@ -555,13 +629,13 @@ pub fn tokenize_path(path: &Path, ctx: &PathContext) -> Option<String> {
     }
 
     if ctx.host == Platform::Windows {
-        if let Some(c) = dirs::data_dir().and_then(|d| rel_components(&d, path)) {
+        if let Some(c) = rel_components(&ctx.xdg_data, path) {
             return Some(join_template("<winAppData>", &c));
         }
-        if let Some(c) = dirs::data_local_dir().and_then(|d| rel_components(&d, path)) {
+        if let Some(c) = rel_components(&ctx.data_local, path) {
             return Some(join_template("<winLocalAppData>", &c));
         }
-        if let Some(c) = dirs::document_dir().and_then(|d| rel_components(&d, path)) {
+        if let Some(c) = rel_components(&ctx.documents, path) {
             return Some(join_template("<winDocuments>", &c));
         }
         if let Some(c) = rel_components(&ctx.home, path) {
@@ -582,8 +656,14 @@ pub fn tokenize_path(path: &Path, ctx: &PathContext) -> Option<String> {
     None
 }
 
-/// Resolves a SaveVault-produced template to the single most plausible folder.
+/// Resolves a SaveVault-produced template to the single most plausible folder. Unlike a
+/// manifest path, it may be an absolute folder (a location with no placeholder).
 pub fn resolve_own_template(template: &str, ctx: &PathContext) -> Option<PathBuf> {
+    let literal = Path::new(template.trim());
+    let climbs = literal.components().any(|c| c == Component::ParentDir);
+    if literal.is_absolute() && !climbs {
+        return Some(literal.to_path_buf());
+    }
     let native_only =
         template.starts_with("<xdg") || template.starts_with("<nativeHome>");
     let view = if !native_only && ctx.has_windows_view() {
@@ -618,6 +698,8 @@ mod tests {
             home: tmp.join("home"),
             xdg_data: tmp.join("home/.local/share"),
             xdg_config: tmp.join("home/.config"),
+            data_local: tmp.join("home/.local/share"),
+            documents: tmp.join("home/Documents"),
             install_dir: Some(tmp.join("steamapps/common/My Game")),
             library_root: Some(tmp.join("steamroot")),
             prefix_dir: Some(prefix),
@@ -717,6 +799,66 @@ mod tests {
         assert!(hits[0].root.ends_with("Documents/The Witcher 3/gamesaves"));
         assert_eq!(hits[0].include.as_deref(), Some("*.sav"));
         assert_eq!(hits[0].template, "<winDocuments>/The Witcher 3/gamesaves");
+    }
+
+    #[test]
+    fn a_manifest_path_never_leaves_its_placeholder() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ctx_with_prefix(tmp.path());
+        let home = ctx.home.display().to_string();
+        let resolves = |template: &str| {
+            !resolve_manifest_template(template, &ctx, PathView::Native).is_empty()
+        };
+
+        assert!(resolves("<base>/saves"));
+        assert!(resolves("<home>/.local/share/Game"));
+        // An absolute path, `..`, or a whole shared folder is no save location.
+        assert!(!resolves(&format!("{home}/.ssh")));
+        assert!(!resolves("/etc"));
+        assert!(!resolves(r"C:\Users\me\.ssh"));
+        assert!(!resolves("<base>/../../.ssh"));
+        assert!(!resolves("<home>/Game/../../.ssh"));
+        assert!(!resolves("<home>"));
+        assert!(!resolves("<xdgConfig>/*"));
+        assert!(!resolves("<root>"));
+    }
+
+    #[test]
+    fn a_template_saved_by_savevault_may_be_an_absolute_folder_but_never_climbs() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ctx_with_prefix(tmp.path());
+        let folder = tmp.path().join("elsewhere/saves");
+
+        assert_eq!(
+            resolve_own_template(&folder.display().to_string(), &ctx),
+            Some(folder)
+        );
+        assert_eq!(resolve_own_template("<base>/../../x", &ctx), None);
+        assert_eq!(
+            resolve_own_template(&format!("{}/../x", tmp.path().display()), &ctx),
+            None
+        );
+    }
+
+    #[test]
+    fn a_path_is_inside_the_game_only_after_links_are_followed() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = ctx_with_prefix(tmp.path());
+        let install = ctx.install_dir.clone().unwrap();
+        fs::create_dir_all(install.join("saves")).unwrap();
+
+        assert!(ctx.is_inside_game(&install.join("saves")));
+        assert!(ctx.is_inside_game(&install.join("not/made/yet")));
+        assert!(ctx.is_inside_game(&ctx.wine_user_dirs()[0].join("AppData/Roaming/G")));
+        assert!(!ctx.is_inside_game(&tmp.path().join("home/.ssh")));
+        #[cfg(unix)]
+        {
+            let secret = tmp.path().join("home/.ssh");
+            fs::create_dir_all(&secret).unwrap();
+            std::os::unix::fs::symlink(&secret, install.join("linked")).unwrap();
+            assert!(!ctx.is_inside_game(&install.join("linked")));
+            assert!(!ctx.is_inside_game(&install.join("linked/new")));
+        }
     }
 
     #[test]

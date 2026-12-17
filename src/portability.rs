@@ -2,7 +2,8 @@ use crate::chunker::normalize_rel_path;
 use crate::detect::{AUTO_ENABLE_CONFIDENCE, ConfigRoots, scan_installed_games};
 use crate::git_ops::{
     check_out_head, checkout_path_at_commit, clone_without_checkout,
-    init_or_open_local_repo, list_commits_for_path, pull_from_remote_with_url,
+    init_or_open_local_repo, list_commits_for_path, mirror_remote_with_url,
+    pull_from_remote_with_url,
 };
 use crate::models::GameId;
 use crate::models::{
@@ -15,7 +16,7 @@ use crate::overwrite::{
     RunningGames, StoredFile, StoredSource, gather_loose_files,
 };
 use crate::pattern::PathFilter;
-use crate::providers::slugify_game_name;
+use crate::providers::{ascii_game_slug, id_and_slug_for_title};
 use crate::safety::{extract_archive, is_supported_archive};
 use crate::sync_engine::{
     SkipReason, SyncOutcome, read_repo_metadata_manifest, sync_game_with_label,
@@ -210,7 +211,7 @@ fn gather_disk_games(
                 gather_provider_folder_games(&path, provider, catalog);
             } else if manifest.is_none() {
                 // Flat `<game_slug>` layout
-                let slug = slugify_game_name(dir_name);
+                let slug = ascii_game_slug(dir_name);
                 let subpath = dir_name.to_string();
                 catalog.insert_game(Provider::Steam, slug, subpath);
             }
@@ -338,23 +339,41 @@ enum TargetChoice {
 }
 
 /// Save folders found for installed games, kept only where the scan was sure enough to write
-/// into: a restore must not land in a folder that is a guess.
+/// into: a restore must not land in a folder that is a guess. A game is listed under its
+/// slug and, when no other installed game shares it, the slug older versions gave its title
+/// (a repository folder made then is still found).
 fn gather_confident_locations(
     config: &AppConfig,
 ) -> HashMap<(Provider, String), (PathBuf, DetectionInfo)> {
-    scan_installed_games(&config.provider_libraries, None, ConfigRoots::Skip)
-        .into_iter()
-        .filter_map(|(game, _)| {
-            let info = game.detection.clone()?;
-            let sure = info.confidence >= AUTO_ENABLE_CONFIDENCE;
-            (sure && !game.is_placeholder()).then(|| {
-                (
-                    (game.provider, game.game_slug.clone()),
-                    (game.save_dir, info),
-                )
+    let sure: Vec<GameEntry> =
+        scan_installed_games(&config.provider_libraries, None, ConfigRoots::Skip)
+            .into_iter()
+            .map(|(game, _)| game)
+            .filter(|game| {
+                let confident = game
+                    .detection
+                    .as_ref()
+                    .is_some_and(|info| info.confidence >= AUTO_ENABLE_CONFIDENCE);
+                confident && !game.is_placeholder()
             })
-        })
-        .collect()
+            .collect();
+    let older_slug = |game: &GameEntry| (game.provider, ascii_game_slug(&game.name));
+    let mut shared_older_slugs: HashMap<(Provider, String), usize> = HashMap::new();
+    for game in &sure {
+        *shared_older_slugs.entry(older_slug(game)).or_default() += 1;
+    }
+    let mut places = HashMap::new();
+    for game in &sure {
+        let Some(info) = game.detection.clone() else {
+            continue;
+        };
+        let place = (game.save_dir.clone(), info);
+        if shared_older_slugs[&older_slug(game)] == 1 {
+            places.insert(older_slug(game), place.clone());
+        }
+        places.insert((game.provider, game.game_slug.clone()), place);
+    }
+    places
 }
 
 fn choose_target(
@@ -489,6 +508,14 @@ pub fn reinstate_full_structure(
         clone_or_sync_source_into_local(src, &config.local_repo_path, &config.auth)?;
     }
     let inspection = inspect_repository(&config.local_repo_path)?;
+    if let Some(catalog) = read_repo_metadata_manifest(&config.local_repo_path) {
+        // What was deleted stays deleted when this PC writes the catalog next.
+        crate::tombstones::merge(
+            &mut config.catalog_tombstones,
+            &catalog.removed,
+            Utc::now(),
+        );
+    }
     config.separate_folder_per_provider = inspection.separate_folder_per_provider;
     for cat in &inspection.categories {
         config.add_category(cat);
@@ -626,6 +653,10 @@ fn merge_reinstated_catalog(
 }
 
 /// Ensures an accessible external repository (local path or remote URL) is ready to inspect on disk.
+///
+/// Every URL has a cache folder of its own inside `cache_dir`, an exact copy of that remote:
+/// two repositories someone shared are never mixed, and an older state of the same one is not
+/// merged with the new one.
 pub fn prepare_external_repo(
     source_url_or_path: &str,
     cache_dir: &Path,
@@ -639,9 +670,22 @@ pub fn prepare_external_repo(
     if as_path.is_dir() {
         return Ok(as_path.to_path_buf());
     }
-    init_or_open_local_repo(cache_dir, Some(src))?;
-    pull_from_remote_with_url(cache_dir, auth, Some(src))?;
-    Ok(cache_dir.to_path_buf())
+    let folder = cache_dir.join(cache_folder_name(src));
+    init_or_open_local_repo(&folder, Some(src))?;
+    mirror_remote_with_url(&folder, auth, Some(src))?;
+    Ok(folder)
+}
+
+/// A folder name for the cache of one URL: the same URL always gets the same folder, and
+/// no two URLs share one.
+fn cache_folder_name(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(url.as_bytes());
+    let hex: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("url-{hex}")
 }
 
 /// The game a shared save is imported into: the tracked one pointed at the chosen folder, or
@@ -857,8 +901,8 @@ pub fn import_online_save(
         bail!("Game title is required when importing an online save.");
     }
 
-    let slug = slugify_game_name(clean_name);
-    let game_id = GameId::for_slug(req.provider, &slug);
+    let (game_id, slug) =
+        id_and_slug_for_title(&config.games, req.provider, clean_name);
     register_online_game(config, req, &game_id, (clean_name, slug));
 
     // Create a snapshot of any existing local saves before overwriting.

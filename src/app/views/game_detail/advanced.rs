@@ -230,7 +230,7 @@ impl SaveVaultApp {
                     observe_installed_version_with_roots(g, &roots, chrono::Utc::now());
                 }
             });
-            self.commits_loaded_for = None;
+            self.invalidate_timeline();
         }
         if apply_manual {
             let trimmed = self.manual_version_draft.trim().to_string();
@@ -239,7 +239,7 @@ impl SaveVaultApp {
                 g.manual_version = manual_opt;
                 observe_installed_version_with_roots(g, &roots, chrono::Utc::now());
             });
-            self.commits_loaded_for = None;
+            self.invalidate_timeline();
             self.set_status("Updated manual game version.");
         }
     }

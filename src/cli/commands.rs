@@ -303,7 +303,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "--doctor",
         aliases: &[],
-        usage: "Usage: save_game_manager --doctor [--json]\n\nCheck git runtime, config & secrets readability, POSIX 0600 permissions, data directory, local repository, detection database, and that cloud sync has a usable sign-in.\nReturns exit code 0 when healthy, 3 on actionable warnings, or 1 if config fails to load.",
+        usage: "Usage: save_game_manager --doctor [--json]\n\nCheck git runtime, config & secrets readability, POSIX 0600 permissions, data directory, local repository (and that its folder is SaveVault's own, not a git project somebody else made), detection database, and that cloud sync has a usable sign-in.\nReturns exit code 0 when healthy, 3 on actionable warnings, or 1 if config fails to load.",
         flags: &[],
         positionals: Positionals::none(),
         trailing: Trailing::Nothing,

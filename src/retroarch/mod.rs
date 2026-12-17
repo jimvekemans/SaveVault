@@ -23,8 +23,8 @@ pub use registry::{
     sync_kbm_registry_for_config, write_kbm_profiles_registry_at,
 };
 pub use scan::{
-    detect_retroarch_roots, ensure_playlist_item, list_retroarch_save_states,
-    per_rom_save_includes, scan_retroarch_paths,
+    detect_retroarch_roots, detect_retroarch_roots_on, ensure_playlist_item,
+    list_retroarch_save_states, per_rom_save_includes, scan_retroarch_paths,
 };
 
 #[cfg(test)]
@@ -323,6 +323,102 @@ mod tests {
         assert!(!after.contains("input_player1_b ="));
         assert!(!after.contains("reserved_device"));
         assert!(!after.contains("_axis"));
+    }
+
+    #[test]
+    fn a_game_cfg_that_cannot_be_read_is_left_alone_and_reported() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let cfg_file = ra.join("config/ParaLLEl PS2/TestGame.cfg");
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        // A latin-1 byte in a comment: not UTF-8, but the player's own file.
+        let own_settings = b"# caf\xe9 setup\nvideo_driver = \"vulkan\"\n";
+        fs::write(&cfg_file, own_settings).unwrap();
+        let game = kbm_test_game(&ra, KbmProfile::default());
+
+        let err = apply_kbm_profile_to_retroarch(&game).unwrap_err();
+
+        assert!(format!("{err:#}").contains("TestGame.cfg"), "{err:#}");
+        assert_eq!(fs::read(&cfg_file).unwrap(), own_settings);
+    }
+
+    #[test]
+    fn a_game_cfg_that_is_a_folder_is_reported_not_replaced() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let cfg_file = ra.join("config/ParaLLEl PS2/TestGame.cfg");
+        fs::create_dir_all(&cfg_file).unwrap();
+        let game = kbm_test_game(&ra, KbmProfile::default());
+
+        assert!(apply_kbm_profile_to_retroarch(&game).is_err());
+
+        assert!(cfg_file.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_cfg_that_is_a_link_stays_a_link_and_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let dotfiles = tmp.path().join("dotfiles/TestGame.cfg");
+        fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+        fs::write(&dotfiles, "video_driver = \"vulkan\"\n").unwrap();
+        fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg_file = ra.join("config/ParaLLEl PS2/TestGame.cfg");
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, &cfg_file).unwrap();
+        let game = kbm_test_game(&ra, KbmProfile::default());
+
+        apply_kbm_profile_to_retroarch(&game).unwrap();
+
+        assert!(cfg_file.is_symlink());
+        let written = fs::read_to_string(&dotfiles).unwrap();
+        assert!(written.contains("BEGIN SAVEVAULT KBM OVERRIDE"));
+        assert!(written.contains("video_driver = \"vulkan\""));
+        let mode = fs::metadata(&dotfiles).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[test]
+    fn saves_next_to_the_rom_are_used_when_retroarch_is_told_to_keep_them_there() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("ra");
+        fs::create_dir_all(&ra).unwrap();
+        fs::write(
+            ra.join("retroarch.cfg"),
+            "savefiles_in_content_dir = \"true\"\nsavestates_in_content_dir = \"true\"\n",
+        )
+        .unwrap();
+        let rom = tmp.path().join("roms/ps1/Metal Gear.cue");
+
+        let cfg = RetroArchConfig::load(&ra);
+
+        assert_eq!(
+            cfg.saves_dir_for(&ra, "Beetle PSX", &rom),
+            tmp.path().join("roms/ps1")
+        );
+        assert_eq!(
+            cfg.states_dir_for(&ra, "Beetle PSX", &rom),
+            tmp.path().join("roms/ps1")
+        );
+    }
+
+    #[test]
+    fn default_folders_are_a_second_look_when_the_settings_file_cannot_be_read() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let game = kbm_test_game(&ra, KbmProfile::default());
+        let host = crate::context::HostDirs::under(&tmp.path().join("home"));
+
+        fs::create_dir_all(&ra).unwrap();
+        let without_settings = detect_retroarch_roots_on(&host, &game);
+        assert_eq!(without_settings.info.confidence, 90);
+
+        fs::create_dir(ra.join("retroarch.cfg")).unwrap();
+        let unreadable = detect_retroarch_roots_on(&host, &game);
+        assert!(unreadable.info.confidence < crate::detect::AUTO_ENABLE_CONFIDENCE);
+        assert!(unreadable.info.reason.contains("could not be read"));
     }
 
     #[test]
