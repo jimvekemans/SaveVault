@@ -100,7 +100,8 @@ fn documented_invocations() -> Vec<Vec<String>> {
 
 #[test]
 fn the_packaged_files_still_say_what_this_test_assumes() {
-    let desktop = include_str!("../../scripts/build_appimage.sh");
+    // A Windows checkout may turn line endings into CRLF.
+    let desktop = include_str!("../../scripts/build_appimage.sh").replace("\r\n", "\n");
     assert!(desktop.contains("\nExec=save_game_manager\n"));
     let autostart = include_str!("../autostart.rs");
     assert!(autostart.contains("Exec=\\\"{exe_str}\\\" --minimized"));

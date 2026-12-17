@@ -31,4 +31,5 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked
+        # --no-fail-fast: one failing test binary must not hide the failures in the others.
+        run: cargo test --locked --no-fail-fast

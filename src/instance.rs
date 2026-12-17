@@ -262,7 +262,10 @@ mod tests {
 
         let lock = JobLock::try_acquire(&spec).unwrap();
 
-        assert_eq!(spec.lock_file(), tmp.path().join("data").join(JOB));
+        // The lock file is named by the folder's real path (`/private/var` on macOS, `\\?\` on
+        // Windows), so compare against that.
+        let data = std::fs::canonicalize(tmp.path().join("data")).unwrap();
+        assert_eq!(spec.lock_file(), data.join(JOB));
         assert!(spec.lock_file().exists());
         assert!(matches!(
             JobLock::try_acquire(&spec),
