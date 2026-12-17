@@ -498,6 +498,57 @@ mod tests {
         assert_eq!(saved.games[0].last_sync_status.as_deref(), Some("Synced"));
     }
 
+    /// Proves the gap `save_config` in the app had: storing the whole in-memory copy over
+    /// the file undoes what another process saved in the meantime. The fixed app path uses
+    /// [`ConfigStore::save_edits`] instead.
+    #[test]
+    fn a_whole_config_save_undoes_what_another_writer_saved_in_the_meantime() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        save_config(&path, &default_config()).unwrap();
+        let store = LiveConfigStore;
+        let base = store.load(&path).unwrap();
+
+        // A command line job finishes and records its bookkeeping.
+        let mut command = base.clone();
+        command.games.push(GameEntry {
+            id: GameId::new("steam:alpha"),
+            name: "Alpha".into(),
+            game_slug: "alpha".into(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("alpha"),
+            last_sync_status: Some("Synced".into()),
+            ..Default::default()
+        });
+        store.save(&path, &command).unwrap();
+
+        // The window, holding the copy it loaded at startup, saves for some other reason.
+        // This is the old `save_config` behavior, and it undoes the command:
+        let mut window = base.clone();
+        window.sync_enabled = true;
+        store.save(&path, &window).unwrap();
+
+        let after_window = store.load(&path).unwrap();
+        assert!(
+            after_window.games.is_empty(),
+            "storing the whole copy loses the command's game: this is the gap"
+        );
+
+        // Put the command's save back, the way it stands on disk when the fixed
+        // `save_config` runs: the window then merges only its own edits on top.
+        save_config(&path, &command).unwrap();
+        let mut window = base.clone();
+        window.sync_enabled = true;
+        store.save_edits(&path, &base, &window).unwrap();
+        let after = store.load(&path).unwrap();
+        assert!(after.sync_enabled, "the window's edit must land");
+        assert_eq!(
+            after.games[0].last_sync_status.as_deref(),
+            Some("Synced"),
+            "the command's record must stay"
+        );
+    }
+
     #[test]
     fn updates_from_several_writers_at_once_all_land() {
         let tmp = TempDir::new().unwrap();

@@ -729,6 +729,12 @@ pub struct SaveVaultApp {
     ludusavi_games: Vec<(crate::ludusavi_import::LudusaviGame, Option<GameId>)>,
     ludusavi_error: Option<String>,
     config_mtime: Option<SystemTime>,
+    /// The settings as they were when this window last saw them on disk: its own copy at
+    /// startup, or the last reload. `save_config` reports only what changed since this
+    /// onto the file as it is now, so a command line job that saved in the meantime is
+    /// not undone. `None` while the file comes from a newer SaveVault: the window then
+    /// never saves anything.
+    config_base: Option<AppConfig>,
     /// Developer aid: capture the window to a PPM file and exit (see `SAVEVAULT_SCREENSHOT`).
     capture: Option<CaptureRequest>,
 }
@@ -851,11 +857,16 @@ impl SaveVaultApp {
         // LiveConfigStore archives broken settings files instead of overwriting them, and
         // leaves one from a newer SaveVault exactly as it is; ReadOnlyConfigStore inspects
         // without mutating disk.
-        let (config, load_problem, config_locked) =
+        let (config, load_problem, config_locked, config_base) =
             match ctx.config_store().load_for_window(&config_path) {
-                WindowConfig::Ready { config, notice } => (config, notice, None),
+                WindowConfig::Ready { config, notice } => {
+                    // This copy is what the file said, so it is the base for later edits.
+                    (config.clone(), notice, None, Some(config))
+                }
                 WindowConfig::Locked { config, notice } => {
-                    (config, Some(notice.clone()), Some(notice))
+                    // A file from a newer SaveVault: nothing this window holds may be
+                    // merged onto it, so there is no base and `save_config` refuses.
+                    (config, Some(notice.clone()), Some(notice), None)
                 }
             };
         let config_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
@@ -1035,6 +1046,7 @@ impl SaveVaultApp {
             ludusavi_games: Vec::new(),
             ludusavi_error: None,
             config_mtime,
+            config_base,
             capture: capture_request,
         };
         if let Some(capture_opts) = launch.capture.as_ref() {
@@ -1171,6 +1183,10 @@ impl SaveVaultApp {
 
     /// Saves the settings and refreshes what depends on them. A failure is shown in the status
     /// bar and returned, for a caller that must not go on as if they were saved.
+    ///
+    /// Only what this window changed since the settings were last read goes onto the file
+    /// as it is now (`ConfigStore::save_edits`), so a command line job that saved in the
+    /// meantime is not undone by this write.
     fn save_config(&mut self) -> anyhow::Result<()> {
         if let Some(reason) = self.config_locked.clone() {
             // A file from a newer SaveVault is never written over.
@@ -1178,27 +1194,43 @@ impl SaveVaultApp {
             return Err(anyhow::anyhow!(reason));
         }
         let cfg_path = self.ctx.paths().config_path.clone();
-        let saved = self.ctx.config_store().save(&cfg_path, &self.config);
+        let saved = match self.config_base.clone() {
+            Some(base) => {
+                self.ctx
+                    .config_store()
+                    .save_edits(&cfg_path, &base, &self.config)
+            }
+            // A file this window could not read at startup: keep the old whole-copy
+            // behavior rather than guessing at a base.
+            None => self
+                .ctx
+                .config_store()
+                .save(&cfg_path, &self.config)
+                .map(|_| self.config.clone()),
+        };
         match &saved {
             Err(err) => {
                 self.set_error_status(format!("Failed to save settings: {err}"))
             }
-            Ok(()) if !self.ctx.is_read_only() => {
-                self.config_mtime =
-                    fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
-                let _ = crate::retroarch::sync_kbm_registry_for_config(
-                    &cfg_path,
-                    &self.config,
-                );
+            Ok(fresh) => {
+                self.config = fresh.clone();
+                self.config_base = Some(fresh.clone());
+                if !self.ctx.is_read_only() {
+                    self.config_mtime =
+                        fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+                    let _ = crate::retroarch::sync_kbm_registry_for_config(
+                        &cfg_path,
+                        &self.config,
+                    );
+                }
             }
-            Ok(()) => {}
         }
         if let Some(w) = &self.watcher {
             w.update_config(&self.config);
         }
         self.shared_folders = crate::sync_engine::shared_save_folders(&self.config);
         self.refresh_cloud_facts();
-        saved
+        saved.map(|_| ())
     }
 
     fn check_external_config_reload(&mut self) {
@@ -1650,6 +1682,8 @@ impl SaveVaultApp {
             return false;
         };
         self.config = fresh;
+        // What this window holds is what the file says, so it is the base for later edits.
+        self.config_base = Some(self.config.clone());
         self.config_mtime = disk_mtime;
         true
     }
