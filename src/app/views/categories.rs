@@ -2,8 +2,8 @@
 
 use crate::app::{GameFilter, SaveVaultApp};
 use crate::ui::{
-    ActionButton, Badge, ButtonState, JizihubPalette, Noun, TrailingActionRow,
-    VerticalScroll, glass_frame_2, plural,
+    ActionButton, Badge, ButtonState, Dialog, JizihubPalette, Noun, TrailingActionRow,
+    VerticalScroll, glass_frame_2, plural, text_field,
 };
 use eframe::egui;
 
@@ -59,7 +59,7 @@ impl SaveVaultApp {
                 ui,
                 |ui| {
                     let edit_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_category_input)
+                        text_field(&mut self.new_category_input)
                             .hint_text("e.g. RPG, Co-op, Currently Playing")
                             .desired_width(ui.available_width()),
                     );
@@ -117,21 +117,23 @@ impl SaveVaultApp {
                 },
                 |ui| {
                     if is_confirming_delete {
-                        if ui.small_button("Cancel").clicked() {
+                        if ActionButton::ghost("Cancel")
+                            .compact()
+                            .show(ui, pal)
+                            .clicked()
+                        {
                             self.confirm_delete_category = None;
                         }
-                        if ui
-                            .small_button(
-                                egui::RichText::new("Delete?")
-                                    .color(pal.error_fg)
-                                    .strong(),
-                            )
+                        if ActionButton::danger("Delete?")
+                            .compact()
+                            .show(ui, pal)
                             .clicked()
                         {
                             mutation.delete = Some(cat.to_string());
                         }
-                    } else if ui
-                        .small_button(egui::RichText::new("Delete").color(pal.error_fg))
+                    } else if ActionButton::quiet_danger("Delete")
+                        .compact()
+                        .show(ui, pal)
                         .clicked()
                     {
                         if count == 0 {
@@ -141,7 +143,11 @@ impl SaveVaultApp {
                             self.renaming_category = None;
                         }
                     }
-                    if ui.small_button("Rename").clicked() {
+                    if ActionButton::ghost("Rename")
+                        .compact()
+                        .show(ui, pal)
+                        .clicked()
+                    {
                         self.renaming_category =
                             Some((cat.to_string(), cat.to_string()));
                         self.confirm_delete_category = None;
@@ -169,10 +175,8 @@ impl SaveVaultApp {
             .show(
                 ui,
                 |ui| {
-                    let edit_resp = ui.add(
-                        egui::TextEdit::singleline(draft)
-                            .desired_width(ui.available_width()),
-                    );
+                    let edit_resp =
+                        ui.add(text_field(draft).desired_width(ui.available_width()));
                     if edit_resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
@@ -239,29 +243,20 @@ impl SaveVaultApp {
         if !self.manage_categories_open {
             return;
         }
-        let mut open = self.manage_categories_open;
         let mut done_clicked = false;
-        egui::Window::new("Manage categories")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                VerticalScroll::new("manage_categories_scroll")
-                    .max_height(Some(380.0))
-                    .show(ui, |ui| {
-                        self.render_categories_panel(ui, pal);
-                    });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ActionButton::primary("Done").show(ui, pal).clicked() {
-                        done_clicked = true;
-                    }
+        let window = Dialog::new("Manage categories").show(ctx, pal, |ui| {
+            VerticalScroll::new("manage_categories_scroll")
+                .fit_content()
+                .max_height(Some(380.0))
+                .show(ui, |ui| {
+                    self.render_categories_panel(ui, pal);
                 });
-            });
-        if !open || done_clicked {
+            ui.add_space(10.0);
+            if ActionButton::primary("Done").show(ui, pal).clicked() {
+                done_clicked = true;
+            }
+        });
+        if done_clicked || window.is_dismissed() {
             self.manage_categories_open = false;
             self.renaming_category = None;
             self.confirm_delete_category = None;

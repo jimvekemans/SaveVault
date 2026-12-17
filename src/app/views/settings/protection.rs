@@ -3,10 +3,11 @@
 use super::SettingsEffects;
 use crate::app::SaveVaultApp;
 use crate::app::views::field_focus;
+use crate::app::views::sync_rate_text;
 use crate::models::{ConflictPolicy, SyncRate};
 use crate::ui::{
     ActionButton, Badge, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
-    UiDensity, panel_frame, plural,
+    UiDensity, combo_box, panel_frame, plural, text_field,
 };
 use eframe::egui;
 
@@ -36,7 +37,7 @@ impl SaveVaultApp {
     ) {
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("Automatic Protection")
+            CardHeader::new("Automatic protection")
                 .subtitle(
                     "Control when snapshots run, safety zips, and conflict resolution.",
                 )
@@ -68,26 +69,16 @@ impl SaveVaultApp {
                 effects.changed = true;
             }
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.safety_backups,
-                        "Keep a safety zip before replacing files in a save folder",
-                    )
-                    .changed()
-                {
-                    effects.changed = true;
-                }
-                ui.label("keep the last");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.config.safety_backup_keep)
-                            .range(1..=100),
-                    )
-                    .changed()
-                {
-                    effects.changed = true;
-                }
-                ui.label("per game");
+                let keep_zips = ui.checkbox(
+                    &mut self.config.safety_backups,
+                    "Keep a safety zip before replacing files in a save folder",
+                );
+                let count = egui::DragValue::new(&mut self.config.safety_backup_keep)
+                    .range(1..=100)
+                    .prefix("last ")
+                    .suffix(" per game");
+                let kept = ui.add_enabled(self.config.safety_backups, count);
+                effects.changed |= keep_zips.changed() || kept.changed();
             });
         });
     }
@@ -99,7 +90,7 @@ impl SaveVaultApp {
     ) {
         if ui
             .add(
-                egui::TextEdit::singleline(&mut self.config.machine_name)
+                text_field(&mut self.config.machine_name)
                     .desired_width(ui.available_width().min(320.0)),
             )
             .on_hover_text(
@@ -117,15 +108,15 @@ impl SaveVaultApp {
         effects: &mut SettingsEffects,
     ) {
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("global_sync_rate_combo")
-                .selected_text(self.config.global_sync_rate.display_label())
+            combo_box("global_sync_rate_combo")
+                .selected_text(sync_rate_text(self.config.global_sync_rate))
                 .show_ui(ui, |ui| {
                     for (rate, label) in [
-                        (SyncRate::OnStartup, "When SaveVault starts"),
-                        (SyncRate::Manual, "Only when I click"),
+                        (SyncRate::OnStartup, sync_rate_text(SyncRate::OnStartup)),
+                        (SyncRate::Manual, sync_rate_text(SyncRate::Manual)),
                         (
                             SyncRate::EveryMinutes(self.custom_minutes_buffer),
-                            "Every N Minutes",
+                            "Every few minutes".to_string(),
                         ),
                     ] {
                         if ui
@@ -158,7 +149,7 @@ impl SaveVaultApp {
         effects: &mut SettingsEffects,
     ) {
         ui.vertical(|ui| {
-            egui::ComboBox::from_id_salt("conflict_policy")
+            combo_box("conflict_policy")
                 .selected_text(self.config.conflict_policy.display_name())
                 .show_ui(ui, |ui| {
                     for p in [
@@ -201,7 +192,7 @@ impl SaveVaultApp {
 
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("Finding Games & Saves").show(ui, pal);
+            CardHeader::new("Finding games & saves").show(ui, pal);
 
             if ui
                 .checkbox(
@@ -235,7 +226,7 @@ impl SaveVaultApp {
                 match db_ref {
                     Some(db) => {
                         Badge::accent(&format!(
-                            "{} KNOWN",
+                            "{} known",
                             plural(db.len(), Noun::GAME)
                         ))
                         .show(ui, pal);
@@ -250,7 +241,7 @@ impl SaveVaultApp {
                         }
                     }
                     None => {
-                        Badge::subtle("DATABASE NOT LOADED").show(ui, pal);
+                        Badge::subtle("Database not loaded").show(ui, pal);
                         ui.small(
                             egui::RichText::new(
                                 "Steam Cloud folders, smart scan, and learn-while-playing still work.",
@@ -267,7 +258,7 @@ impl SaveVaultApp {
                 }
             });
             ui.add_space(8.0);
-            ui.label("Never back up, for any game (one pattern per line):");
+            ui.label("Never back up, for any game (one pattern per line)");
             let current = self.config.global_exclude_globs.join("\n");
             let text = self.global_excludes_draft.text_mut("global", &current);
             let resp = ui.add(
@@ -297,7 +288,7 @@ impl SaveVaultApp {
         let is_busy = self.busy;
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("History Size & Compaction")
+            CardHeader::new("History size & compaction")
                 .subtitle(
                     "Snapshots are kept forever unless you compact. Compacting folds unlabelled snapshots older than the chosen age into a single starting point while keeping labelled snapshots and saving a backup of the old history first.",
                 )

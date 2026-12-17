@@ -293,7 +293,7 @@ impl SaveVaultApp {
                         launch_retroarch = true;
                     }
                     if meta.kbm_enabled && !compact {
-                        Badge::accent("KBM ON").show(ui, pal);
+                        Badge::accent("KBM on").show(ui, pal);
                     }
                 }
             },
@@ -330,7 +330,7 @@ impl SaveVaultApp {
                     tabs.push((
                         DetailTab::Controls,
                         if kbm_on {
-                            "Controls (On)".to_string()
+                            "Controls (on)".to_string()
                         } else {
                             "Controls".to_string()
                         },

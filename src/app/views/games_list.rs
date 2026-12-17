@@ -7,7 +7,7 @@ use crate::sync_engine::{GameHealth, GameStorageStats, human_bytes};
 use crate::ui::{
     ActionButton, ButtonState, ButtonTone, FavoriteState, JizihubPalette, MenuButton,
     Noun, PillSelection, SegmentedPill, SizePill, SizeSeverity, StarButton,
-    TrailingActionRow, VectorIcon, VerticalScroll, glass_frame_2, plural,
+    TrailingActionRow, VectorIcon, VerticalScroll, glass_frame_2, plural, text_field,
 };
 use eframe::egui;
 use std::collections::BTreeSet;
@@ -52,7 +52,7 @@ impl SaveVaultApp {
     ) {
         self.render_game_list_header(ui, pal);
         ui.add(
-            egui::TextEdit::singleline(&mut self.search)
+            text_field(&mut self.search)
                 .hint_text("Search games or categories...")
                 .desired_width(ui.available_width()),
         );
@@ -362,7 +362,7 @@ impl SaveVaultApp {
             .show(ui, pal, |ui| {
                 ui.set_min_width(180.0);
                 if stores.len() > 1 || paused_count > 0 {
-                    ui.small(egui::RichText::new("By Store").color(pal.text_3));
+                    ui.small(egui::RichText::new("By store").color(pal.text_3));
                     for p in stores {
                         let count = self
                             .config
@@ -394,7 +394,7 @@ impl SaveVaultApp {
                     }
                     ui.separator();
                 }
-                ui.small(egui::RichText::new("By Category").color(pal.text_3));
+                ui.small(egui::RichText::new("By category").color(pal.text_3));
                 for cat in all_categories {
                     let count = self
                         .config
@@ -450,7 +450,7 @@ impl SaveVaultApp {
                     ui,
                     |ui| {
                         let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.new_category_input)
+                            text_field(&mut self.new_category_input)
                                 .hint_text("New category...")
                                 .desired_width(ui.available_width()),
                         );
@@ -556,48 +556,30 @@ fn render_game_row_title_line(
     large_threshold_bytes: u64,
 ) -> Option<egui::Rect> {
     let mut star_rect = None;
-    if let Some(bytes) = row.live_bytes {
-        let severity = SizeSeverity::from(bytes >= large_threshold_bytes);
-        egui::Sides::new().shrink_left().show(
-            ui,
-            |ui| {
-                let (rect, _) = ui
-                    .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                star_rect = Some(rect);
-                status_dot(ui, color);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&row.name).strong().color(pal.text_1),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-            },
-            |ui| {
-                SizePill::new(bytes, severity)
-                    .show(ui, pal)
-                    .on_hover_text(format!(
-                        "Current live saves: {} ({})",
-                        human_bytes(bytes),
-                        plural(row.live_files, Noun::FILE)
-                    ));
-            },
-        );
-    } else {
-        ui.horizontal(|ui| {
+    egui::Sides::new().shrink_left().height(20.0).show(
+        ui,
+        |ui| {
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
             star_rect = Some(rect);
             status_dot(ui, color);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&row.name).strong().color(pal.text_1),
-                )
-                .truncate()
-                .selectable(false),
-            );
-        });
-    }
+            let name = egui::RichText::new(&row.name).strong().color(pal.text_1);
+            ui.add(egui::Label::new(name).truncate().selectable(false));
+        },
+        |ui| {
+            let Some(bytes) = row.live_bytes else {
+                return;
+            };
+            let severity = SizeSeverity::from(bytes >= large_threshold_bytes);
+            SizePill::new(bytes, severity)
+                .show(ui, pal)
+                .on_hover_text(format!(
+                    "Current live saves: {} ({})",
+                    human_bytes(bytes),
+                    plural(row.live_files, Noun::FILE)
+                ));
+        },
+    );
     star_rect
 }
 

@@ -11,7 +11,7 @@ use crate::models::{AppConfig, AuthMethod, RemoteMode, Secret};
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, ButtonState, CardHeader, Disclosure,
     DisclosureState, FormGrid, JizihubPalette, TrailingActionRow, UiDensity,
-    card_title, panel_frame,
+    card_title, panel_frame, text_field,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -262,6 +262,11 @@ struct SignInActions {
     pull_remote_clicked: bool,
 }
 
+/// The form every sign-in field sits in, lined up with the repository form above it.
+fn sign_in_form(id_salt: &str) -> FormGrid<'_> {
+    FormGrid::new(id_salt).label_width(165.0).max_width(740.0)
+}
+
 /// What the sign-in card draws and fills in.
 struct SignInCard<'a> {
     density: UiDensity,
@@ -330,6 +335,8 @@ impl SaveVaultApp {
         );
         self.settle_cloud_draft(ui, draft, actions.starts_a_job(), &mut effects);
         self.apply_cloud_sign_in_actions(actions);
+        ui.add_space(density.section_gap);
+        self.render_cloud_storage_card(ui, pal, density, &mut effects.changed);
         effects
     }
 
@@ -394,19 +401,19 @@ impl SaveVaultApp {
         let active_repo = connected_cloud_repo_target(&self.config);
         let cloud_card_resp = cloud_frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let mut header = CardHeader::new("Cloud Copy & Repository").subtitle(
+            let mut header = CardHeader::new("Cloud copy & repository").subtitle(
                 "Snapshots are always saved locally on this PC. Connect GitHub (or any git remote) to sync across computers.",
             );
             match banner {
                 CloudBannerState::NeedsCredentials => {
-                    header = header.badge("SIGN-IN NEEDED", BadgeStyle::Accent);
+                    header = header.badge("Sign-in needed", BadgeStyle::Accent);
                 }
                 CloudBannerState::ReadyToConnect => {
-                    header = header.badge("READY TO CONNECT", BadgeStyle::Accent);
+                    header = header.badge("Ready to connect", BadgeStyle::Accent);
                 }
                 CloudBannerState::Hidden => {
                     if active_repo.is_some() {
-                        header = header.badge("CONNECTED", BadgeStyle::Accent);
+                        header = header.badge("Connected", BadgeStyle::Accent);
                     }
                 }
             }
@@ -495,7 +502,7 @@ impl SaveVaultApp {
             .max_width(740.0)
             .show(ui, pal, |rows| {
                 if let Some(target) = active_repo {
-                    rows.row("Connected repository", |ui| {
+                    rows.value_row("Connected repository", |ui| {
                         render_connected_repo_row(ui, pal, target);
                     });
                 }
@@ -503,7 +510,7 @@ impl SaveVaultApp {
                 rows.row("GitHub private repository", |ui| {
                     ui.vertical(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut fields.repo_name)
+                            text_field(&mut fields.repo_name)
                                 .desired_width(ui.available_width().min(320.0)),
                         );
                         ExternalLink {
@@ -517,7 +524,7 @@ impl SaveVaultApp {
                 rows.row("Local repository path", |ui| {
                     ui.vertical(|ui| {
                         TrailingActionRow::new("settings_local_repo_path")
-                            .stack_below(380.0)
+                            .stack_below(320.0)
                             .show(
                                 ui,
                                 |ui| {
@@ -525,7 +532,7 @@ impl SaveVaultApp {
                                         fields.local_repo_path.display().to_string();
                                     if ui
                                         .add(
-                                            egui::TextEdit::singleline(&mut repo_str)
+                                            text_field(&mut repo_str)
                                                 .desired_width(ui.available_width()),
                                         )
                                         .changed()
@@ -553,7 +560,7 @@ impl SaveVaultApp {
 
                 rows.row("Custom remote URL", |ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut fields.custom_remote_url)
+                        text_field(&mut fields.custom_remote_url)
                             .hint_text(
                                 "Optional instead of GitHub, e.g. /mnt/nas/saves.git",
                             )
@@ -584,9 +591,9 @@ impl SaveVaultApp {
 
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("GitHub Sign-In")
+            CardHeader::new("GitHub sign-in")
                 .subtitle(
-                    "Choose SSH keys or a Personal Access Token to push and pull cloud snapshots.",
+                    "Choose SSH keys or a personal access token to push and pull cloud snapshots.",
                 )
                 .show(ui, pal);
 
@@ -727,13 +734,13 @@ fn render_auth_method_selector(
         ui.radio_value(
             &mut choice,
             AuthKindChoice::ExistingSshKey,
-            "Use Existing SSH Key",
+            "Use existing SSH key",
         );
-        ui.radio_value(&mut choice, AuthKindChoice::NewSshKey, "Create New SSH Key");
+        ui.radio_value(&mut choice, AuthKindChoice::NewSshKey, "Create new SSH key");
         ui.radio_value(
             &mut choice,
             AuthKindChoice::PersonalAccessToken,
-            "Personal Access Token (PAT)",
+            "Personal access token (PAT)",
         );
     });
 
@@ -923,37 +930,39 @@ fn render_existing_ssh_fields(
                 }
             });
         }
-        ui.add_space(4.0);
-        ui.label("SSH Private Key:");
-        TrailingActionRow::new("existing_ssh_key_path")
-            .stack_below(380.0)
-            .show(
-                ui,
-                |ui| {
-                    let mut p = fields.private_key_path.display().to_string();
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut p)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        *fields.private_key_path = PathBuf::from(p);
-                        *fields.public_key_path =
-                            Some(public_key_path_for(fields.private_key_path));
-                        fields.effects.changed = true;
-                        fields.effects.refresh_ssh = true;
-                    }
-                },
-                |ui| {
-                    if key_missing {
-                        Badge::accent("MISSING KEY").show(ui, pal);
-                    }
-                    if ui.button("Browse...").clicked() {
-                        browse_key = true;
-                    }
-                },
-            );
+        sign_in_form("existing_ssh_key_form").show(ui, pal, |rows| {
+            rows.row("SSH private key", |ui| {
+                TrailingActionRow::new("existing_ssh_key_path")
+                    .stack_below(320.0)
+                    .show(
+                        ui,
+                        |ui| {
+                            let mut p = fields.private_key_path.display().to_string();
+                            if ui
+                                .add(
+                                    text_field(&mut p)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
+                                *fields.private_key_path = PathBuf::from(p);
+                                *fields.public_key_path =
+                                    Some(public_key_path_for(fields.private_key_path));
+                                fields.effects.changed = true;
+                                fields.effects.refresh_ssh = true;
+                            }
+                        },
+                        |ui| {
+                            if key_missing {
+                                Badge::accent("Missing key").show(ui, pal);
+                            }
+                            if ui.button("Browse...").clicked() {
+                                browse_key = true;
+                            }
+                        },
+                    );
+            })
+        });
     });
     if browse_key && let Some(file) = rfd::FileDialog::new().pick_file() {
         *fields.private_key_path = file;
@@ -969,7 +978,7 @@ fn render_existing_ssh_fields(
     ui.add_space(6.0);
     Disclosure::new(
         "cloud_optional_pat_disclosure",
-        "Optional: Personal Access Token for automatic private repository creation",
+        "Optional: personal access token, to create the private repository for you",
     )
     .default_state(DisclosureState::Collapsed)
     .show(ui, pal, |ui| {
@@ -984,11 +993,10 @@ fn render_existing_ssh_fields(
             .as_ref()
             .map(|pat| pat.expose().to_string())
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Optional PAT:");
+        sign_in_form("optional_pat_form").show(ui, pal, |rows| rows.row("Token", |ui| {
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut pat_buf)
+                    text_field(&mut pat_buf)
                         .password(true)
                         .desired_width(ui.available_width().min(360.0)),
                 )
@@ -1001,7 +1009,7 @@ fn render_existing_ssh_fields(
                 };
                 fields.effects.changed = true;
             }
-        });
+        }));
     });
 }
 
@@ -1046,74 +1054,74 @@ fn render_new_ssh_fields(
     let mut choose_key_loc = false;
     highlight.frame(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label("New Private Key Path:");
-        TrailingActionRow::new("new_ssh_key_path")
-            .stack_below(380.0)
-            .show(
-                ui,
-                |ui| {
-                    let mut p = fields.private_key_path.display().to_string();
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut p)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        *fields.private_key_path = PathBuf::from(p);
-                        *fields.public_key_path =
-                            public_key_path_for(fields.private_key_path);
-                        fields.effects.changed = true;
-                        fields.effects.refresh_ssh = true;
-                    }
-                },
-                |ui| {
-                    if ui.button("Choose Location...").clicked() {
-                        choose_key_loc = true;
-                    }
-                },
-            );
+        sign_in_form("new_ssh_key_form").show(ui, pal, |rows| {
+            rows.row("New key file", |ui| {
+                TrailingActionRow::new("new_ssh_key_path")
+                    .stack_below(320.0)
+                    .show(
+                        ui,
+                        |ui| {
+                            let mut p = fields.private_key_path.display().to_string();
+                            if ui
+                                .add(
+                                    text_field(&mut p)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
+                                *fields.private_key_path = PathBuf::from(p);
+                                *fields.public_key_path =
+                                    public_key_path_for(fields.private_key_path);
+                                fields.effects.changed = true;
+                                fields.effects.refresh_ssh = true;
+                            }
+                        },
+                        |ui| {
+                            if ui.button("Choose location...").clicked() {
+                                choose_key_loc = true;
+                            }
+                        },
+                    );
+            })
+        });
 
         ui.add_space(4.0);
-        FormGrid::new("new_ssh_extras_grid")
-            .label_width(175.0)
-            .max_width(700.0)
-            .show(ui, pal, |rows| {
-                rows.row("Passphrase (optional)", |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(fields.passphrase.expose_mut())
-                                .password(true)
-                                .desired_width(ui.available_width().min(320.0)),
-                        )
-                        .changed()
-                    {
-                        fields.effects.changed = true;
-                    }
-                });
-                rows.row("Optional PAT (upload key)", |ui| {
-                    let mut pat_buf = fields
-                        .pat_for_api
-                        .as_ref()
-                        .map(|pat| pat.expose().to_string())
-                        .unwrap_or_default();
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut pat_buf)
-                                .password(true)
-                                .desired_width(ui.available_width().min(320.0)),
-                        )
-                        .changed()
-                    {
-                        *fields.pat_for_api = if pat_buf.is_empty() {
-                            None
-                        } else {
-                            Some(Secret::new(pat_buf))
-                        };
-                        fields.effects.changed = true;
-                    }
-                });
+        sign_in_form("new_ssh_extras_grid").show(ui, pal, |rows| {
+            rows.row("Passphrase (optional)", |ui| {
+                if ui
+                    .add(
+                        text_field(fields.passphrase.expose_mut())
+                            .password(true)
+                            .desired_width(ui.available_width().min(320.0)),
+                    )
+                    .changed()
+                {
+                    fields.effects.changed = true;
+                }
             });
+            rows.row("Token (optional)", |ui| {
+                let mut pat_buf = fields
+                    .pat_for_api
+                    .as_ref()
+                    .map(|pat| pat.expose().to_string())
+                    .unwrap_or_default();
+                if ui
+                    .add(
+                        text_field(&mut pat_buf)
+                            .password(true)
+                            .desired_width(ui.available_width().min(320.0)),
+                    )
+                    .changed()
+                {
+                    *fields.pat_for_api = if pat_buf.is_empty() {
+                        None
+                    } else {
+                        Some(Secret::new(pat_buf))
+                    };
+                    fields.effects.changed = true;
+                }
+            });
+        });
 
         let priv_clone = fields.private_key_path.clone();
         let pass_clone = fields.passphrase.clone();
@@ -1121,7 +1129,7 @@ fn render_new_ssh_fields(
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ActionButton::secondary("Generate New SSH Keypair")
+            if ActionButton::secondary("Generate new SSH key pair")
                 .show(ui, pal)
                 .clicked()
             {
@@ -1137,16 +1145,16 @@ fn render_new_ssh_fields(
                 }
             }
             if *fields.key_generated || priv_clone.is_file() {
-                Badge::accent("Key Ready").show(ui, pal);
+                Badge::accent("Key ready").show(ui, pal);
             } else if new_key_missing {
-                Badge::accent("KEY NEEDED").show(ui, pal);
+                Badge::accent("Key needed").show(ui, pal);
             }
             if let Some(tok) = pat_clone.as_ref().filter(|pat| !pat.is_blank())
                 && !fields.pub_preview.is_empty()
                 && ui
                     .add_enabled(
                         fields.busy_state.is_enabled(),
-                        egui::Button::new("Upload Key to GitHub (via PAT)"),
+                        egui::Button::new("Upload key to GitHub (via PAT)"),
                     )
                     .clicked()
             {
@@ -1185,12 +1193,12 @@ struct PatFields<'a> {
 fn render_pat_fields(ui: &mut egui::Ui, pal: &JizihubPalette, fields: PatFields<'_>) {
     ui.small(
         egui::RichText::new(
-            "Connects over HTTPS using your Personal Access Token (https://github.com/<user>/<repo>.git). No SSH keys are required.",
+            "Connects over HTTPS using your personal access token (https://github.com/<user>/<repo>.git). No SSH keys are required.",
         )
         .color(pal.text_3),
     );
     ExternalLink {
-        label: "Generate a Personal Access Token on GitHub (repo scope)",
+        label: "Generate a personal access token on GitHub (repo scope)",
         url: "https://github.com/settings/tokens/new",
     }
     .show(ui, pal);
@@ -1207,37 +1215,40 @@ fn render_pat_fields(ui: &mut egui::Ui, pal: &JizihubPalette, fields: PatFields<
         SignInFieldHighlight::from_section(fields.highlight_section, pat_missing);
     highlight.frame(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label("Personal Access Token (PAT):");
         let mut verify_clicked = false;
-        TrailingActionRow::new("pat_token_input_row")
-            .stack_below(430.0)
-            .show(
-                ui,
-                |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(fields.token.expose_mut())
-                                .password(true)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        fields.effects.changed = true;
-                    }
-                },
-                |ui| {
-                    if pat_missing {
-                        Badge::accent("REQUIRED").show(ui, pal);
-                    }
-                    if ActionButton::secondary("Verify Token & Fetch Username")
-                        .state(fields.busy_state)
-                        .show(ui, pal)
-                        .clicked()
-                    {
-                        verify_clicked = true;
-                    }
-                },
-            );
+        sign_in_form("pat_token_form").show(ui, pal, |rows| {
+            rows.row("Personal access token", |ui| {
+                TrailingActionRow::new("pat_token_input_row")
+                    .stack_below(340.0)
+                    .show(
+                        ui,
+                        |ui| {
+                            if ui
+                                .add(
+                                    text_field(fields.token.expose_mut())
+                                        .password(true)
+                                        .desired_width(ui.available_width()),
+                                )
+                                .changed()
+                            {
+                                fields.effects.changed = true;
+                            }
+                        },
+                        |ui| {
+                            if pat_missing {
+                                Badge::accent("Required").show(ui, pal);
+                            }
+                            if ActionButton::secondary("Verify token")
+                                .state(fields.busy_state)
+                                .show(ui, pal)
+                                .clicked()
+                            {
+                                verify_clicked = true;
+                            }
+                        },
+                    );
+            })
+        });
         if verify_clicked {
             fields.actions.verify_token_request = Some(fields.token.clone());
         }
@@ -1261,30 +1272,32 @@ impl GithubUsernameRow<'_> {
         );
         highlight.frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            TrailingActionRow::new("github_username_row")
-                .stack_below(360.0)
-                .show(
-                    ui,
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("GitHub Username:");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(self.github_username)
-                                        .desired_width(ui.available_width().min(300.0)),
-                                )
-                                .changed()
-                            {
-                                *self.changed = true;
-                            }
-                        });
-                    },
-                    |ui| {
-                        if username_missing {
-                            Badge::accent("REQUIRED").show(ui, pal);
-                        }
-                    },
-                );
+            sign_in_form("github_username_form").show(ui, pal, |rows| {
+                rows.row("GitHub username", |ui| {
+                    TrailingActionRow::new("github_username_row")
+                        .stack_below(360.0)
+                        .show(
+                            ui,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        text_field(self.github_username).desired_width(
+                                            ui.available_width().min(300.0),
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    *self.changed = true;
+                                }
+                            },
+                            |ui| {
+                                if username_missing {
+                                    Badge::accent("Required").show(ui, pal);
+                                }
+                            },
+                        );
+                })
+            });
         });
     }
 }
@@ -1298,7 +1311,7 @@ impl SshKeyPreviewRow<'_> {
     fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            card_title(ui, pal, "Public Key Preview");
+            card_title(ui, pal, "Public key");
             ExternalLink {
                 label: "Add or manage SSH keys on GitHub",
                 url: "https://github.com/settings/keys",
@@ -1327,7 +1340,7 @@ impl SshKeyPreviewRow<'_> {
                     );
                 },
                 |ui| {
-                    if ui.button("Copy Public Key").clicked() {
+                    if ui.button("Copy public key").clicked() {
                         ui.ctx().copy_text(self.pub_preview.to_string());
                         *self.copied_pub_key = true;
                     }
@@ -1350,7 +1363,7 @@ fn render_connected_repo_row(
         }
     };
     TrailingActionRow::new("settings_connected_cloud_repo")
-        .stack_below(380.0)
+        .stack_below(320.0)
         .show(
             ui,
             |ui| {

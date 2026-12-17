@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// What waits for the player's answer about unsaved edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AfterDiscard {
-    /// Show this file in the editor (the same file again is "Reload from Disk").
+    /// Show this file in the editor (the same file again is "Reload from disk").
     Open(PathBuf),
     CloseWindow,
 }

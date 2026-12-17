@@ -3,7 +3,10 @@
 use crate::sync_engine::human_bytes;
 use crate::ui::icons::{ButtonIcons, VectorIcon};
 use crate::ui::tokens::JizihubPalette;
-use eframe::egui::{self, Atom, Color32, CornerRadius, Frame, Margin, Stroke, Vec2};
+use eframe::egui::{self, Atom, Color32, CornerRadius, Stroke, Vec2};
+
+/// Height shared by buttons, text fields, dropdowns and form labels.
+pub const CONTROL_HEIGHT: f32 = 28.0;
 
 /// Visual tone for standard action buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +15,35 @@ pub enum ButtonTone {
     Secondary,
     Ghost,
     Danger,
+    /// Neutral surface with error-coloured text: a delete inside a list row, where a filled
+    /// [`ButtonTone::Danger`] on every row would shout.
+    QuietDanger,
+}
+
+/// Height of an [`ActionButton`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ButtonSize {
+    /// `28px`, level with text fields and dropdowns.
+    #[default]
+    Standard,
+    /// `22px`, for actions inside a dense list row or next to a heading.
+    Compact,
+}
+
+impl ButtonSize {
+    fn height(self) -> f32 {
+        match self {
+            Self::Standard => CONTROL_HEIGHT,
+            Self::Compact => 22.0,
+        }
+    }
+
+    fn apply_to(self, ui: &mut egui::Ui) {
+        if self == Self::Compact {
+            ui.spacing_mut().interact_size.y = self.height();
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+        }
+    }
 }
 
 /// Interactive state for buttons rendered via [`ActionButton`].
@@ -84,10 +116,15 @@ pub fn button_colors(
             stroke: Stroke::new(1.0, pal.error_fg),
             text: pal.error_fg,
         },
+        ButtonTone::QuietDanger => ButtonColors {
+            fill: pal.control_bg,
+            stroke: Stroke::new(1.0, pal.border_strong),
+            text: pal.error_fg,
+        },
     }
 }
 
-/// Fluent builder for uniform `28px` action buttons (text, text+vector icons, or icon-only).
+/// Fluent builder for uniform action buttons (text, text+vector icons, or icon-only).
 pub struct ActionButton<'a> {
     id_salt: Option<egui::IdSalt>,
     text: Option<&'a str>,
@@ -95,6 +132,7 @@ pub struct ActionButton<'a> {
     icon_only: Option<VectorIcon>,
     tone: ButtonTone,
     state: ButtonState,
+    size: ButtonSize,
 }
 
 impl<'a> ActionButton<'a> {
@@ -106,6 +144,7 @@ impl<'a> ActionButton<'a> {
             icon_only: None,
             tone,
             state: ButtonState::Enabled,
+            size: ButtonSize::Standard,
         }
     }
 
@@ -125,6 +164,10 @@ impl<'a> ActionButton<'a> {
         Self::new(ButtonTone::Danger, text)
     }
 
+    pub fn quiet_danger(text: &'a str) -> Self {
+        Self::new(ButtonTone::QuietDanger, text)
+    }
+
     pub fn icon(id_salt: impl egui::AsIdSalt, icon: VectorIcon) -> Self {
         Self {
             id_salt: Some(egui::IdSalt::new(id_salt)),
@@ -133,6 +176,7 @@ impl<'a> ActionButton<'a> {
             icon_only: Some(icon),
             tone: ButtonTone::Ghost,
             state: ButtonState::Enabled,
+            size: ButtonSize::Standard,
         }
     }
 
@@ -148,6 +192,12 @@ impl<'a> ActionButton<'a> {
 
     pub fn state(mut self, state: ButtonState) -> Self {
         self.state = state;
+        self
+    }
+
+    /// Uses [`ButtonSize::Compact`].
+    pub fn compact(mut self) -> Self {
+        self.size = ButtonSize::Compact;
         self
     }
 
@@ -181,7 +231,16 @@ impl<'a> ActionButton<'a> {
     }
 
     pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
+        ui.scope(|ui| {
+            self.size.apply_to(ui);
+            self.show_sized(ui, pal)
+        })
+        .inner
+    }
+
+    fn show_sized(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
         let colors = button_colors(pal, self.tone, self.state);
+        let height = self.size.height();
         if let Some(icon) = self.icon_only {
             return render_icon_only_button(
                 ui,
@@ -190,6 +249,7 @@ impl<'a> ActionButton<'a> {
                 icon,
                 colors,
                 self.state,
+                height,
             );
         }
         let text = self.text.unwrap_or("");
@@ -205,11 +265,11 @@ impl<'a> ActionButton<'a> {
                 .fill(colors.fill)
                 .stroke(colors.stroke)
                 .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(0.0, 28.0));
+                .min_size(Vec2::new(0.0, height));
             return ui.add_enabled(self.state.is_enabled(), btn);
         };
         let salt = self.id_salt.unwrap_or_else(|| egui::IdSalt::new(text));
-        render_icon_label_button(ui, salt, icons, rt, colors, self.state)
+        render_icon_label_button(ui, salt, icons, rt, colors, self.state, height)
     }
 }
 
@@ -219,18 +279,19 @@ fn render_icon_only_button(
     icon: VectorIcon,
     colors: ButtonColors,
     state: ButtonState,
+    height: f32,
 ) -> egui::Response {
     let icon_id = egui::IdSalt::new("icon");
     ui.push_id(id_salt, |ui| {
         ui.scope(|ui| {
-            ui.spacing_mut().interact_size = Vec2::splat(28.0);
-            ui.spacing_mut().button_padding = Vec2::splat(6.0);
+            ui.spacing_mut().interact_size = Vec2::splat(height);
+            ui.spacing_mut().button_padding = Vec2::splat((height - 16.0) * 0.5);
             ui.add_enabled_ui(state.is_enabled(), |ui| {
                 let btn = egui::Button::new(Atom::custom(icon_id, Vec2::splat(14.0)))
                     .fill(colors.fill)
                     .stroke(colors.stroke)
                     .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(28.0, 28.0));
+                    .min_size(Vec2::splat(height));
                 let atom_resp = btn.atom_ui(ui);
                 if let Some(r) = atom_resp.rect(icon_id) {
                     icon.paint_in(ui.painter(), r, colors.text);
@@ -251,6 +312,7 @@ fn render_icon_label_button(
     rt: egui::RichText,
     colors: ButtonColors,
     state: ButtonState,
+    height: f32,
 ) -> egui::Response {
     let (leading, trailing) = icons.parts();
     let lead_id = egui::IdSalt::new("lead");
@@ -276,7 +338,7 @@ fn render_icon_label_button(
             .fill(colors.fill)
             .stroke(colors.stroke)
             .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 28.0));
+            .min_size(Vec2::new(0.0, height));
 
             let atom_resp = btn.atom_ui(ui);
             if let (Some(icon), Some(r)) = (leading, atom_resp.rect(lead_id)) {
@@ -376,21 +438,154 @@ impl<'a> Badge<'a> {
         Self::new(text, BadgeStyle::Subtle)
     }
 
-    pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        let (fill, border, fg) = if self.style == BadgeStyle::Accent {
-            (pal.accent_soft, pal.accent_border, pal.accent_text)
-        } else {
-            (pal.glass_1, pal.border_strong, pal.text_2)
+    pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
+        let (fill, border, fg) = match self.style {
+            BadgeStyle::Accent => (pal.accent_soft, pal.accent_border, pal.accent_text),
+            BadgeStyle::Subtle => (pal.glass_1, pal.border_strong, pal.text_2),
         };
-        Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(self.text).size(10.5).strong().color(fg));
-            });
+        paint_tag(
+            ui,
+            TagLook {
+                text: self.text,
+                font: egui::FontId::proportional(11.0),
+                fill,
+                border,
+                fg,
+            },
+        )
     }
+}
+
+/// Height of every badge, size pill and chip, whatever row it sits in.
+const TAG_HEIGHT: f32 = 20.0;
+const TAG_PAD_X: f32 = 7.0;
+
+struct TagLook<'a> {
+    text: &'a str,
+    font: egui::FontId,
+    fill: Color32,
+    border: Color32,
+    fg: Color32,
+}
+
+/// Paints a small bordered tag. It is painted rather than built from a `Frame` + `Label`
+/// because a frame inherits the row's `interact_size` and would grow as tall as a button.
+fn paint_tag(ui: &mut egui::Ui, look: TagLook<'_>) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(look.text.to_owned(), look.font, look.fg);
+    let size = Vec2::new(galley.size().x + 2.0 * TAG_PAD_X, TAG_HEIGHT);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, look.text));
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        look.fill,
+        Stroke::new(1.0, look.border),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = rect.center() - galley.size() * 0.5;
+    ui.painter().galley(text_pos, galley, look.fg);
+    resp
+}
+
+/// What the user did with a [`RemovableChip`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipAction {
+    Untouched,
+    Removed,
+}
+
+/// A tag with a close icon, for values the user can take off again.
+pub struct RemovableChip<'a> {
+    text: &'a str,
+    remove_hint: &'a str,
+}
+
+impl<'a> RemovableChip<'a> {
+    pub fn new(text: &'a str, remove_hint: &'a str) -> Self {
+        Self { text, remove_hint }
+    }
+
+    pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> ChipAction {
+        const ICON: f32 = 8.0;
+        const GAP: f32 = 6.0;
+        let font = egui::FontId::proportional(12.0);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(self.text.to_owned(), font, pal.text_1);
+        let width = galley.size().x + GAP + ICON + 2.0 * TAG_PAD_X;
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(width, ButtonSize::Compact.height()),
+            egui::Sense::click(),
+        );
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("{}: {}", self.remove_hint, self.text),
+            )
+        });
+        let active = resp.hovered() || resp.has_focus();
+        let (border, icon_color) = if active {
+            (pal.accent_border, pal.accent_text)
+        } else {
+            (pal.border_strong, pal.text_3)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            pal.glass_2,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.left() + TAG_PAD_X,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, pal.text_1);
+        let icon_center =
+            egui::pos2(rect.right() - TAG_PAD_X - ICON * 0.5, rect.center().y);
+        VectorIcon::Close.paint_in(
+            ui.painter(),
+            egui::Rect::from_center_size(icon_center, Vec2::splat(ICON)),
+            icon_color,
+        );
+        let removed = resp
+            .on_hover_text(self.remove_hint)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
+        if removed {
+            ChipAction::Removed
+        } else {
+            ChipAction::Untouched
+        }
+    }
+}
+
+/// Single-line text field with its text centred on the same line as buttons and labels.
+pub fn text_field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
+}
+
+/// Gives form controls inside a menu their outline back. A menu draws its entries flat, which
+/// makes an unticked checkbox or an empty text field invisible.
+pub fn outline_controls_in_menu(ui: &mut egui::Ui, pal: &JizihubPalette) {
+    ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
+    let inactive = &mut ui.visuals_mut().widgets.inactive;
+    inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
+    inactive.bg_fill = pal.surface_solid_2;
+}
+
+/// Dropdown that shows the same chevron as [`crate::ui::MenuButton`].
+pub fn combo_box(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(id_salt).icon(|ui, rect, visuals, _is_open| {
+        VectorIcon::ChevronDown.paint_in(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+            visuals.fg_stroke.color,
+        );
+    })
 }
 
 /// Severity tinting for compact save-size pills.
@@ -406,7 +601,7 @@ impl From<bool> for SizeSeverity {
     }
 }
 
-/// Compact monospace pill displaying a byte count; tints amber when [`SizeSeverity::Heavy`].
+/// Compact pill displaying a byte count; tints amber when [`SizeSeverity::Heavy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizePill {
     pub bytes: u64,
@@ -421,24 +616,17 @@ impl SizePill {
     pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
         let heavy = matches!(self.severity, SizeSeverity::Heavy);
         let size_color = if heavy { pal.warn_fg } else { pal.text_2 };
-        let pill_stroke = if heavy { pal.warn_fg } else { pal.border_glass };
-        Frame::new()
-            .fill(pal.surface_solid_1)
-            .stroke(Stroke::new(1.0, pill_stroke))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(human_bytes(self.bytes))
-                            .monospace()
-                            .size(10.5)
-                            .color(size_color),
-                    )
-                    .selectable(false),
-                );
-            })
-            .response
+        let border = if heavy { pal.warn_fg } else { pal.border_glass };
+        paint_tag(
+            ui,
+            TagLook {
+                text: &human_bytes(self.bytes),
+                font: egui::FontId::proportional(11.0),
+                fill: pal.surface_solid_1,
+                border,
+                fg: size_color,
+            },
+        )
     }
 }
 
@@ -512,5 +700,69 @@ mod tests {
         assert!(pill_rect.width() > 40.0);
         assert!(pill_rect.height() >= 24.0);
         assert!(size_rect.width() > 20.0);
+    }
+
+    /// Lays `add` out twice in a window and returns what it measured the second time.
+    fn measure<T>(initial: T, mut add: impl FnMut(&mut egui::Ui) -> T) -> T {
+        let ctx = egui::Context::default();
+        crate::ui::apply_jizihub_theme(&ctx, ThemeMode::Dark);
+        let mut measured = initial;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| measured = add(ui));
+            });
+            out.textures_delta.clear();
+        }
+        measured
+    }
+
+    #[test]
+    fn a_badge_keeps_its_height_next_to_a_button_and_sits_on_the_same_line() {
+        let pal = palette(ThemeMode::Dark);
+        let (badge, button) =
+            measure((egui::Rect::NOTHING, egui::Rect::NOTHING), |ui| {
+                ui.horizontal(|ui| {
+                    let badge = Badge::subtle("Steam").show(ui, &pal).rect;
+                    (badge, ActionButton::ghost("Open").show(ui, &pal).rect)
+                })
+                .inner
+            });
+        assert_eq!(badge.height(), TAG_HEIGHT);
+        assert!((badge.center().y - button.center().y).abs() <= 0.5);
+    }
+
+    #[test]
+    fn buttons_fields_and_dropdowns_share_one_height_and_compact_buttons_are_not_squashed()
+     {
+        let pal = palette(ThemeMode::Dark);
+        let heights = measure([0.0; 4], |ui| {
+            let mut name = "Hades".to_string();
+            [
+                ActionButton::ghost("Open").show(ui, &pal).rect.height(),
+                ui.add(text_field(&mut name)).rect.height(),
+                combo_box("store")
+                    .selected_text("Steam")
+                    .show_ui(ui, |_| {})
+                    .response
+                    .rect
+                    .height(),
+                ActionButton::ghost("View")
+                    .compact()
+                    .show(ui, &pal)
+                    .rect
+                    .height(),
+            ]
+        });
+        assert_eq!(
+            heights,
+            [CONTROL_HEIGHT, CONTROL_HEIGHT, CONTROL_HEIGHT, 22.0]
+        );
     }
 }

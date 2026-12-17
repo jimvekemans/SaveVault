@@ -36,7 +36,7 @@ impl SaveVaultApp {
     ) {
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("Appearance & Startup")
+            CardHeader::new("Appearance & startup")
                 .subtitle(
                     "Customize how SaveVault looks and whether it starts automatically.",
                 )
@@ -185,8 +185,7 @@ impl SaveVaultApp {
     ) {
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("Large Save Splitting")
-                .badge("GITHUB & LFS", BadgeStyle::Subtle)
+            CardHeader::new("Large save splitting")
                 .subtitle(
                     "GitHub rejects single files over 100 MB (and LFS caps files at 2 GB). Splitting breaks huge saves into verified chunks that reassemble automatically on restore.",
                 )

@@ -26,6 +26,12 @@ pub(super) fn run_catching<R>(work: impl FnOnce() -> R) -> JobEnd<R> {
     }
 }
 
+/// What the status bar says while job `title` runs. A job that ends with nothing to report
+/// is recognised by it, so "Looking for games..." does not stay up after the scan.
+pub(super) fn progress_message(title: &str) -> String {
+    format!("{title}...")
+}
+
 /// What to tell the player when job `title` panicked with `message`.
 pub(super) fn crash_report(title: &str, message: &str) -> String {
     format!(

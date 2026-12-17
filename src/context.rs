@@ -1,5 +1,6 @@
 //! Composition root (`AppContext`), startup path resolution, and `ConfigStore` port.
 
+use crate::cloud_storage::StorageProviders;
 use crate::config::{
     ConfigEdits, Owner, SettingsChange, WindowConfig, default_config,
     default_config_path, default_data_dir, load_config, load_config_for_window,
@@ -20,6 +21,18 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub db_dir: PathBuf,
     pub log_dir: PathBuf,
+}
+
+impl AppPaths {
+    /// Where a backup for cloud storage is packed before it is sent.
+    pub fn storage_staging_dir(&self) -> PathBuf {
+        self.data_dir.join("cloud_storage").join("outgoing")
+    }
+
+    /// Where the window puts a backup it fetched to restore from.
+    pub fn storage_download_dir(&self) -> PathBuf {
+        self.data_dir.join("cloud_storage").join("downloads")
+    }
 }
 
 /// The user's own folders on this PC, read from the system once at startup and passed to
@@ -387,6 +400,7 @@ pub struct AppContext {
     resolved: ResolvedAppPaths,
     config_store: Arc<dyn ConfigStore>,
     host_dirs: HostDirs,
+    storage_providers: StorageProviders,
 }
 
 impl AppContext {
@@ -400,7 +414,13 @@ impl AppContext {
             resolved: ResolvedAppPaths::resolve_from_env(),
             config_store: Arc::new(LiveConfigStore),
             host_dirs: HostDirs::from_environment(),
+            storage_providers: StorageProviders::live(),
         }
+    }
+
+    /// The cloud storage services backups can go to.
+    pub fn storage_providers(&self) -> &StorageProviders {
+        &self.storage_providers
     }
 
     pub fn host_dirs(&self) -> &HostDirs {
@@ -433,6 +453,7 @@ pub struct AppContextBuilder {
     resolved: Option<ResolvedAppPaths>,
     config_store: Option<Arc<dyn ConfigStore>>,
     host_dirs: Option<HostDirs>,
+    storage_providers: Option<StorageProviders>,
 }
 
 impl AppContextBuilder {
@@ -452,6 +473,12 @@ impl AppContextBuilder {
         self
     }
 
+    /// The cloud storage services; the real ones when this is left out.
+    pub fn storage_providers(mut self, providers: StorageProviders) -> Self {
+        self.storage_providers = Some(providers);
+        self
+    }
+
     pub fn build(self) -> std::result::Result<AppContext, ContextError> {
         let resolved = self.resolved.ok_or(ContextError::MissingPaths)?;
         let config_store = self.config_store.ok_or(ContextError::MissingConfigStore)?;
@@ -459,6 +486,9 @@ impl AppContextBuilder {
             resolved,
             config_store,
             host_dirs: self.host_dirs.unwrap_or_else(HostDirs::from_environment),
+            storage_providers: self
+                .storage_providers
+                .unwrap_or_else(StorageProviders::live),
         })
     }
 }

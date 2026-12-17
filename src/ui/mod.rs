@@ -2,8 +2,10 @@
 
 pub mod chrome;
 pub mod controls;
+pub mod dialog;
 pub mod icons;
 pub mod layout;
+pub mod section_page;
 pub mod text;
 pub mod tokens;
 
@@ -11,10 +13,12 @@ pub use chrome::{
     CardHeader, Disclosure, DisclosureState, EmptyState, danger_zone_frame,
 };
 pub use controls::{
-    ActionButton, Badge, BadgeStyle, ButtonColors, ButtonState, ButtonTone,
-    PillSelection, SegmentedPill, SizePill, SizeSeverity, add_styled_slider,
-    button_colors,
+    ActionButton, Badge, BadgeStyle, ButtonColors, ButtonSize, ButtonState, ButtonTone,
+    CONTROL_HEIGHT, ChipAction, PillSelection, RemovableChip, SegmentedPill, SizePill,
+    SizeSeverity, add_styled_slider, button_colors, combo_box,
+    outline_controls_in_menu, text_field,
 };
+pub use dialog::{Dialog, DialogState};
 pub use icons::{
     ButtonIcons, FavoriteState, MenuButton, StarButton, StarShape, VectorIcon,
 };
@@ -23,6 +27,7 @@ pub use layout::{
     ListVisibility, PanelWidthMode, ScrollWheelBehavior, SplitHeader, SplitLayout,
     SplitPaneSpec, TrailingActionRow, VerticalScroll, ViewportClass, readable_column,
 };
+pub use section_page::{SectionItem, SectionNotice, SectionPage};
 pub use text::{
     Noun, humanize_commit_subject, plural, relative_time_human,
     relative_time_human_from,

@@ -56,6 +56,11 @@ jobs:
           rustup update stable
           rustup default stable
       - name: Build AppImage (validates desktop file and AppStream metadata)
+        env:
+          # The Google OAuth client ("Desktop app") for backups in Google Drive; a package built
+          # without these secrets says so when the player wants to connect.
+          SAVEVAULT_GOOGLE_CLIENT_ID: ${{ secrets.SAVEVAULT_GOOGLE_CLIENT_ID }}
+          SAVEVAULT_GOOGLE_CLIENT_SECRET: ${{ secrets.SAVEVAULT_GOOGLE_CLIENT_SECRET }}
         run: scripts/build_appimage.sh --require-bundled-git
       - name: Smoke test
         run: |
@@ -108,6 +113,11 @@ jobs:
           rustup default stable
       - name: Build zip
         shell: pwsh
+        env:
+          # The Google OAuth client ("Desktop app") for backups in Google Drive; a package built
+          # without these secrets says so when the player wants to connect.
+          SAVEVAULT_GOOGLE_CLIENT_ID: ${{ secrets.SAVEVAULT_GOOGLE_CLIENT_ID }}
+          SAVEVAULT_GOOGLE_CLIENT_SECRET: ${{ secrets.SAVEVAULT_GOOGLE_CLIENT_SECRET }}
         run: ./scripts/build_windows.ps1
       - name: Smoke test
         shell: pwsh
@@ -144,6 +154,11 @@ jobs:
           path: target/macos-git
           key: macos-git-${{ hashFiles('scripts/build_macos.sh') }}
       - name: Build disk image
+        env:
+          # The Google OAuth client ("Desktop app") for backups in Google Drive; a package built
+          # without these secrets says so when the player wants to connect.
+          SAVEVAULT_GOOGLE_CLIENT_ID: ${{ secrets.SAVEVAULT_GOOGLE_CLIENT_ID }}
+          SAVEVAULT_GOOGLE_CLIENT_SECRET: ${{ secrets.SAVEVAULT_GOOGLE_CLIENT_SECRET }}
         run: scripts/build_macos.sh
       - name: Smoke test
         run: |

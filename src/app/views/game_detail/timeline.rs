@@ -5,10 +5,10 @@ use crate::app::SaveVaultApp;
 use crate::models::{CommitInfo, GameEntry, GameId, VersionKey, VersionTracking};
 use crate::sync_engine::human_bytes;
 use crate::ui::{
-    ActionButton, Badge, ButtonState, ButtonTone, HorizontalStrip, JizihubPalette,
-    MenuButton, Noun, ScrollWheelBehavior, SizePill, SizeSeverity, SplitHeader,
-    TrailingActionRow, glass_frame_2, humanize_commit_subject, plural,
-    relative_time_human,
+    ActionButton, Badge, ButtonState, ButtonTone, JizihubPalette, MenuButton, Noun,
+    ScrollWheelBehavior, SizePill, SizeSeverity, SplitHeader, TrailingActionRow,
+    combo_box, glass_frame_2, humanize_commit_subject, plural, relative_time_human,
+    text_field,
 };
 use eframe::egui;
 
@@ -36,6 +36,9 @@ struct SnapshotRowOutcome {
     action: Option<GameAction>,
     toggle_label_edit: bool,
 }
+
+/// From this width the intro, the search field and the version filter share one line.
+const TIMELINE_ONE_LINE_WIDTH: f32 = 680.0;
 
 impl SaveVaultApp {
     pub(super) fn detail_timeline(
@@ -99,46 +102,38 @@ impl SaveVaultApp {
             game.profile_name(&game.active_profile)
         );
         let versions = collect_commit_versions(&self.commits);
-        if ui.available_width() >= 540.0 {
-            let filter_buf = &mut self.commit_filter;
-            let version_filter = &mut self.commit_version_filter;
+        let intro = egui::RichText::new(profile_desc).color(pal.text_2);
+        let filter_buf = &mut self.commit_filter;
+        let version_filter = &mut self.commit_version_filter;
+        if ui.available_width() >= TIMELINE_ONE_LINE_WIDTH {
             egui::Sides::new().shrink_left().show(
                 ui,
+                |ui| ui.add(egui::Label::new(intro).truncate()),
                 |ui| {
-                    HorizontalStrip::new("timeline_subheader", ui.available_width())
-                        .wheel(ScrollWheelBehavior::VerticalParent)
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&profile_desc).color(pal.text_2),
-                            );
-                        });
+                    if !versions.is_empty() {
+                        render_version_filter_combo(ui, version_filter, &versions);
+                    }
+                    let search = text_field(filter_buf).hint_text("Search labels...");
+                    ui.add(search.desired_width(180.0));
+                },
+            );
+            return;
+        }
+        ui.label(intro);
+        TrailingActionRow::new("timeline_filter_row")
+            .stack_below(280.0)
+            .show(
+                ui,
+                |ui| {
+                    let search = text_field(filter_buf).hint_text("Search labels...");
+                    ui.add(search.desired_width(ui.available_width()));
                 },
                 |ui| {
                     if !versions.is_empty() {
                         render_version_filter_combo(ui, version_filter, &versions);
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(filter_buf)
-                            .hint_text("Search labels...")
-                            .desired_width(180.0),
-                    );
                 },
             );
-        } else {
-            ui.label(egui::RichText::new(profile_desc).color(pal.text_2));
-            if !versions.is_empty() {
-                render_version_filter_combo(
-                    ui,
-                    &mut self.commit_version_filter,
-                    &versions,
-                );
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.commit_filter)
-                    .hint_text("Search labels...")
-                    .desired_width(ui.available_width()),
-            );
-        }
     }
 
     fn render_timeline_version_checkpoints(
@@ -343,7 +338,7 @@ impl SaveVaultApp {
                 ui,
                 |ui| {
                     ui.add(
-                        egui::TextEdit::singleline(label_buf)
+                        text_field(label_buf)
                             .hint_text("Snapshot label...")
                             .desired_width(ui.available_width()),
                     );
@@ -397,7 +392,7 @@ fn render_version_filter_combo(
                 .map(|(_, n)| n.as_str())
         })
         .unwrap_or("All versions");
-    egui::ComboBox::from_id_salt("timeline_version_filter")
+    combo_box("timeline_version_filter")
         .selected_text(selected_label)
         .show_ui(ui, |ui| {
             ui.selectable_value(selected, None, "All versions");
@@ -509,7 +504,7 @@ fn render_snapshot_metadata_strip(
             .on_hover_text(snapshot_size_tooltip(bytes, state.prev_size));
     }
     if state.is_latest {
-        Badge::subtle("LATEST").show(ui, pal);
+        Badge::subtle("Latest").show(ui, pal);
     }
     if let Some(lbl) = &c.label {
         Badge::accent(lbl).show(ui, pal);

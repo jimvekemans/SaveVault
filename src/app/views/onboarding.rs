@@ -20,8 +20,8 @@ impl SaveVaultApp {
             glass_frame_3(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    Badge::accent("WELCOME").show(ui, pal);
                     page_title(ui, pal, "Let's protect your saves");
+                    Badge::accent("Welcome").show(ui, pal);
                 });
                 ui.add_space(4.0);
                 ui.label(
@@ -41,7 +41,6 @@ impl SaveVaultApp {
 
     fn render_onboarding_actions(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         ui.horizontal_wrapped(|ui| {
-            let db_count = self.db.as_ref().map(|d| d.len());
             if ActionButton::primary("Find my games and protect them")
                 .state(ButtonState::from(!self.busy))
                 .show(ui, pal)
@@ -56,21 +55,20 @@ impl SaveVaultApp {
                 self.persist_config();
                 self.add_game_draft.open = true;
             }
-            let status_note = match db_count {
-                Some(n) => format!(
-                    "Save location database ready ({}).",
-                    plural(n, Noun::GAME)
-                ),
-                None if self.busy => {
-                    "Preparing the save location database...".to_string()
-                }
-                None => {
-                    "Save location database not available; SaveVault will use its own scan."
-                        .to_string()
-                }
-            };
-            ui.small(egui::RichText::new(status_note).color(pal.text_3));
         });
+        ui.add_space(4.0);
+        let db_count = self.db.as_ref().map(|d| d.len());
+        let status_note = match db_count {
+            Some(n) => {
+                format!("Save location database ready ({}).", plural(n, Noun::GAME))
+            }
+            None if self.busy => "Preparing the save location database...".to_string(),
+            None => {
+                "Save location database not available; SaveVault will use its own scan."
+                    .to_string()
+            }
+        };
+        ui.small(egui::RichText::new(status_note).color(pal.text_3));
     }
 
     /// "Look in:" with a switch for every store that has a folder on this PC.
@@ -96,7 +94,7 @@ impl SaveVaultApp {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Look in:").color(pal.text_2));
+            ui.label(egui::RichText::new("Look in").color(pal.text_2));
             for library in self
                 .config
                 .provider_libraries

@@ -1,0 +1,44 @@
+BACKUPS IN YOUR CLOUD STORAGE
+=============================
+
+What it is:
+  A complete copy of your snapshot history (every game, profile, label and version
+  pin) as one file in your own storage account. It is independent of cloud sync, which
+  keeps several PCs the same through a git repository: you can use either, both or none.
+  Saves that were not snapshotted yet are not in a backup; run --sync-all first.
+
+Connect (Google Drive):
+  save_game_manager --storage-connect google-drive
+  - Your browser opens Google's own sign-in page. SaveVault never sees your password.
+  - SaveVault can only see files it made itself, not the rest of your Drive.
+  - The backups are ordinary files in the folder "SaveVault Backups".
+  - The sign-in is kept in secrets.json (owner-only), never in config.json or a backup.
+
+Back up, look, restore:
+  save_game_manager --storage-backup
+  save_game_manager --storage-list
+  save_game_manager --storage-download latest ./saves.bundle
+  save_game_manager --reinstate ./saves.bundle
+  --reinstate adds the backup's history to the one on this PC and puts the newest
+  saves of both in place; the files it replaces are zipped into the safety backups.
+  The file is a git bundle: `git clone saves.bundle` opens it without SaveVault.
+
+Automatically:
+  Settings > Cloud makes a backup every day or week while the desktop app runs. From
+  cron or a timer, use --sync-all followed by --storage-backup.
+
+How many are kept:
+  The newest 10 of each PC (cloud_storage.keep in config.json, or Settings > Cloud).
+  Older ones of THIS PC go to the trash of the storage (Google empties it after 30
+  days). Backups of other PCs are never touched.
+
+Config keys (config.json, under cloud_storage):
+  schedule   manual (default), daily, weekly
+  keep       how many backups of this PC stay (default 10)
+  account    provider and account name; written by --storage-connect
+
+Exit codes:
+  0  backed up, or nothing new to back up
+  1  not connected, sign-in expired, storage full, or not reachable
+  3  backed up, but the oldest backups could not be moved to the trash
+  130 stopped with Ctrl-C; nothing was recorded

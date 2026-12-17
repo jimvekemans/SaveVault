@@ -6,7 +6,8 @@ use crate::models::GameEntry;
 use crate::profiles::{ProfileSummary, profile_summaries};
 use crate::ui::{
     ActionButton, Badge, ButtonState, FormGrid, JizihubPalette, ScrollWheelBehavior,
-    SplitHeader, TrailingActionRow, card_title, glass_frame_2, relative_time_human,
+    SplitHeader, TrailingActionRow, VectorIcon, card_title, glass_frame_2,
+    relative_time_human, text_field,
 };
 use eframe::egui;
 
@@ -80,7 +81,7 @@ impl SaveVaultApp {
                     |ui| {
                         card_title(ui, pal, &p.name);
                         if p.active {
-                            Badge::accent("IN USE").show(ui, pal);
+                            Badge::accent("In use").show(ui, pal);
                         }
                         if !p.note.is_empty() {
                             ui.label(
@@ -90,7 +91,7 @@ impl SaveVaultApp {
                     },
                     |ui| {
                         if !p.active {
-                            if ActionButton::primary("Switch to this")
+                            if ActionButton::secondary("Switch to this")
                                 .state(ButtonState::from(!is_busy && !running))
                                 .show(ui, pal)
                                 .on_hover_text("Saves your current profile first, then puts this profile's files in place")
@@ -98,7 +99,11 @@ impl SaveVaultApp {
                             {
                                 actions.push(GameAction::SwitchProfile(p.id.clone()));
                             }
-                            if !p.id.is_empty() && ui.button("Delete").clicked() {
+                            if !p.id.is_empty()
+                                && ActionButton::quiet_danger("Delete")
+                                    .show(ui, pal)
+                                    .clicked()
+                            {
                                 actions.push(GameAction::DeleteProfile(p.id.clone()));
                             }
                         }
@@ -132,7 +137,7 @@ impl SaveVaultApp {
                         ui,
                         |ui| {
                             ui.add(
-                                egui::TextEdit::singleline(text)
+                                text_field(text)
                                     .desired_width(ui.available_width()),
                             );
                         },
@@ -178,27 +183,31 @@ impl SaveVaultApp {
                 .max_width(560.0)
                 .compact_below(400.0)
                 .show(ui, pal, |rows| {
-                    rows.row("Name:", |ui| {
+                    rows.row("Name", |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut new_profile.name)
+                            text_field(&mut new_profile.name)
                                 .hint_text("e.g. Mage, Hardcore run, Sam")
                                 .desired_width(ui.available_width()),
                         );
                     });
-                    rows.row("Note:", |ui| {
+                    rows.row("Note", |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut new_profile.note)
+                            text_field(&mut new_profile.note)
                                 .hint_text("optional")
                                 .desired_width(ui.available_width()),
                         );
                     });
-                    rows.row("Start from:", |ui| {
+                    rows.row("Start from", |ui| {
                         if let Some((_, commit)) = &new_profile.from_commit {
                             let short = commit[..commit.len().min(7)].to_string();
                             ui.horizontal(|ui| {
                                 Badge::accent(&format!("Snapshot {short}"))
                                     .show(ui, pal);
-                                if ui.small_button("×").clicked() {
+                                if ActionButton::icon("clear_branch", VectorIcon::Close)
+                                    .compact()
+                                    .show(ui, pal)
+                                    .clicked()
+                                {
                                     clear_branch = true;
                                 }
                             });

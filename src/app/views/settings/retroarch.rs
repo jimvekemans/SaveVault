@@ -4,8 +4,8 @@ use super::SettingsEffects;
 use crate::app::SaveVaultApp;
 use crate::app::kbm_ui::{KbmProfileEditor, KbmProfileTarget, KbmRebindScope};
 use crate::ui::{
-    ActionButton, BadgeStyle, CardHeader, JizihubPalette, TrailingActionRow, UiDensity,
-    panel_frame,
+    ActionButton, CardHeader, JizihubPalette, TrailingActionRow, UiDensity,
+    panel_frame, text_field,
 };
 use eframe::egui;
 
@@ -33,11 +33,10 @@ impl SaveVaultApp {
     ) {
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("RetroArch Launcher")
+            CardHeader::new("RetroArch launcher")
                 .subtitle("Executable or command used when launching RetroArch games.")
                 .show(ui, pal);
 
-            ui.label("RetroArch binary / command:");
             let mut bin_changed = false;
             let mut reset_clicked = false;
             TrailingActionRow::new("retroarch_binary_row")
@@ -47,10 +46,8 @@ impl SaveVaultApp {
                     |ui| {
                         if ui
                             .add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config.retroarch_binary,
-                                )
-                                .desired_width(ui.available_width()),
+                                text_field(&mut self.config.retroarch_binary)
+                                    .desired_width(ui.available_width()),
                             )
                             .changed()
                         {
@@ -82,13 +79,12 @@ impl SaveVaultApp {
     ) {
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            CardHeader::new("Default KBM Override Template")
-                .badge("NEW GAMES", BadgeStyle::Subtle)
+            CardHeader::new("Default mouse & keyboard template")
                 .subtitle(
                     "Applied automatically when you enable Mouse & Keyboard overrides on a new RetroArch game.",
                 )
                 .show(ui, pal);
-            if ActionButton::secondary("Reset Template to FPS Defaults")
+            if ActionButton::secondary("Reset to FPS defaults")
                 .show(ui, pal)
                 .clicked()
             {

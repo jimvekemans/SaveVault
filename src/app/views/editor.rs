@@ -9,7 +9,8 @@ use crate::ui::{
     ActionButton, Badge, BadgeStyle, CollapsiblePanelSpec, EmptyState, HorizontalStrip,
     JizihubPalette, ListVisibility, Noun, PillSelection, ScrollWheelBehavior,
     SegmentedPill, SplitHeader, SplitLayout, SplitPaneSpec, UiDensity, VectorIcon,
-    VerticalScroll, ViewportClass, card_title, panel_frame, plural, strip_frame,
+    VerticalScroll, ViewportClass, card_title, combo_box, panel_frame, plural,
+    strip_frame, text_field,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -20,10 +21,8 @@ const EDITOR_COLLAPSE_SPEC: CollapsiblePanelSpec = CollapsiblePanelSpec {
 };
 const EDITOR_SPLIT_SPEC: SplitPaneSpec = SplitPaneSpec {
     side_by_side_min: EDITOR_SIDE_BY_SIDE_MIN_WIDTH,
-    list_fraction: 0.28,
-    list_min: 220.0,
-    list_max: 320.0,
     detail_min: 380.0,
+    ..SplitPaneSpec::WORKSPACE
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +155,7 @@ impl SaveVaultApp {
         strip_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !compact {
-                card_title(ui, pal, "Save File Viewer & Editor");
+                card_title(ui, pal, "Save file viewer & editor");
                 ui.label(egui::RichText::new(subtitle).small().color(pal.text_3));
                 ui.add_space(4.0);
             }
@@ -176,7 +175,7 @@ impl SaveVaultApp {
                 .show(
                     ui,
                     |ui| {
-                        ui.label(egui::RichText::new("Game:").color(pal.text_2))
+                        ui.label(egui::RichText::new("Game").color(pal.text_2))
                             .on_hover_text(subtitle);
                         self.render_editor_game_combo(ui, compact, &mut game_changed);
                     },
@@ -184,7 +183,7 @@ impl SaveVaultApp {
                         let browse_label = if compact {
                             "Browse..."
                         } else {
-                            "Browse File..."
+                            "Browse file..."
                         };
                         if ActionButton::secondary(browse_label)
                             .show(ui, pal)
@@ -218,7 +217,7 @@ impl SaveVaultApp {
             .map(|g| format!("[{}] {}", g.provider.display_name(), g.name))
             .unwrap_or_else(|| "Select a game...".to_string());
 
-        egui::ComboBox::from_id_salt("editor_game_selector")
+        combo_box("editor_game_selector")
             .width(if compact { 200.0 } else { 240.0 })
             .selected_text(current_game_label)
             .show_ui(ui, |ui| {
@@ -390,7 +389,7 @@ impl SaveVaultApp {
                     ui.add_space(4.0);
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut filter_text)
+                            text_field(&mut filter_text)
                                 .hint_text("Filter files...")
                                 .desired_width(ui.available_width()),
                         )
@@ -546,11 +545,9 @@ impl SaveVaultApp {
             self.editor_panel.is_open = true;
         }
         EmptyState::new("No save file loaded")
-            .description(
-                "Pick a file from the left sidebar, click \"Browse File...\", or choose \"View\" on a file inside Games.",
-            )
+            .description("Pick one of this game's files, or browse for another.")
             .show(ui, pal, |ui| {
-                if ActionButton::secondary("Browse File...")
+                if ActionButton::secondary("Browse file...")
                     .show(ui, pal)
                     .clicked()
                 {
@@ -615,7 +612,7 @@ impl SaveVaultApp {
     ) {
         if loaded.editable {
             ui.horizontal_wrapped(|ui| {
-                if ActionButton::primary("Save Changes")
+                if ActionButton::primary("Save changes")
                     .show(ui, pal)
                     .clicked()
                 {
@@ -631,7 +628,7 @@ impl SaveVaultApp {
                 } else if ui.button("Validate").clicked() {
                     *action = EditorAction::Validate;
                 }
-                if ui.button("Reload from Disk").clicked() {
+                if ui.button("Reload from disk").clicked() {
                     *action = EditorAction::Reload;
                 }
                 ui.checkbox(
@@ -641,7 +638,7 @@ impl SaveVaultApp {
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Reload from Disk").clicked() {
+                if ui.button("Reload from disk").clicked() {
                     *action = EditorAction::Reload;
                 }
                 if SegmentedPill::new(
@@ -656,7 +653,7 @@ impl SaveVaultApp {
                     self.save_editor.binary_view = BinaryViewMode::HexDump;
                 }
                 if SegmentedPill::new(
-                    &format!("Extracted Strings ({})", loaded.extracted_strings.len()),
+                    &format!("Extracted strings ({})", loaded.extracted_strings.len()),
                     PillSelection::from(
                         self.save_editor.binary_view == BinaryViewMode::Strings,
                     ),
@@ -716,9 +713,9 @@ impl SaveVaultApp {
             }
             BinaryViewMode::Strings => {
                 ui.horizontal(|ui| {
-                    ui.label("Filter strings:");
+                    ui.label("Filter strings");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.save_editor.string_filter)
+                        text_field(&mut self.save_editor.string_filter)
                             .desired_width(ui.available_width()),
                     );
                 });

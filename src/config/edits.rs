@@ -37,6 +37,7 @@
 //! exactly one list of its `record_fields!` call. A new field does not compile until it has a
 //! rule.
 
+use crate::cloud_storage::CloudStorageSettings;
 use crate::models::{
     AppConfig, FinishedTrial, GameEntry, GameId, GameSyncState, GameVersionState,
     ProviderLibraryConfig, SaveProfile, SaveRoot, SaveStateLabel, VersionCheckpoint,
@@ -468,6 +469,20 @@ fn sync_state_edits(
     edits.edits
 }
 
+fn cloud_storage_edits(
+    base: &CloudStorageSettings,
+    edited: &CloudStorageSettings,
+) -> Vec<Edit<CloudStorageSettings>> {
+    let mut edits = Collector::<CloudStorageSettings>::new();
+    record_fields!(
+        edits, CloudStorageSettings, base, edited,
+        user: [account, schedule, keep],
+        job: [last_backup, last_checked_at],
+        special: [],
+    );
+    edits.edits
+}
+
 fn version_state_edits(
     base: &GameVersionState,
     edited: &GameVersionState,
@@ -514,8 +529,13 @@ impl ConfigEdits {
             job: [schema_version, separate_folder_per_provider],
             special: [
                 games, provider_libraries, save_state_labels, version_checkpoints,
-                categories, ignored_game_ids, catalog_tombstones,
+                categories, ignored_game_ids, catalog_tombstones, cloud_storage,
             ],
+        );
+        edits.nested(
+            "cloud_storage",
+            cloud_storage_edits(&base.cloud_storage, &edited.cloud_storage),
+            |config| &mut config.cloud_storage,
         );
         edits.list(
             "games",

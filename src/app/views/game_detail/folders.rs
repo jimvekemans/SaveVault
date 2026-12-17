@@ -12,8 +12,8 @@ use crate::models::{
 };
 use crate::steam_accounts::SteamAccountId;
 use crate::ui::{
-    Badge, BadgeStyle, JizihubPalette, Noun, TrailingActionRow, card_title,
-    glass_frame_2, plural,
+    ActionButton, Badge, BadgeStyle, JizihubPalette, Noun, TrailingActionRow,
+    card_title, combo_box, glass_frame_2, plural, text_field,
 };
 use eframe::egui;
 use std::collections::BTreeSet;
@@ -79,7 +79,7 @@ impl SaveVaultApp {
                         };
                         account_toggles.push((acct.account.clone(), sync));
                     }
-                    if ui.small_button("Open").clicked() {
+                    if ActionButton::ghost("Open").compact().show(ui, pal).clicked() {
                         actions.push(GameAction::OpenFolder(acct.path.clone()));
                     }
                 });
@@ -128,10 +128,8 @@ impl SaveVaultApp {
                     // What is typed stays in the draft until the player leaves the field.
                     let text =
                         self.save_folder_draft.text_mut(game.id.as_str(), &current);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(text)
-                            .desired_width(ui.available_width()),
-                    );
+                    let resp =
+                        ui.add(text_field(text).desired_width(ui.available_width()));
                     focus = field_focus(ui, &resp);
                 },
                 |ui| {
@@ -254,7 +252,11 @@ impl SaveVaultApp {
                 } else {
                     format!("Show all {total_files} files")
                 };
-                if ui.small_button(toggle_text).clicked() {
+                if ActionButton::ghost(&toggle_text)
+                    .compact()
+                    .show(ui, pal)
+                    .clicked()
+                {
                     expanded = !expanded;
                     ui.data_mut(|d| d.insert_temp(checklist_id, expanded));
                 }
@@ -331,7 +333,7 @@ impl SaveVaultApp {
         id: &crate::models::GameId,
     ) {
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("add_root_kind")
+            combo_box("add_root_kind")
                 .selected_text(self.add_root_kind.display_name())
                 .show_ui(ui, |ui| {
                     for k in [RootKind::Saves, RootKind::Config, RootKind::Mods] {
@@ -436,7 +438,11 @@ impl SaveVaultApp {
                         .small()
                         .color(pal.text_3),
                 );
-                if ui.small_button("Remove").clicked() {
+                if ActionButton::ghost("Remove")
+                    .compact()
+                    .show(ui, pal)
+                    .clicked()
+                {
                     remove_mod = Some(i);
                 }
             });
@@ -554,10 +560,18 @@ fn render_extra_root_card(
                     },
                 ));
             }
-            if ui.small_button("Open").clicked() {
+            if ActionButton::ghost("Open")
+                .compact()
+                .show(ui, pal)
+                .clicked()
+            {
                 actions.push(GameAction::OpenFolder(root.path.clone()));
             }
-            if ui.small_button("Remove").clicked() {
+            if ActionButton::ghost("Remove")
+                .compact()
+                .show(ui, pal)
+                .clicked()
+            {
                 *remove_root = Some(idx);
             }
         });

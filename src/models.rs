@@ -1620,6 +1620,12 @@ pub struct AppConfig {
     /// Without it, saves are not uploaded to a repository anyone can read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_remote_confirmed: Option<String>,
+    /// Backups of the whole history in the player's own cloud storage.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::cloud_storage::CloudStorageSettings::is_default"
+    )]
+    pub cloud_storage: crate::cloud_storage::CloudStorageSettings,
 }
 
 fn default_safety_keep() -> u32 {
@@ -1957,6 +1963,7 @@ mod tests {
             categories: Vec::new(),
             version_checkpoints: Vec::new(),
             public_remote_confirmed: None,
+            cloud_storage: Default::default(),
         };
 
         assert_eq!(cfg.add_category("   "), None);
@@ -2025,6 +2032,7 @@ mod tests {
             categories: Vec::new(),
             version_checkpoints: Vec::new(),
             public_remote_confirmed: None,
+            cloud_storage: Default::default(),
         };
 
         let er = GameId::new("steam:elden_ring");
@@ -2092,6 +2100,7 @@ mod tests {
             categories: Vec::new(),
             version_checkpoints: Vec::new(),
             public_remote_confirmed: None,
+            cloud_storage: Default::default(),
         };
 
         let er = GameId::new("steam:elden_ring");

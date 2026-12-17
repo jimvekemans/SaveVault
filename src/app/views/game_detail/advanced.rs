@@ -3,6 +3,7 @@
 use super::GameAction;
 use crate::app::SaveVaultApp;
 use crate::app::trial_ui::TrialHistoryView;
+use crate::app::views::sync_rate_text;
 use crate::detect::version::detect_launcher_version_preview;
 use crate::game_version::{observe_installed_version_with_roots, provider_roots_for};
 use crate::models::{DetectionSource, GameEntry, SyncRate, VersionTracking};
@@ -11,7 +12,7 @@ use crate::safety::{SafetyBackup, list_safety_backups, safety_root};
 use crate::sync_engine::human_bytes;
 use crate::ui::{
     ActionButton, ButtonState, FormGrid, JizihubPalette, TrailingActionRow, card_title,
-    danger_zone_frame,
+    combo_box, danger_zone_frame, text_field,
 };
 use eframe::egui;
 
@@ -65,7 +66,7 @@ impl SaveVaultApp {
             .max_width(640.0)
             .compact_below(440.0)
             .show(ui, pal, |rows| {
-                rows.row("Check for changes:", |ui| {
+                rows.row("Check for changes", |ui| {
                     render_game_rate_combo(
                         ui,
                         global_rate,
@@ -73,7 +74,7 @@ impl SaveVaultApp {
                         &mut rate_changed,
                     );
                 });
-                rows.row("When I close the game:", |ui| {
+                rows.row("When I close the game", |ui| {
                     render_game_exit_combo(
                         ui,
                         global_exit,
@@ -146,8 +147,8 @@ impl SaveVaultApp {
             .max_width(640.0)
             .compact_below(440.0)
             .show(ui, pal, |rows| {
-                rows.row("Track versions:", |ui| {
-                    egui::ComboBox::from_id_salt("game_version_tracking")
+                rows.row("Track versions", |ui| {
+                    combo_box("game_version_tracking")
                         .selected_text(tracking.display_name())
                         .show_ui(ui, |ui| {
                             for mode in [
@@ -166,7 +167,7 @@ impl SaveVaultApp {
                         });
                 });
                 if tracking != VersionTracking::Off {
-                    rows.row("Detected by launcher:", |ui| match &launcher_ver {
+                    rows.value_row("Detected by launcher", |ui| match &launcher_ver {
                         Some(v) => {
                             ui.label(format!(
                                 "{} ({})",
@@ -177,13 +178,13 @@ impl SaveVaultApp {
                         None => {
                             ui.small(
                                 egui::RichText::new(
-                                    "Your launcher doesn't report versions — switch to Manual.",
+                                    "Your launcher doesn't report versions. Switch to Manual.",
                                 )
                                 .color(pal.text_3),
                             );
                         }
                     });
-                    rows.row("Manual version:", |ui| {
+                    rows.row("Manual version", |ui| {
                         let hint = if tracking == VersionTracking::Auto {
                             "Optional override (e.g. 0.7.2)"
                         } else {
@@ -198,7 +199,7 @@ impl SaveVaultApp {
                                 ui,
                                 |ui| {
                                     let resp = ui.add(
-                                        egui::TextEdit::singleline(draft)
+                                        text_field(draft)
                                             .hint_text(hint)
                                             .desired_width(ui.available_width()),
                                     );
@@ -288,7 +289,11 @@ impl SaveVaultApp {
                 card_title(ui, pal, "Safety backups");
             },
             |ui| {
-                if ui.small_button("Open safety backups folder").clicked() {
+                if ActionButton::ghost("Open folder")
+                    .compact()
+                    .show(ui, pal)
+                    .clicked()
+                {
                     actions.push(GameAction::OpenFolder(safety_root(&self.config)));
                 }
             },
@@ -324,6 +329,15 @@ impl SaveVaultApp {
     }
 }
 
+fn like_everything_else(global_rate: SyncRate) -> String {
+    let global = match global_rate {
+        SyncRate::Manual => "only when I click".to_string(),
+        SyncRate::OnStartup => "when SaveVault starts".to_string(),
+        every => sync_rate_text(every).to_lowercase(),
+    };
+    format!("Like everything else ({global})")
+}
+
 fn render_game_rate_combo(
     ui: &mut egui::Ui,
     global_rate: SyncRate,
@@ -331,27 +345,25 @@ fn render_game_rate_combo(
     rate_changed: &mut bool,
 ) {
     let current = match *rate {
-        None => format!("Like everything else ({})", global_rate.display_label()),
-        Some(r) => r.display_label(),
+        None => like_everything_else(global_rate),
+        Some(r) => sync_rate_text(r),
     };
-    egui::ComboBox::from_id_salt("game_sync_rate")
+    combo_box("game_sync_rate")
         .selected_text(current)
         .show_ui(ui, |ui| {
             *rate_changed |= ui
-                .selectable_value(
-                    rate,
-                    None,
-                    format!("Like everything else ({})", global_rate.display_label()),
-                )
+                .selectable_value(rate, None, like_everything_else(global_rate))
                 .changed();
-            for (val, text) in [
-                (SyncRate::OnStartup, "When SaveVault starts"),
-                (SyncRate::Manual, "Only when I click"),
-                (SyncRate::EveryMinutes(5), "Every 5 min"),
-                (SyncRate::EveryMinutes(15), "Every 15 min"),
-                (SyncRate::EveryMinutes(60), "Every hour"),
+            for choice in [
+                SyncRate::OnStartup,
+                SyncRate::Manual,
+                SyncRate::EveryMinutes(5),
+                SyncRate::EveryMinutes(15),
+                SyncRate::EveryMinutes(60),
             ] {
-                *rate_changed |= ui.selectable_value(rate, Some(val), text).changed();
+                *rate_changed |= ui
+                    .selectable_value(rate, Some(choice), sync_rate_text(choice))
+                    .changed();
             }
         });
 }
@@ -370,7 +382,7 @@ fn render_game_exit_combo(
         Some(true) => "Always take a snapshot".to_string(),
         Some(false) => "Do nothing".to_string(),
     };
-    egui::ComboBox::from_id_salt("game_exit_backup")
+    combo_box("game_exit_backup")
         .selected_text(text(*choice))
         .show_ui(ui, |ui| {
             for c in [None, Some(true), Some(false)] {
@@ -393,32 +405,25 @@ fn render_safety_backup_row(
                 .small()
                 .color(pal.text_3),
         );
-        if ui
-            .small_button("Put back")
+        if ActionButton::ghost("Put back").compact().show(ui, pal)
             .on_hover_text("Copies these files back into the save folder (a new safety backup of the current files is made first)")
             .clicked()
         {
             actions.push(GameAction::Undo(b.path.clone()));
         }
-        if ui.small_button("Show file").clicked() {
+        if ActionButton::ghost("Show file").compact().show(ui, pal).clicked() {
             actions.push(GameAction::OpenFolder(b.path.clone()));
         }
         if confirm_delete_safety.as_ref() == Some(&b.path) {
-            if ui
-                .small_button(
-                    egui::RichText::new("Delete?")
-                        .color(pal.error_fg)
-                        .strong(),
-                )
+            if ActionButton::danger("Delete?").compact().show(ui, pal)
                 .clicked()
             {
                 actions.push(GameAction::DeleteSafetyBackup(b.path.clone()));
             }
-            if ui.small_button("Cancel").clicked() {
+            if ActionButton::ghost("Cancel").compact().show(ui, pal).clicked() {
                 *confirm_delete_safety = None;
             }
-        } else if ui
-            .small_button(egui::RichText::new("Delete").color(pal.error_fg))
+        } else if ActionButton::quiet_danger("Delete").compact().show(ui, pal)
             .on_hover_text("Permanently delete this safety backup zip")
             .clicked()
         {
@@ -436,7 +441,7 @@ fn render_game_danger_zone(
     danger_zone_frame(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            egui::RichText::new("Danger Zone")
+            egui::RichText::new("Danger zone")
                 .strong()
                 .color(pal.error_fg),
         );

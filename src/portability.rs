@@ -2,8 +2,8 @@ use crate::chunker::normalize_rel_path;
 use crate::detect::{AUTO_ENABLE_CONFIDENCE, ConfigRoots, scan_installed_games};
 use crate::git_ops::{
     check_out_head, checkout_path_at_commit, clone_without_checkout,
-    init_or_open_local_repo, list_commits_for_path, mirror_remote_with_url,
-    pull_from_remote_with_url,
+    init_or_open_local_repo, integrate_bundle, list_commits_for_path,
+    mirror_remote_with_url, pull_from_remote_with_url,
 };
 use crate::models::GameId;
 use crate::models::{
@@ -310,6 +310,9 @@ fn clone_or_sync_source_into_local(
                 init_or_open_local_repo(local_repo_path, Some(src))?;
                 pull_from_remote_with_url(local_repo_path, auth, Some(src))?;
             }
+        } else if src_path.is_file() {
+            init_or_open_local_repo(local_repo_path, None)?;
+            integrate_bundle(local_repo_path, src_path, "import")?;
         } else {
             copy_dir_all(src_path, local_repo_path)?;
             init_or_open_local_repo(local_repo_path, None)?;

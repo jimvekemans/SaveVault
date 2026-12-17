@@ -114,7 +114,7 @@ Steam account IDs in Settings > Steam accounts.
   interrupted** and waits until you restore a snapshot. A profile switch that finished but was
   never recorded in the settings is undone the same way, so the files and the active profile
   always agree.
-  (Edits in the Save Editor are written the same way when the file is in a tracked game's save
+  (Edits in the Save editor are written the same way when the file is in a tracked game's save
   folder: not while the game runs, with a safety zip first. Any file is written only if it is
   still what the editor opened, atomically, and can optionally keep an in-place `<file>.sgm.bak`
   copy, which is excluded from git sync. The editor asks before it throws away unsaved edits.)
@@ -164,6 +164,25 @@ from the cloud catalog and restores each game's saves when that game is installe
 
 The cloud is optional. Without it everything works locally. With it, use GitHub (SSH key or
 token) or any git remote / folder (NAS, USB drive) as a custom remote.
+
+### Backups in your cloud storage
+
+Separate from sync, and usable without it: SaveVault can put a complete copy of your snapshot
+history (every game, profile, label and version pin) as one file in your own storage account.
+Google Drive is supported; others fit behind the same interface (`src/cloud_storage/`).
+
+- **Connect** in *Settings > Cloud*, or with `--storage-connect google-drive`. You sign in on
+  Google's page in your browser. SaveVault can only see the files it made itself, in a folder
+  called "SaveVault Backups", and nothing else in your Drive.
+- **Back up** when you click, every day or every week (while the app runs), or with
+  `--storage-backup` from a timer. Nothing is sent when nothing changed. Uploads go in parts, are
+  resumed after a hiccup, and are checked against the file's SHA-256. Snapshots carry on meanwhile.
+- **Keep** the newest 10 of each PC (adjustable). Older ones of that PC go to the trash of your
+  Drive, never straight to deletion; other PCs' backups are left alone.
+- **Restore** from the list in *Settings > Cloud*, or `--storage-download latest saves.bundle` and
+  `--reinstate saves.bundle`. The backup's history is added to the one on this PC and the newest saves
+  of both are put in place, after a safety zip. The file is a git bundle: `git clone saves.bundle` opens it
+  without SaveVault.
 
 ### Also included
 
@@ -243,8 +262,13 @@ save_game_manager                       open the desktop app
   --profiles <GAME>                     list profiles
   --new-profile <GAME> <NAME>           create an empty profile
   --switch-profile <GAME> <PROFILE>     swap the live saves to another profile
-  --reinstate [REPO_OR_PATH]            rebuild games and saves from a repository (running games are skipped)
+  --reinstate [REPO_OR_PATH]            rebuild games and saves from a repository or backup file (running games are skipped)
   --wrap <GAME> -- <command...>         newest saves here, run the game, snapshot when it closes
+  --storage-connect <PROVIDER>          sign in to your own cloud storage for backups (google-drive)
+  --storage-disconnect                  forget it on this PC (its backups stay)
+  --storage-backup [--force]            put the whole snapshot history there as one file
+  --storage-list                        list the backups in it, from every PC
+  --storage-download <BACKUP> <FILE>    fetch one (a name, or latest) to restore with --reinstate
   --import-ludusavi <FOLDER> [...]      list / import backups made by Ludusavi
   --compact-history <DAYS>              fold snapshots older than DAYS into one (labelled ones stay)
   --trial-start <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--revert manual|game|app] [--track]
@@ -254,7 +278,7 @@ save_game_manager                       open the desktop app
   --allow-public-repo                   with --sync*, --wrap: upload to a PUBLIC GitHub repository anyway
   --json                                JSON on stdout for --status, --sync*, --history, --versions,
                                         --game-version, --restore, --wrap, --compact-history,
-                                        --import-ludusavi, --trial-start, --trial-status, --trial-end,
+                                        --import-ludusavi, --storage-backup, --storage-list, --trial-start, --trial-status, --trial-end,
                                         --doctor, --explain-config, --delete-snapshot, --delete-backup
   --config <FILE>                       use another config.json (the file must exist)
   --preview-file <FILE>                 only with --scan / --detect: write the plan, change nothing
@@ -343,13 +367,13 @@ writes the catalog without the list of what was deleted. A PC that has this vers
 in its own settings and writes it back with its next catalog, so an older PC cannot make it forget;
 it cannot make an older PC delete anything, though, and may hand a deleted item back to a PC that
 had not yet heard of it, until a PC with this version has synced.
-Looking at a shared repository (Import > Shared Repository) keeps one copy per address in the
+Looking at a shared repository (Import & restore > Shared repository) keeps one copy per address in the
 `external_repo_cache` folder of SaveVault's data folder, an exact mirror of that address, never
 mixed with another.
 
 ### Moving from Ludusavi
 
-The same import is in the app under *Import & Restore > Move over from Ludusavi*.
+The same import is in the app under *Import & restore > Ludusavi backups*.
 
 `--import-ludusavi <folder>` reads a Ludusavi backup folder (plain folders or zip, full and
 differential backups) and shows which tracked game each backup belongs to. Importing lays the
@@ -404,6 +428,7 @@ flowchart TD
 | `src/config.rs`, `src/config/edits.rs`, `src/models.rs`, `src/instance.rs` | Data models (`Provider`, `GameId`, `AppConfig`), atomic `0600` config writes, schema migration with secret-redacted backup (a newer schema is refused, never rewritten), credentials in `secrets.json`, `ConfigEdits` (what a job changed, put onto the current settings), cross-process `flock` locks (job lock beside the repository). |
 | `src/tombstones.rs` | What was deleted (profile, game, label, version pin) and when, kept in the catalog and in each PC's settings so the other PCs delete it too. |
 | `src/remote_guard.rs` | Reads whether the GitHub repository is private before saves are uploaded; refuses a public one unless confirmed. |
+| `src/cloud_storage/` | Backups of the whole history in the player's own storage: the `StorageProvider` (signing in) and `BackupStore` (files) ports, packing, retention, checked downloads, an in-memory fake, and `google_drive/` (OAuth with PKCE in the player's browser, resumable uploads). |
 | `src/steam_accounts.rs` | Steam3 AccountID / SteamID64 canonicalization, `loginusers.vdf` / `userdata` discovery, and multi-account save subfolder splitting. |
 | `src/pattern.rs` | Include / exclude matching (globs, case-insensitive, built-in excludes incl. `.sgm.bak`). |
 | `src/chunker.rs`, `src/portability.rs`, `src/save_editor.rs`, `src/auth.rs`, `src/autostart.rs`, `src/theme.rs`, `src/logo.rs` | Large-file splitting, imports and reinstatement, atomic save viewer/editor, GitHub auth, login autostart (AppImage-aware), visuals. |
@@ -425,11 +450,12 @@ Repositories written by earlier versions are read as-is: nothing is moved.
 | Path | Content |
 |---|---|
 | `~/.config/save_game_manager/config.json` | settings and game list (`0600`) |
-| `~/.config/save_game_manager/secrets.json` | GitHub token and/or credential-bearing custom remote URL, only if set (`0600`) |
+| `~/.config/save_game_manager/secrets.json` | GitHub token, credential-bearing custom remote URL and cloud storage sign-in, only if set (`0600`) |
 | `~/.config/save_game_manager/retroarch_kbm_profiles.json` | RetroArch KBM profile assignments used by the bridge |
 | `~/.local/share/save_game_manager/repo` | local snapshot repository |
 | `~/.local/share/save_game_manager/safety_backups/` | zips taken before files are replaced |
 | `~/.local/share/save_game_manager/history_backups/` | full git bundles written before history compaction |
+| `~/.local/share/save_game_manager/cloud_storage/` | a backup while it is being sent, and the last one fetched to restore from |
 | `~/.local/share/save_game_manager/detection/` | save location database index |
 | `~/.local/share/save_game_manager/registry/` | staged registry exports per game |
 | `~/.local/share/save_game_manager/restored_saves/` | default fallback directory when reinstating unmapped games |
@@ -449,6 +475,20 @@ PATH; the release packages bring their own (see below).
 ```bash
 cargo run --release
 ```
+
+**Signing in to Google Drive** needs an OAuth client, which is not in this repository. Without one
+everything else works and *Connect Google Drive* says what is missing. To make one, in the
+[Google Cloud console](https://console.cloud.google.com/): enable the *Google Drive API*, set up the
+consent screen with the scope `.../auth/drive.file`, publish it ("In production"; while it is in
+"Testing", Google ends every sign-in after 7 days), and create an OAuth client of the type **Desktop app**
+(a "Web application" client is refused). Then set it when you build, or when you run `--storage-connect`:
+
+```bash
+SAVEVAULT_GOOGLE_CLIENT_ID=... SAVEVAULT_GOOGLE_CLIENT_SECRET=... cargo build --release
+```
+
+The release workflow reads both from the repository secrets of the same names. A desktop client's
+secret ends up in every copy of the program, so never use the client of a website or server here.
 
 Packages (each script has `--help`):
 
@@ -527,7 +567,11 @@ Ludusavi and uses the Ludusavi manifest; see [THIRD_PARTY_NOTICES.md](./THIRD_PA
   macOS; minimal Linux systems may need the `openssh` package). Token sign-in needs nothing.
 - The app menu entry (Settings > "Show SaveVault in the app menu") exists on Linux only and
   is off until you switch it on.
-- The GitHub token is stored in a user-only file, not in the OS keyring.
+- The GitHub token and the cloud storage sign-in are stored in a user-only file, not in the OS
+  keyring.
+- Backups in cloud storage are not encrypted by SaveVault; whoever can open your Drive can read
+  them. The Google Drive support is tested against a stand-in server that answers as Google
+  documents.
 - The save location database cannot know every game; unknown games rely on the smart scan or
   on learning from a play session.
 - Registry saves are exported per game from Wine / Proton prefixes (tested) and through the

@@ -9,7 +9,7 @@ use crate::sync_engine::human_bytes;
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, ButtonState, CardHeader, Disclosure,
     DisclosureState, JizihubPalette, Noun, TrailingActionRow, UiDensity, panel_frame,
-    plural,
+    plural, text_field,
 };
 use eframe::egui;
 use std::collections::{BTreeSet, HashMap};
@@ -136,15 +136,6 @@ impl SaveVaultApp {
                 },
             );
 
-            if let Some(total) = &grand_summary {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!("Tracked total: {total}"))
-                        .monospace()
-                        .small()
-                        .color(pal.text_2),
-                );
-            }
         });
 
         if find_clicked {
@@ -234,7 +225,7 @@ impl SaveVaultApp {
 
         panel_frame(pal, UiDensity::from_width(ui.available_width())).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let mut header = CardHeader::new("Steam Accounts").subtitle(
+            let mut header = CardHeader::new("Steam accounts").subtitle(
                 "Label Steam account IDs globally (accepts 32-bit Account IDs or 17-digit SteamID64s). Labels apply across every multi-account or family-shared Steam game.",
             );
             if let Some(badge) = badge_text.as_deref() {
@@ -334,7 +325,7 @@ impl SaveVaultApp {
         let row_h = ui.spacing().interact_size.y;
         let response = ui.add_sized(
             egui::vec2(label_w, row_h),
-            egui::TextEdit::singleline(draft)
+            text_field(draft)
                 .hint_text("e.g. Alice, Kids, My Main")
                 .desired_width(label_w),
         );
@@ -346,7 +337,12 @@ impl SaveVaultApp {
             LabelEdit::Unchanged
         };
         let has_label = self.config.steam_account_label(account).is_some();
-        if has_label && ui.small_button("Clear").clicked() {
+        if has_label
+            && ActionButton::ghost("Clear")
+                .compact()
+                .show(ui, pal)
+                .clicked()
+        {
             return LabelEdit::Cleared;
         }
         edit
@@ -365,16 +361,16 @@ impl SaveVaultApp {
             .min(260.0)
             .min(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label("Add account ID:");
+            ui.label(egui::RichText::new("Add account").color(pal.text_2));
             ui.add_sized(
                 egui::vec2(add_id_w, row_h),
-                egui::TextEdit::singleline(&mut self.new_steam_account_id)
+                text_field(&mut self.new_steam_account_id)
                     .hint_text("Account ID or SteamID64")
                     .desired_width(add_id_w),
             );
             ui.add_sized(
                 egui::vec2(add_label_w, row_h),
-                egui::TextEdit::singleline(&mut self.new_steam_account_label)
+                text_field(&mut self.new_steam_account_label)
                     .hint_text("Label")
                     .desired_width(add_label_w),
             );
@@ -486,7 +482,7 @@ fn render_stores_card_header(
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
-            CardHeader::new("Game Stores").show(ui, pal);
+            CardHeader::new("Game stores").show(ui, pal);
         },
         |ui| {
             if ActionButton::secondary("Find games now")
@@ -497,12 +493,7 @@ fn render_stores_card_header(
                 *find_clicked = true;
             }
             if let Some(summary) = grand_summary {
-                ui.label(
-                    egui::RichText::new(summary)
-                        .monospace()
-                        .small()
-                        .color(pal.text_3),
-                );
+                ui.label(egui::RichText::new(summary).small().color(pal.text_3));
             }
         },
     );
@@ -597,7 +588,6 @@ impl StoreSummaryParts {
         pal: &JizihubPalette,
     ) -> egui::text::LayoutJob {
         let small_font = egui::TextStyle::Small.resolve(ui.style());
-        let mono_small = egui::FontId::monospace(small_font.size);
         let mut job = egui::text::LayoutJob::default();
         let mut has_prev = false;
         if let Some(p) = self.count_part {
@@ -616,7 +606,11 @@ impl StoreSummaryParts {
                     egui::TextFormat::simple(small_font.clone(), pal.text_3),
                 );
             }
-            job.append(&s, 0.0, egui::TextFormat::simple(mono_small, pal.text_2));
+            job.append(
+                &s,
+                0.0,
+                egui::TextFormat::simple(small_font.clone(), pal.text_2),
+            );
             has_prev = true;
         }
         if has_prev {
@@ -753,7 +747,7 @@ fn render_library_folders(
                         let mut path_str = path.display().to_string();
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut path_str)
+                                text_field(&mut path_str)
                                     .desired_width(ui.available_width()),
                             )
                             .changed()

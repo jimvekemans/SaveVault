@@ -7,7 +7,9 @@ use super::*;
 use crate::game_version::VersionMismatch;
 use crate::models::{TrialRevert, TrialSession};
 use crate::trial::{self, ChangeKind, TrialChange, TrialEnd, TrialOptions};
-use crate::ui::{ActionButton, Badge, ButtonState, Noun, glass_frame_2, plural};
+use crate::ui::{
+    ActionButton, Badge, ButtonState, Dialog, Noun, card_title, glass_frame_2, plural,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckpointStage {
@@ -151,34 +153,29 @@ impl SaveVaultApp {
         let busy = self.busy;
         let mut start = false;
         let mut cancel = false;
-        egui::Window::new("Use this save temporarily")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.strong(format!("Try this save of {game_name}?"));
-                render_trial_dialog_meta(ui, pal, dialog, running);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let ready = !busy && !running && dialog.preview.is_some();
-                    if ActionButton::primary("Use temporarily")
-                        .state(ButtonState::from(ready))
-                        .show(ui, pal)
-                        .clicked()
-                    {
-                        start = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+        let title = format!("Try this save of {game_name} for a while?");
+        let window = Dialog::new(&title).show(ctx, pal, |ui| {
+            render_trial_dialog_meta(ui, pal, dialog, running);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let ready = !busy && !running && dialog.preview.is_some();
+                if ActionButton::primary("Use temporarily")
+                    .state(ButtonState::from(ready))
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    start = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
             });
+        });
         if start {
             if let Some(d) = self.trial_dialog.take() {
                 self.begin_trial(d);
             }
-        } else if cancel {
+        } else if cancel || window.is_dismissed() {
             self.trial_dialog = None;
         }
     }
@@ -538,7 +535,7 @@ impl SaveVaultApp {
             return;
         }
         let Some(ids) = self.close.prompt.clone() else {
-            render_closing_spinner_window(ctx);
+            render_closing_spinner_window(ctx, pal);
             return;
         };
         let names: Vec<String> = ids
@@ -606,7 +603,7 @@ impl SaveVaultApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    Badge::accent("TRIAL").show(ui, pal);
+                    Badge::accent("Trial").show(ui, pal);
                     ui.strong("Using an older save temporarily");
                 });
                 ui.label(egui::RichText::new(&trial.source_label).color(pal.text_2));
@@ -685,7 +682,7 @@ impl SaveVaultApp {
                     .color(pal.text_3),
             );
             if cp.added + cp.changed + cp.removed > 0
-                && ui.small_button("Show changes").clicked()
+                && ActionButton::ghost("Show changes").compact().show(ui, pal).clicked()
             {
                 actions.push(GameAction::TrialShowChanges(
                     trial_id.to_string(),
@@ -693,18 +690,13 @@ impl SaveVaultApp {
                 ));
             }
             if finished && has_files {
-                if ui
-                    .add_enabled(can_apply, egui::Button::new("Put result back").small())
+                if ActionButton::ghost("Put result back").compact().state(ButtonState::from(can_apply)).show(ui, pal)
                     .on_hover_text("Copy these files into the save folder (your current files are zipped first)")
                     .clicked()
                 {
                     actions.push(GameAction::TrialPutBack(trial_id.to_string(), cp.n));
                 }
-                if ui
-                    .add_enabled(
-                        can_apply,
-                        egui::Button::new("Save as new profile").small(),
-                    )
+                if ActionButton::ghost("Save as new profile").compact().state(ButtonState::from(can_apply)).show(ui, pal)
                     .on_hover_text(
                         "Keep these files as their own profile and switch to it",
                     )
@@ -735,7 +727,7 @@ impl SaveVaultApp {
     ) {
         let TrialHistoryView { game, actions } = view;
         ui.add_space(10.0);
-        ui.strong("Temporary trials");
+        card_title(ui, pal, "Temporary trials");
         ui.small(
             egui::RichText::new(
                 "Use a snapshot temporarily from the Timeline. When \"Track the game's changes\" is on, what the game changed is kept here (this PC only).",
@@ -743,7 +735,7 @@ impl SaveVaultApp {
             .color(pal.text_3),
         );
         if game.trial_history.is_empty() {
-            ui.small("No recorded trials yet.");
+            ui.small(egui::RichText::new("None yet.").color(pal.text_3));
             return;
         }
         for t in &game.trial_history {
@@ -757,8 +749,9 @@ impl SaveVaultApp {
                             .to_string(),
                     );
                     Badge::subtle(&t.outcome).show(ui, pal);
-                    if ui
-                        .small_button("Delete")
+                    if ActionButton::ghost("Delete")
+                        .compact()
+                        .show(ui, pal)
                         .on_hover_text("Delete this record and its copies")
                         .clicked()
                     {
@@ -794,17 +787,13 @@ enum ClosePromptChoice {
     CancelClosing,
 }
 
-fn render_closing_spinner_window(ctx: &egui::Context) {
-    egui::Window::new("Closing SaveVault")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Putting your saves back before closing...");
-            });
+fn render_closing_spinner_window(ctx: &egui::Context, pal: &JizihubPalette) {
+    Dialog::new("Closing SaveVault").show(ctx, pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Putting your saves back before closing...");
         });
+    });
 }
 
 fn render_close_running_prompt(
@@ -813,13 +802,8 @@ fn render_close_running_prompt(
     names: &[String],
 ) -> Option<ClosePromptChoice> {
     let mut choice = None;
-    egui::Window::new("A game is still running")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.set_max_width(520.0);
-            ui.strong(names.join(", "));
+    let window = Dialog::new("A game is still running").show(ctx, pal, |ui| {
+ui.strong(names.join(", "));
             ui.label(
                 egui::RichText::new(
                     "is using an older save temporarily, set to revert when SaveVault closes, but the game is still running.",
@@ -849,6 +833,9 @@ fn render_close_running_prompt(
                 }
             });
         });
+    if window.is_dismissed() {
+        choice = Some(ClosePromptChoice::CancelClosing);
+    }
     choice
 }
 

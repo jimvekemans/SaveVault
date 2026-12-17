@@ -1,8 +1,10 @@
 pub mod app;
 pub mod auth;
 pub mod autostart;
+pub mod browser;
 pub mod chunker;
 pub mod cli;
+pub mod cloud_storage;
 pub mod config;
 pub mod context;
 pub mod detect;

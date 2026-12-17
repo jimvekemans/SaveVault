@@ -11,6 +11,7 @@ pub(super) mod onboarding;
 pub(super) mod settings;
 
 use crate::app::draft_text::FieldFocus;
+use crate::models::SyncRate;
 use eframe::egui;
 
 /// What a text field did in this frame, for [`crate::app::draft_text::DraftText`]: Escape
@@ -24,5 +25,15 @@ pub(super) fn field_focus(ui: &egui::Ui, response: &egui::Response) -> FieldFocu
         FieldFocus::Typing
     } else {
         FieldFocus::Idle
+    }
+}
+
+/// How the window words a schedule, the same in a dropdown's list and in its closed state.
+fn sync_rate_text(rate: SyncRate) -> String {
+    match rate {
+        SyncRate::OnStartup => "When SaveVault starts".to_string(),
+        SyncRate::Manual => "Only when I click".to_string(),
+        SyncRate::EveryMinutes(60) => "Every hour".to_string(),
+        SyncRate::EveryMinutes(minutes) => format!("Every {minutes} min"),
     }
 }

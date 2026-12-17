@@ -6,6 +6,7 @@
 
 mod background_load;
 mod cloud_draft;
+mod cloud_storage_ui;
 mod draft_text;
 mod editor_rules;
 mod job_rules;
@@ -25,6 +26,7 @@ use crate::auth::{
     RepoEnsureResult, ensure_remote_repo_exists, read_public_key_for_private_key,
     remote_url_for_auth, upload_ssh_public_key_to_github, verify_github_token,
 };
+use crate::browser::{open_external_url, validate_external_url};
 use crate::config::ConfigEdits;
 use crate::context::{AppContext, HostDirs};
 use crate::detect::db::{Refresh, SaveDb, UpdateOutcome, update_database};
@@ -78,7 +80,7 @@ use crate::sync_engine::{
 };
 use crate::ui::{
     self as theme, ActionButton, Badge, BadgeStyle, ButtonState, CollapsiblePanelState,
-    JizihubPalette, Noun, PillSelection, ScrollWheelBehavior, SegmentedPill,
+    Dialog, JizihubPalette, Noun, PillSelection, ScrollWheelBehavior, SegmentedPill,
     SplitHeader, UiDensity, page_title, plural,
 };
 use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
@@ -336,6 +338,8 @@ enum JobPayload {
     },
     /// Timeline / file lists for the selected game should be reloaded.
     Refresh,
+    /// The history is packed for cloud storage, or need not be.
+    StorageBackupPrepared(Box<crate::cloud_storage::Preparation>),
     /// A snapshot label was saved: its editor can close.
     LabelSaved,
     /// A profile was renamed: its name field can close.
@@ -705,6 +709,8 @@ pub struct SaveVaultApp {
     restore_dialog: Option<RestoreDialog>,
     /// Set while the player is asked whether saves may go to a public GitHub repository.
     public_repo_prompt: Option<PublicRepoPrompt>,
+    /// Signing in to cloud storage and moving backups to and from it.
+    cloud_storage: cloud_storage_ui::CloudStorageState,
     delete_snapshot_dialog: Option<DeleteSnapshotDialog>,
     purge_game_dialog: Option<GameId>,
     /// "Restore All" waiting for the user to confirm it.
@@ -854,36 +860,6 @@ struct CaptureRequest {
     started: Instant,
     requested: bool,
     done: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// Ensures an outbound browser URL uses HTTP(S) without control chars or shell metacharacters.
-pub(crate) fn validate_external_url(url: &str) -> Result<&str> {
-    if url.is_empty()
-        || (!url.starts_with("https://") && !url.starts_with("http://"))
-        || url.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '"' | '`')
-        })
-    {
-        anyhow::bail!("Refusing unsafe external URL: {url}");
-    }
-    Ok(url)
-}
-
-fn open_external_url(url: &str) {
-    let Ok(safe_url) = validate_external_url(url) else {
-        crate::log::warn("ui", &format!("Blocked unsafe external URL: {url}"));
-        return;
-    };
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(safe_url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(safe_url).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", "", safe_url])
-        .spawn();
 }
 
 fn open_folder(path: &Path) {
@@ -1068,6 +1044,7 @@ impl SaveVaultApp {
             editing_label_text: String::new(),
             restore_dialog: None,
             public_repo_prompt: None,
+            cloud_storage: cloud_storage_ui::CloudStorageState::default(),
             delete_snapshot_dialog: None,
             purge_game_dialog: None,
             restore_all_dialog: None,
@@ -1633,29 +1610,22 @@ impl SaveVaultApp {
         let question = editor_rules::discard_question(&file, &waiting);
         let mut discard = false;
         let mut keep = false;
-        egui::Window::new("Unsaved changes")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(480.0);
-                ui.strong("Discard your changes?");
-                ui.add_space(6.0);
-                ui.label(question);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ActionButton::primary("Keep editing")
-                        .show(ui, pal)
-                        .clicked()
-                    {
-                        keep = true;
-                    }
-                    if ui.button("Discard my changes").clicked() {
-                        discard = true;
-                    }
-                });
+        let window = Dialog::new("Discard your changes?").show(ctx, pal, |ui| {
+            ui.label(question);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ActionButton::primary("Keep editing")
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    keep = true;
+                }
+                if ui.button("Discard my changes").clicked() {
+                    discard = true;
+                }
             });
-        if keep {
+        });
+        if keep || window.is_dismissed() {
             self.editor_prompt.keep_editing();
         } else if discard {
             self.save_editor.dirty = false;
@@ -1881,9 +1851,9 @@ impl SaveVaultApp {
         self.busy = true;
         self.busy_title = title.clone();
         self.rx = Some(rx);
-        self.status_message = format!("{title}...");
+        self.status_message = job_rules::progress_message(&title);
         self.status_tone = StatusTone::Normal;
-        self.push_log(LogLevel::Info, "job", format!("{title}..."));
+        self.push_log(LogLevel::Info, "job", job_rules::progress_message(&title));
 
         std::thread::spawn(move || {
             let event = match run_catching(|| work(&mut cfg, &ctx)) {
@@ -2061,6 +2031,10 @@ impl SaveVaultApp {
                             self.handle_payload(out.payload);
                             if !out.message.is_empty() {
                                 self.set_status_with_tone(out.message, out.tone);
+                            } else if self.status_message
+                                == job_rules::progress_message(&title)
+                            {
+                                self.status_message = "Ready.".to_string();
                             }
                         }
                         Err(err) => {
@@ -2282,6 +2256,9 @@ impl SaveVaultApp {
     fn handle_payload(&mut self, payload: JobPayload) {
         match payload {
             JobPayload::None | JobPayload::Refresh => {}
+            JobPayload::StorageBackupPrepared(preparation) => {
+                self.send_storage_backup(*preparation);
+            }
             JobPayload::LabelSaved => {
                 self.editing_label_commit = None;
                 self.invalidate_timeline();
@@ -2875,6 +2852,10 @@ impl SaveVaultApp {
                 title: "Scheduled check".to_string(),
                 kind: SyncKind::Automatic,
             });
+        }
+        // After the snapshots, so it holds them.
+        if !self.busy {
+            self.start_storage_backup_if_due();
         }
     }
 
@@ -3947,14 +3928,12 @@ impl SaveVaultApp {
             crate::ui::ViewportClass::Medium => "Back up all",
             crate::ui::ViewportClass::Wide => "Back up everything",
         };
-        let btn_resp = if spec.active_tab == AppTab::Games {
-            ActionButton::primary(btn_label)
-        } else {
-            ActionButton::secondary(btn_label)
-        }
-        .state(spec.backup_state)
-        .show(ui, pal)
-        .on_hover_text("Snapshot every tracked game now (only what changed is stored)");
+        let btn_resp = ActionButton::secondary(btn_label)
+            .state(spec.backup_state)
+            .show(ui, pal)
+            .on_hover_text(
+                "Snapshot every tracked game now (only what changed is stored)",
+            );
         let clicked = btn_resp.clicked();
         let mut combined_rect = btn_resp.rect;
         if let Some(busy_title) = spec.busy_title {
@@ -4014,7 +3993,6 @@ impl SaveVaultApp {
                 (true, false) => Some(self.busy_title.as_str()),
                 (true, true) => Some(waiting_title.as_str()),
             };
-            let active_tab_before = self.active_tab;
             let mut active_tab = self.active_tab;
             let mut backup_clicked = false;
             let mut left_settings = false;
@@ -4043,7 +4021,6 @@ impl SaveVaultApp {
                         pal,
                         TopBarActionSpec {
                             vp,
-                            active_tab: active_tab_before,
                             busy_title,
                             backup_state,
                         },
@@ -4070,18 +4047,18 @@ impl SaveVaultApp {
 
     fn cloud_status_badge(&self) -> (String, BadgeStyle) {
         if self.cloud_needs_sign_in {
-            ("CLOUD: SIGN-IN NEEDED".to_string(), BadgeStyle::Subtle)
+            ("Cloud: sign-in needed".to_string(), BadgeStyle::Subtle)
         } else if !self.config.remote_configured() {
-            ("ON THIS PC ONLY".to_string(), BadgeStyle::Subtle)
+            ("On this PC only".to_string(), BadgeStyle::Subtle)
         } else if !self.config.sync_enabled {
-            ("CLOUD: PAUSED".to_string(), BadgeStyle::Subtle)
+            ("Cloud: paused".to_string(), BadgeStyle::Subtle)
         } else if self.unpushed > 0 {
             (
-                format!("CLOUD: {} TO UPLOAD", self.unpushed),
+                format!("Cloud: {} to upload", self.unpushed),
                 BadgeStyle::Accent,
             )
         } else {
-            ("CLOUD: IN SYNC".to_string(), BadgeStyle::Accent)
+            ("Cloud: in sync".to_string(), BadgeStyle::Accent)
         }
     }
 
@@ -4117,25 +4094,24 @@ impl SaveVaultApp {
                 |ui| {
                     Badge::new(&cloud_text, cloud_style).show(ui, pal);
                     if cloud_needs_sign_in
-                        && ui
-                            .small_button(if vp.is_compact() {
+                        && ActionButton::ghost(if vp.is_compact() {
                                 "Fix"
                             } else {
                                 "Fix in Settings"
-                            })
+                            }).compact().show(ui, pal)
                             .on_hover_text("Your snapshots have a cloud repository, but SaveVault has no working sign-in for it. Snapshots are kept on this PC until that is fixed.")
                             .clicked()
                     {
                         open_cloud_settings = true;
                     }
-                    Badge::subtle(&format!("{protected}/{enabled_count} PROTECTED"))
+                    Badge::subtle(&format!("{protected} of {enabled_count} protected"))
                         .show(ui, pal);
                     if playing_count > 0 {
-                        Badge::accent(&format!("{playing_count} PLAYING")).show(ui, pal);
+                        Badge::accent(&format!("{playing_count} playing")).show(ui, pal);
                     }
                     if let Some(notice) = &watcher_notice {
                         ui.scope(|ui| {
-                            Badge::accent("AUTO-BACKUP PAUSED").show(ui, pal);
+                            Badge::accent("Auto-backup paused").show(ui, pal);
                         })
                         .response
                         .on_hover_text(notice);
@@ -4278,14 +4254,8 @@ impl SaveVaultApp {
             Cancel,
         }
         let mut choice: Option<RemoveChoice> = None;
-        egui::Window::new("Remove Game")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.strong(format!("Stop tracking {}?", game.name));
-                ui.add_space(6.0);
+        let title = format!("Stop tracking {}?", game.name);
+        let window = Dialog::new(&title).show(ctx, pal, |ui| {
                 ui.label("Your save files on disk are never deleted by this.");
                 ui.label(
                     egui::RichText::new(format!("Snapshots folder: {}", subpath.display()))
@@ -4325,6 +4295,9 @@ impl SaveVaultApp {
                 });
             });
 
+        if window.is_dismissed() {
+            choice = Some(RemoveChoice::Cancel);
+        }
         match choice {
             Some(RemoveChoice::KeepBackups) => {
                 self.confirm_remove_game(target_id, SnapshotFolder::Keep)
@@ -4361,13 +4334,8 @@ impl SaveVaultApp {
         let mut confirm = false;
         let mut cancel = false;
 
-        egui::Window::new("Delete snapshot permanently")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.strong(format!("Delete this snapshot of {game_name}?"));
+        let title = format!("Delete this snapshot of {game_name}?");
+        let window = Dialog::new(&title).show(ctx, pal, |ui| {
                 ui.small(
                     egui::RichText::new(format!("Profile: {} · {}", dialog.profile_name, dialog.commit.short_hash))
                         .color(pal.text_3),
@@ -4436,7 +4404,7 @@ impl SaveVaultApp {
                     d.commit.commit_hash,
                 );
             }
-        } else if cancel {
+        } else if cancel || window.is_dismissed() {
             self.delete_snapshot_dialog = None;
         }
     }
@@ -4467,18 +4435,12 @@ impl SaveVaultApp {
         }
         let mut choice: Option<PurgeChoice> = None;
 
-        egui::Window::new("Delete all backups for game")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(540.0);
-                ui.strong(format!(
-                    "Permanently delete all SaveVault backups for {} ({})?",
-                    game.name,
-                    game.provider.display_name()
-                ));
-                ui.add_space(6.0);
+        let title = format!(
+            "Delete all backups of {} ({})?",
+            game.name,
+            game.provider.display_name()
+        );
+        let window = Dialog::new(&title).show(ctx, pal, |ui| {
                 ui.label(
                     egui::RichText::new(format!(
                         "Repository folder: {} · {} · {}",
@@ -4493,7 +4455,7 @@ impl SaveVaultApp {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "This permanently erases every snapshot and the full git history across all profiles, all safety backup zips, and all trial logs — locally and in the cloud if enabled. It cannot be undone.",
+                        "This permanently erases every snapshot and the full git history across all profiles, all safety backup zips, and all trial logs, on this PC and in the cloud if enabled. It cannot be undone.",
                     )
                     .color(pal.warn_fg),
                 );
@@ -4528,6 +4490,9 @@ impl SaveVaultApp {
                 });
             });
 
+        if window.is_dismissed() {
+            choice = Some(PurgeChoice::Cancel);
+        }
         match choice {
             Some(PurgeChoice::KeepTracked) => {
                 self.start_purge_game(target_id, GameTracking::KeepTracked)
@@ -4548,14 +4513,7 @@ impl SaveVaultApp {
         };
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("Restore everything")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.strong("Restore every game from the repository?");
-                ui.add_space(6.0);
+        let window = Dialog::new("Restore every game from the repository?").show(ctx, pal, |ui| {
                 ui.label(
                     "Saves on this PC are replaced by the repository's copy, including newer ones. Games with no save folder here are restored into:",
                 );
@@ -4589,7 +4547,7 @@ impl SaveVaultApp {
             if let Some(request) = self.restore_all_dialog.take() {
                 self.start_reinstate(request.source, request.fallback_dir);
             }
-        } else if cancel {
+        } else if cancel || window.is_dismissed() {
             self.restore_all_dialog = None;
         }
     }
@@ -4602,13 +4560,8 @@ impl SaveVaultApp {
         };
         let warning = crate::remote_guard::public_repository_warning(&prompt.repo);
         let (mut agree, mut decline) = (false, false);
-        egui::Window::new("Public GitHub repository")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.colored_label(pal.warn_fg, warning);
+        let window = Dialog::new("This GitHub repository is public").show(ctx, pal, |ui| {
+ui.colored_label(pal.warn_fg, warning);
                 ui.add_space(6.0);
                 ui.label(
                     "The safest choice is to make the repository private on GitHub. Use it as it is only if you want everyone to see your saves.",
@@ -4628,7 +4581,7 @@ impl SaveVaultApp {
             });
         if agree {
             self.confirm_public_repo();
-        } else if decline {
+        } else if decline || window.is_dismissed() {
             self.public_repo_prompt = None;
         }
     }
@@ -4670,13 +4623,8 @@ impl SaveVaultApp {
         let running = self.running.contains(&dialog.game_id);
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("Restore snapshot")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(520.0);
-                ui.strong(format!("Restore {game_name} to this point?"));
+        let title = format!("Restore {game_name} to this point?");
+        let window = Dialog::new(&title).show(ctx, pal, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -4731,7 +4679,7 @@ impl SaveVaultApp {
             if let Some(d) = self.restore_dialog.take() {
                 self.start_rollback(d.game_id, d.commit.commit_hash);
             }
-        } else if cancel {
+        } else if cancel || window.is_dismissed() {
             self.restore_dialog = None;
         }
     }
@@ -4788,6 +4736,7 @@ impl eframe::App for SaveVaultApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_abandoned_drafts();
         self.poll_jobs(ctx);
+        self.poll_cloud_storage(ctx);
         self.poll_watcher();
         self.poll_ssh_preview(ctx);
         self.poll_storage_stats(ctx);
@@ -4897,7 +4846,6 @@ impl eframe::App for SaveVaultApp {
 
 struct TopBarActionSpec<'a> {
     vp: crate::ui::ViewportClass,
-    active_tab: AppTab,
     busy_title: Option<&'a str>,
     backup_state: ButtonState,
 }
@@ -5071,21 +5019,16 @@ fn top_bar_tab_label(
         AppTab::Import => match vp {
             crate::ui::ViewportClass::Compact => "Import".to_string(),
             crate::ui::ViewportClass::Medium | crate::ui::ViewportClass::Wide => {
-                "Import & Restore".to_string()
+                "Import & restore".to_string()
             }
         },
         AppTab::SaveEditor => match vp {
             crate::ui::ViewportClass::Compact => "Editor".to_string(),
             crate::ui::ViewportClass::Medium | crate::ui::ViewportClass::Wide => {
-                "Save Editor".to_string()
+                "Save editor".to_string()
             }
         },
-        AppTab::Logs => match vp {
-            crate::ui::ViewportClass::Compact => "Logs".to_string(),
-            crate::ui::ViewportClass::Medium | crate::ui::ViewportClass::Wide => {
-                "Activity".to_string()
-            }
-        },
+        AppTab::Logs => "Activity".to_string(),
         AppTab::Settings => "Settings".to_string(),
     }
 }
@@ -5207,7 +5150,6 @@ mod tests {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     let mut active = AppTab::Games;
-                                    let active_before = active;
                                     egui::Sides::new().shrink_left().height(30.0).show(
                                         ui,
                                         |ui| {
@@ -5233,7 +5175,6 @@ mod tests {
                                                     &pal,
                                                     TopBarActionSpec {
                                                         vp,
-                                                        active_tab: active_before,
                                                         busy_title: None,
                                                         backup_state:
                                                             ButtonState::Enabled,

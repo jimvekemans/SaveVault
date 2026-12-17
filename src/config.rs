@@ -2,6 +2,7 @@ mod edits;
 
 pub use edits::{ConfigEdits, Owner};
 
+use crate::cloud_storage::CloudStorageSettings;
 use crate::models::{
     AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform,
     Provider, RemoteUrl, Secret, SyncRate, default_retroarch_binary,
@@ -66,6 +67,7 @@ pub fn default_config() -> AppConfig {
         categories: Vec::new(),
         version_checkpoints: Vec::new(),
         public_remote_confirmed: None,
+        cloud_storage: CloudStorageSettings::default(),
     }
 }
 
@@ -147,6 +149,9 @@ struct SecretStore {
     /// A custom remote whose URL embeds a password or token (`https://user:secret@host/...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_remote_url: Option<RemoteUrl>,
+    /// The sign-in of the cloud storage that holds backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_storage_credential: Option<Secret>,
 }
 
 /// True when `url` carries a password or token in its user-info part.
@@ -290,6 +295,13 @@ fn redact_config_json_secrets(raw: &str) -> Option<String> {
             serde_json::Value::String(redact_url_credentials(url)),
         );
     }
+    if let Some(credential) = obj
+        .get_mut("cloud_storage")
+        .and_then(|storage| storage.get_mut("account"))
+        .and_then(|account| account.get_mut("credential"))
+    {
+        *credential = serde_json::Value::String(String::new());
+    }
     if let Some(auth_obj) = obj.get_mut("auth").and_then(|v| v.as_object_mut()) {
         for variant in ["PersonalAccessToken", "ExistingSshKey", "NewSshKey"] {
             if let Some(inner) =
@@ -335,6 +347,11 @@ fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
     {
         store.custom_remote_url = cfg.custom_remote_url.take();
     }
+    if let Some(account) = &mut cfg.cloud_storage.account
+        && !account.credential.is_blank()
+    {
+        store.cloud_storage_credential = Some(std::mem::take(&mut account.credential));
+    }
     match &mut cfg.auth {
         AuthMethod::PersonalAccessToken { token, .. } => {
             if !token.is_blank() {
@@ -362,6 +379,11 @@ fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
 fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
     if cfg.custom_remote_url.is_none() {
         cfg.custom_remote_url = store.custom_remote_url;
+    }
+    if let Some(account) = &mut cfg.cloud_storage.account
+        && account.credential.is_blank()
+    {
+        account.credential = store.cloud_storage_credential.unwrap_or_default();
     }
     let Some(tok) = store.github_token else {
         return;

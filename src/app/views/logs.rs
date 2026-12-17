@@ -6,6 +6,7 @@ use crate::ui::{
     ActionButton, Badge, EmptyState, JizihubPalette, Noun, PillSelection,
     ScrollWheelBehavior, SegmentedPill, SplitHeader, TrailingActionRow, UiDensity,
     VerticalScroll, ViewportClass, card_title, panel_frame, plural, strip_frame,
+    text_field,
 };
 use eframe::egui;
 
@@ -69,7 +70,7 @@ impl SaveVaultApp {
                         if ui.button("Clear").clicked() {
                             actions.clear_logs = true;
                         }
-                        let copy_label = if compact { "Copy" } else { "Copy Filtered" };
+                        let copy_label = if compact { "Copy" } else { "Copy shown" };
                         if ActionButton::secondary(copy_label).show(ui, pal).clicked() {
                             actions.copy_filtered = true;
                         }
@@ -89,7 +90,7 @@ impl SaveVaultApp {
         compact: bool,
     ) {
         if !compact {
-            card_title(ui, pal, "Activity & Logs");
+            card_title(ui, pal, "Activity");
             Badge::subtle(&plural(self.logs.len(), Noun::ENTRY)).show(ui, pal);
             ui.separator();
         }
@@ -98,10 +99,10 @@ impl SaveVaultApp {
             ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
             for (lvl_opt, label) in [
                 (None, "All"),
-                (Some(LogLevel::Info), "INFO"),
+                (Some(LogLevel::Info), "Info"),
                 (Some(LogLevel::Success), "OK"),
-                (Some(LogLevel::Warning), "WARN"),
-                (Some(LogLevel::Error), "ERROR"),
+                (Some(LogLevel::Warning), "Warnings"),
+                (Some(LogLevel::Error), "Errors"),
             ] {
                 let selection = PillSelection::from(self.log_filter_level == lvl_opt);
                 if SegmentedPill::new(label, selection).show(ui, pal).clicked() {
@@ -128,13 +129,18 @@ impl SaveVaultApp {
                     ui,
                     |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.log_search)
+                            text_field(&mut self.log_search)
                                 .hint_text("Search message, source, or level...")
                                 .desired_width(ui.available_width()),
                         );
                     },
                     |ui| {
-                        if has_search && ui.small_button("Reset").clicked() {
+                        if has_search
+                            && ActionButton::ghost("Reset")
+                                .compact()
+                                .show(ui, pal)
+                                .clicked()
+                        {
                             reset_search = true;
                         }
                         Badge::subtle(&plural(logs_len, Noun::ENTRY)).show(ui, pal);
@@ -145,15 +151,18 @@ impl SaveVaultApp {
             }
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("Filter:").color(pal.text_2));
+                ui.label(egui::RichText::new("Filter").color(pal.text_2));
                 let search_w = 340.0_f32.min(ui.available_width().max(160.0));
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.log_search)
+                    text_field(&mut self.log_search)
                         .hint_text("Search message, source, or level...")
                         .desired_width(search_w),
                 );
                 if !self.log_search.trim().is_empty()
-                    && ui.small_button("Reset").clicked()
+                    && ActionButton::ghost("Reset")
+                        .compact()
+                        .show(ui, pal)
+                        .clicked()
                 {
                     self.log_search.clear();
                 }

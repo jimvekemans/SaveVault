@@ -1,5 +1,6 @@
 //! Responsive layout primitives, unified breakpoints, form grids, and scroll helpers.
 
+use crate::ui::controls::CONTROL_HEIGHT;
 use crate::ui::tokens::JizihubPalette;
 use eframe::egui;
 
@@ -72,6 +73,16 @@ pub struct SplitPaneSpec {
 }
 
 impl SplitPaneSpec {
+    /// The list + detail split every page uses, so the divider stays where it is when the
+    /// user switches tabs.
+    pub const WORKSPACE: Self = Self {
+        side_by_side_min: 760.0,
+        list_fraction: 0.30,
+        list_min: 240.0,
+        list_max: 360.0,
+        detail_min: 420.0,
+    };
+
     /// Computes non-overlapping widths for the left list and right detail pane within `avail_x`.
     pub fn compute(
         self,
@@ -357,6 +368,14 @@ pub fn readable_column<R>(
 pub struct VerticalScroll {
     id_salt: egui::IdSalt,
     max_height: Option<f32>,
+    height: ScrollHeight,
+}
+
+/// How tall a [`VerticalScroll`] is when its content is short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollHeight {
+    FillAvailable,
+    FitContent,
 }
 
 impl VerticalScroll {
@@ -364,7 +383,15 @@ impl VerticalScroll {
         Self {
             id_salt: egui::IdSalt::new(id_salt),
             max_height: None,
+            height: ScrollHeight::FillAvailable,
         }
+    }
+
+    /// Takes only the height its content needs, up to [`Self::max_height`]. For short lists
+    /// with something below them.
+    pub fn fit_content(mut self) -> Self {
+        self.height = ScrollHeight::FitContent;
+        self
     }
 
     pub fn max_height(mut self, max_height: Option<f32>) -> Self {
@@ -384,7 +411,7 @@ impl VerticalScroll {
             };
             let mut area = egui::ScrollArea::vertical()
                 .id_salt(self.id_salt)
-                .auto_shrink([false, false]);
+                .auto_shrink([false, self.height == ScrollHeight::FitContent]);
             if let Some(h) = self.max_height {
                 area = area.max_height(h.max(80.0));
             }
@@ -459,24 +486,49 @@ impl<'a> FormGrid<'a> {
                 add_rows(&mut rows);
             });
         } else {
-            let control_w = (avail_w - self.label_width - 12.0).max(160.0);
-            egui::Grid::new(self.id_salt)
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .min_col_width(self.label_width)
-                .show(ui, |ui| {
-                    let mut rows = FormRows {
-                        mode: FormRowMode::TwoCol {
-                            ui,
-                            pal,
-                            label_width: self.label_width,
-                            control_w,
-                        },
-                    };
-                    add_rows(&mut rows);
-                });
+            let control_w = (avail_w - self.label_width - FORM_COLUMN_GAP).max(160.0);
+            ui.push_id(self.id_salt, |ui| {
+                let mut rows = FormRows {
+                    mode: FormRowMode::TwoCol {
+                        ui,
+                        pal,
+                        label_width: self.label_width,
+                        control_w,
+                    },
+                };
+                add_rows(&mut rows);
+            });
         }
     }
+}
+
+const FORM_COLUMN_GAP: f32 = 12.0;
+
+/// One row whose label sits level with the first line of its control, however tall the
+/// control is (a hint or a second line below must not pull the label down).
+fn two_column_row(
+    ui: &mut egui::Ui,
+    label_width: f32,
+    control_w: f32,
+    add_label: impl FnOnce(&mut egui::Ui),
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = FORM_COLUMN_GAP;
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, CONTROL_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(label_width, CONTROL_HEIGHT));
+                add_label(ui);
+            },
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.set_width(control_w);
+            add_control(ui);
+        });
+    });
 }
 
 enum FormRowMode<'a> {
@@ -507,19 +559,15 @@ impl FormRows<'_> {
                 label_width,
                 control_w,
             } => {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(*label_width, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
+                two_column_row(
+                    ui,
+                    *label_width,
+                    *control_w,
                     |ui| {
                         ui.label(egui::RichText::new(label).color(pal.text_2));
                     },
+                    add_control,
                 );
-                ui.vertical(|ui| {
-                    ui.set_max_width(*control_w);
-                    ui.set_width(*control_w);
-                    add_control(ui);
-                });
-                ui.end_row();
             }
             FormRowMode::Stacked { ui, pal } => {
                 ui.small(egui::RichText::new(label).color(pal.text_2));
@@ -530,17 +578,31 @@ impl FormRows<'_> {
         }
     }
 
+    /// Renders a labeled row that only shows something: text, badges or inline links, centred
+    /// on the label's line.
+    pub fn value_row(&mut self, label: &str, add_value: impl FnOnce(&mut egui::Ui)) {
+        self.row(label, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), CONTROL_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_min_height(CONTROL_HEIGHT);
+                    add_value(ui);
+                },
+            );
+        });
+    }
+
     /// Renders a full-width row (e.g. a checkbox, description, or action strip) aligned under controls.
     pub fn full_row(&mut self, add_control: impl FnOnce(&mut egui::Ui)) {
         match &mut self.mode {
-            FormRowMode::TwoCol { ui, control_w, .. } => {
-                ui.label("");
-                ui.vertical(|ui| {
-                    ui.set_max_width(*control_w);
-                    ui.set_width(*control_w);
-                    add_control(ui);
-                });
-                ui.end_row();
+            FormRowMode::TwoCol {
+                ui,
+                label_width,
+                control_w,
+                ..
+            } => {
+                two_column_row(ui, *label_width, *control_w, |_| {}, add_control);
             }
             FormRowMode::Stacked { ui, .. } => {
                 add_control(ui);
@@ -903,5 +965,42 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(content_rect.width() > 0.0);
+    }
+
+    #[test]
+    fn a_form_label_stays_level_with_the_first_line_of_a_tall_control() {
+        let pal = palette(ThemeMode::Dark);
+        let ctx = egui::Context::default();
+        let mut first_line = egui::Rect::NOTHING;
+        let mut second_row = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    FormGrid::new("form").show(ui, &pal, |rows| {
+                        rows.row("Repository", |ui| {
+                            first_line = ui.button("saves").rect;
+                            ui.label("A hint below the control");
+                        });
+                        rows.value_row("Last backup", |ui| {
+                            second_row = ui.label("1 day ago").rect;
+                        });
+                    });
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            first_line.top() < 1.0,
+            "the control starts at the row's top"
+        );
+        assert_eq!(first_line.left(), second_row.left(), "one control column");
+        assert_eq!(first_line.left(), 140.0 + FORM_COLUMN_GAP);
     }
 }

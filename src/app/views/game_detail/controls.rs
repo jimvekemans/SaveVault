@@ -150,12 +150,12 @@ impl SaveVaultApp {
             ui.horizontal_wrapped(|ui| {
                 Badge::subtle(&meta.core_name).show(ui, pal);
                 if is_running {
-                    Badge::accent("LIVE HOT-RELOAD ACTIVE").show(ui, pal);
+                    Badge::accent("Changes apply live").show(ui, pal);
                 }
                 let toggle_label = if compact {
-                    "Enable Mouse & Keyboard (KBM) Override"
+                    "Use mouse & keyboard (KBM)"
                 } else {
-                    "Enable Mouse & Keyboard (KBM) Override for this game"
+                    "Use mouse & keyboard (KBM) for this game"
                 };
                 if ui
                     .checkbox(&mut meta.kbm_enabled, toggle_label)
@@ -188,9 +188,9 @@ impl SaveVaultApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let reset_lbl = if compact {
-                    "Reset to Default"
+                    "Reset to default"
                 } else {
-                    "Reset to Default KBM Template"
+                    "Reset to default KBM template"
                 };
                 if ui
                     .button(reset_lbl)
@@ -207,9 +207,9 @@ impl SaveVaultApp {
                     ));
                 }
                 let save_lbl = if compact {
-                    "Save as Default"
+                    "Save as default"
                 } else {
-                    "Save Current as Default for New Games"
+                    "Save as default for new games"
                 };
                 if ActionButton::secondary(save_lbl)
                     .show(ui, pal)
@@ -257,7 +257,7 @@ impl SaveVaultApp {
                             )
                             .color(pal.warn_fg),
                         );
-                        recheck |= ui.small_button("Check again").clicked();
+                        recheck |= ActionButton::ghost("Check again").compact().show(ui, pal).clicked();
                     });
                 }
             }
@@ -272,7 +272,7 @@ impl SaveVaultApp {
                         ))
                         .color(pal.warn_fg),
                     );
-                    recheck |= ui.small_button("Check again").clicked();
+                    recheck |= ActionButton::ghost("Check again").compact().show(ui, pal).clicked();
                 });
             }
         }
@@ -290,7 +290,7 @@ fn render_attach_rom_card(
 ) {
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        card_title(ui, pal, "Configure RetroArch Launch & Controls");
+        card_title(ui, pal, "Set up RetroArch launch & controls");
         ui.label(
             egui::RichText::new(
                 "Attach a ROM file so SaveVault can launch this game directly in RetroArch and manage per-game Mouse & Keyboard bindings.",
@@ -298,7 +298,7 @@ fn render_attach_rom_card(
             .color(pal.text_2),
         );
         ui.add_space(4.0);
-        if ActionButton::primary("Pick ROM File...").show(ui, pal).clicked() {
+        if ActionButton::primary("Pick ROM file...").show(ui, pal).clicked() {
             actions.push(GameAction::AttachRetroArchRom);
         }
     });
@@ -314,7 +314,7 @@ fn render_bridge_needs_setup_card(
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            Badge::accent("ONE-TIME SETUP NEEDED").show(ui, pal);
+            Badge::accent("One-time setup needed").show(ui, pal);
             ui.label(egui::RichText::new(reason).color(pal.warn_fg));
         });
         ui.small(

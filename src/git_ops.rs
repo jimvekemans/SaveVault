@@ -868,6 +868,63 @@ pub fn fetch_remote_with_url(
     Ok(rev_parse(repo_path, &format!("origin/{branch}")).is_some())
 }
 
+/// Writes every snapshot of the current branch to one file, which `git clone` and
+/// [`integrate_bundle`] read back.
+pub fn write_history_bundle(repo_path: &Path, destination: &Path) -> Result<()> {
+    crate::repo_folder::ensure_savevault_repository(repo_path)?;
+    let mut bundle = git_base(repo_path);
+    bundle
+        .args(["bundle", "create", "-q"])
+        .arg(destination)
+        .arg("HEAD");
+    run_git_checked(bundle, "bundle create")?;
+    if fs::metadata(destination).map(|m| m.len()).unwrap_or(0) == 0 {
+        bail!("git wrote nothing to {}", destination.display());
+    }
+    Ok(())
+}
+
+/// Brings the history in a file made by [`write_history_bundle`] into `repo_path`, the way
+/// [`integrate_remote`] brings in the cloud's. The configured remote, and what is known of
+/// it, stay as they were: the file is not a place to sync with.
+pub fn integrate_bundle(
+    repo_path: &Path,
+    bundle: &Path,
+    machine: &str,
+) -> Result<IntegrationOutcome> {
+    crate::repo_folder::ensure_savevault_repository(repo_path)?;
+    let bundle = std::path::absolute(bundle)
+        .with_context(|| format!("Failed to resolve {}", bundle.display()))?;
+    let tracking = format!("refs/remotes/origin/{}", current_branch(repo_path)?);
+    let known_remote = rev_parse(repo_path, &tracking);
+    let known_base = sync_base(repo_path);
+
+    let mut fetch = git_base(repo_path);
+    fetch
+        .args(["fetch", "-q", "--no-tags"])
+        .arg(&bundle)
+        .arg(format!("+HEAD:{tracking}"));
+    run_git_checked(fetch, "fetch from a backup file").with_context(|| {
+        format!("{} is not a SaveVault history backup", bundle.display())
+    })?;
+    let outcome = integrate_remote(repo_path, machine);
+
+    put_ref(repo_path, &tracking, known_remote.as_deref())?;
+    put_ref(repo_path, SYNC_BASE_REF, known_base.as_deref())?;
+    outcome
+}
+
+/// Points `name` at `commit`, or removes it.
+fn put_ref(repo_path: &Path, name: &str, commit: Option<&str>) -> Result<()> {
+    let mut update = git_base(repo_path);
+    match commit {
+        Some(commit) => update.args(["update-ref", name, commit]),
+        None if rev_parse(repo_path, name).is_none() => return Ok(()),
+        None => update.args(["update-ref", "-d", name]),
+    };
+    run_git_checked(update, "update-ref").map(|_| ())
+}
+
 /// What `integrate_remote` did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum IntegrationKind {
@@ -2021,6 +2078,83 @@ pub fn list_tree(repo_path: &Path, rev: &str) -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
+    /// A SaveVault repository with one snapshot of `progress`.
+    fn repository_with(folder: &Path, progress: &str) {
+        init_or_open_local_repo(folder, None).unwrap();
+        add_snapshot(folder, progress);
+    }
+
+    fn add_snapshot(repo: &Path, progress: &str) {
+        fs::create_dir_all(repo.join("steam/hades")).unwrap();
+        fs::write(repo.join("steam/hades/save.dat"), progress).unwrap();
+        commit_all_if_changed(repo, progress).unwrap();
+    }
+
+    fn progress_in(repo: &Path) -> String {
+        fs::read_to_string(repo.join("steam/hades/save.dat")).unwrap()
+    }
+
+    #[test]
+    fn a_history_bundle_brings_its_snapshots_in_and_leaves_the_remote_as_it_was() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (other, mine) = (dir.path().join("other"), dir.path().join("mine"));
+        repository_with(&other, "level 1");
+        clone_without_checkout(&other, &mine).unwrap();
+        check_out_head(&mine).unwrap();
+        crate::repo_folder::mark_as_savevaults(&mine).unwrap();
+        let remote = "https://github.com/me/saves.git";
+        init_or_open_local_repo(&mine, Some(remote)).unwrap();
+        let known_remote = rev_parse(&mine, "origin/main");
+        add_snapshot(&other, "level 2");
+        let bundle = dir.path().join("saves.bundle");
+        write_history_bundle(&other, &bundle).unwrap();
+
+        integrate_bundle(&mine, &bundle, "test").unwrap();
+
+        assert_eq!(progress_in(&mine), "level 2");
+        assert_eq!(
+            git_out(&mine, &["remote", "get-url", "origin"]).as_deref(),
+            Some(remote)
+        );
+        assert!(known_remote.is_some());
+        assert_eq!(rev_parse(&mine, "origin/main"), known_remote);
+        assert_eq!(sync_base(&mine), None);
+    }
+
+    #[test]
+    fn an_older_bundle_does_not_take_newer_snapshots_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        repository_with(&repo, "level 1");
+        let bundle = dir.path().join("saves.bundle");
+        write_history_bundle(&repo, &bundle).unwrap();
+        add_snapshot(&repo, "level 2");
+        let head = head_commit(&repo);
+
+        integrate_bundle(&repo, &bundle, "test").unwrap();
+
+        assert_eq!(progress_in(&repo), "level 2");
+        assert_eq!(head_commit(&repo), head);
+    }
+
+    #[test]
+    fn a_file_that_is_no_backup_is_refused_by_name_and_changes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        repository_with(&repo, "level 1");
+        let not_a_bundle = dir.path().join("holiday.jpg");
+        fs::write(&not_a_bundle, "not a bundle").unwrap();
+        let head = head_commit(&repo);
+
+        let refused = integrate_bundle(&repo, &not_a_bundle, "test").unwrap_err();
+
+        assert!(
+            format!("{refused:#}").contains("holiday.jpg"),
+            "{refused:#}"
+        );
+        assert_eq!(head_commit(&repo), head);
+    }
+
     #[test]
     fn unit_mapping_handles_layouts_and_profiles() {
         assert_eq!(
@@ -3126,17 +3260,9 @@ pub fn compact_history(
         "history-before-compaction-{}.bundle",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
-    let mut bundle_cmd = git_base(repo_path);
-    bundle_cmd
-        .args(["bundle", "create", "-q"])
-        .arg(&bundle)
-        .arg("HEAD");
-    run_git_checked(bundle_cmd, "bundle create")?;
-    if fs::metadata(&bundle).map(|m| m.len()).unwrap_or(0) == 0 {
-        bail!(
-            "The safety copy of the history could not be written; nothing was changed."
-        );
-    }
+    write_history_bundle(repo_path, &bundle).context(
+        "The safety copy of the history could not be written; nothing was changed",
+    )?;
 
     let mut remap: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();

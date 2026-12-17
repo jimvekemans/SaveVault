@@ -8,7 +8,8 @@ use crate::kbm::keys::{
 use crate::kbm::mapping::{builtin_aim_overhaul_presets, resolve_aim_overhaul_preset};
 use crate::models::GameId;
 use crate::ui::{
-    Badge, FormGrid, JizihubPalette, add_styled_slider, card_title, glass_frame_2,
+    ActionButton, Badge, CONTROL_HEIGHT, FormGrid, JizihubPalette, PillSelection,
+    SegmentedPill, VectorIcon, add_styled_slider, card_title, combo_box, glass_frame_2,
 };
 use eframe::egui;
 
@@ -329,10 +330,10 @@ fn render_mouse_aim_card(
     glass_frame_2(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            card_title(ui, pal, "Mouse Aim, DPI & Sensitivity");
-            Badge::accent("LIVE 250 HZ").show(ui, pal);
+            card_title(ui, pal, "Mouse aim, DPI & sensitivity");
+            Badge::accent("Live 250 Hz").show(ui, pal);
             if profile.aiming_overhaul_enabled {
-                Badge::accent("AIM OVERHAUL ON").show(ui, pal);
+                Badge::accent("Aim overhaul on").show(ui, pal);
             }
         });
         ui.add_space(6.0);
@@ -343,7 +344,7 @@ fn render_mouse_aim_card(
             .max_width(720.0)
             .show(ui, pal, |grid| {
                 grid.row("Mouse DPI", |ui| {
-                    render_dpi_row(ui, profile, pointer_down, outcome);
+                    render_dpi_row(ui, pal, profile, pointer_down, outcome);
                 });
                 grid.row("Mouse sensitivity", |ui| {
                     render_sensitivity_row(ui, pal, profile, pointer_down, outcome);
@@ -368,6 +369,7 @@ fn render_mouse_aim_card(
 
 fn render_dpi_row(
     ui: &mut egui::Ui,
+    pal: &JizihubPalette,
     profile: &mut KbmProfile,
     pointer_down: bool,
     outcome: &mut KbmEditorOutcome,
@@ -395,8 +397,10 @@ fn render_dpi_row(
             outcome.commit = true;
         }
         for dpi_preset in [400_u32, 800, 1600, 3200, 6400] {
-            let selected = profile.mouse_dpi == dpi_preset;
-            if ui.selectable_label(selected, format!("{dpi_preset}")).clicked() {
+            let selection = PillSelection::from(profile.mouse_dpi == dpi_preset);
+            if SegmentedPill::new(&dpi_preset.to_string(), selection)
+                .show(ui, pal)
+                .clicked() {
                 profile.mouse_dpi = dpi_preset;
                 outcome.changed = true;
                 outcome.commit = true;
@@ -443,7 +447,8 @@ fn render_sensitivity_row(
                 ("Ultra", 16000.0_f32),
                 ("Max 65K", 65000.0_f32),
             ] {
-                if ui.small_button(lbl).clicked() {
+                let selection = PillSelection::from(profile.mouse_sensitivity == val);
+                if SegmentedPill::new(lbl, selection).show(ui, pal).clicked() {
                     profile.mouse_sensitivity = val;
                     outcome.changed = true;
                     outcome.commit = true;
@@ -499,7 +504,7 @@ fn render_overhaul_dpi_summary(
     ui.add_space(4.0);
     ui.small(
         egui::RichText::new(format!(
-            "DPI-mapped range: 0 -> {:.1} IPS ({:.0} cm/s) maps cleanly across 0%..100% turn speed at {} DPI.",
+            "Hand speed from 0 to {:.1} IPS ({:.0} cm/s) covers 0% to 100% turn speed at {} DPI.",
             max_ips, max_cms, profile.mouse_dpi
         ))
         .color(pal.text_2),
@@ -512,7 +517,7 @@ fn render_overhaul_dpi_summary(
                 )
                 .color(pal.warn_fg),
             );
-            if ui.small_button("Apply Recommended 1000x").clicked() {
+            if ActionButton::ghost("Use 1000x").compact().show(ui, pal).clicked() {
                 profile.mouse_sensitivity = 1000.0;
                 profile.mouse_deadzone = 0.14;
                 outcome.changed = true;
@@ -533,7 +538,7 @@ fn render_aim_overhaul_controls(
     if ui
         .checkbox(
             &mut profile.aiming_overhaul_enabled,
-            "Activate Game Aiming Overhaul (Counter Built-In Acceleration & Viscous Crosshair Lag)",
+            "Aim overhaul (counters built-in acceleration and crosshair lag)",
         )
         .on_hover_text(
             "Uses built-in game-specific inverse power curves and lead/brake pre-emphasis so slow vs. fast movement scales naturally and crosshair starts/stops crisply without manual calibration.",
@@ -547,38 +552,43 @@ fn render_aim_overhaul_controls(
     if !profile.aiming_overhaul_enabled {
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Internal Game Profile:");
-        let current_label = match profile.aiming_preset_id.as_deref() {
-            None | Some("") | Some("auto") => {
-                format!("Auto-Match ({})", active_preset.title)
-            }
-            Some(_) => active_preset.title.to_string(),
-        };
-        egui::ComboBox::from_id_salt((id_salt, "aim_overhaul_preset"))
-            .selected_text(current_label)
-            .show_ui(ui, |ui| {
-                let auto_selected = matches!(
-                    profile.aiming_preset_id.as_deref(),
-                    None | Some("") | Some("auto")
-                );
-                if ui
-                    .selectable_label(auto_selected, "Auto-Detect by Game")
-                    .clicked()
-                {
-                    profile.aiming_preset_id = None;
-                    outcome.changed = true;
-                    outcome.commit = true;
+    let grid_salt = format!("{id_salt}_kbm_aim_preset_grid");
+    let grid = FormGrid::new(&grid_salt)
+        .label_width(145.0)
+        .max_width(720.0);
+    grid.show(ui, pal, |rows| {
+        rows.row("Game profile", |ui| {
+            let current_label = match profile.aiming_preset_id.as_deref() {
+                None | Some("") | Some("auto") => {
+                    format!("Auto-Match ({})", active_preset.title)
                 }
-                for p in builtin_aim_overhaul_presets() {
-                    let is_sel = profile.aiming_preset_id.as_deref() == Some(p.id);
-                    if ui.selectable_label(is_sel, p.title).clicked() {
-                        profile.aiming_preset_id = Some(p.id.to_string());
+                Some(_) => active_preset.title.to_string(),
+            };
+            combo_box((id_salt, "aim_overhaul_preset"))
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    let auto_selected = matches!(
+                        profile.aiming_preset_id.as_deref(),
+                        None | Some("") | Some("auto")
+                    );
+                    if ui
+                        .selectable_label(auto_selected, "Auto-detect by game")
+                        .clicked()
+                    {
+                        profile.aiming_preset_id = None;
                         outcome.changed = true;
                         outcome.commit = true;
                     }
-                }
-            });
+                    for p in builtin_aim_overhaul_presets() {
+                        let is_sel = profile.aiming_preset_id.as_deref() == Some(p.id);
+                        if ui.selectable_label(is_sel, p.title).clicked() {
+                            profile.aiming_preset_id = Some(p.id.to_string());
+                            outcome.changed = true;
+                            outcome.commit = true;
+                        }
+                    }
+                });
+        })
     });
     ui.small(
         egui::RichText::new(format!(
@@ -601,7 +611,7 @@ fn render_mouse_behavior_toggles(
 ) {
     ui.horizontal_wrapped(|ui| {
         if ui
-            .checkbox(&mut profile.invert_y, "Invert Mouse Y-Axis (Pitch)")
+            .checkbox(&mut profile.invert_y, "Invert mouse Y axis (pitch)")
             .changed()
         {
             outcome.changed = true;
@@ -674,9 +684,9 @@ fn render_hotkeys_section(
     glass_frame_2(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            card_title(ui, pal, "RetroArch Hotkeys");
+            card_title(ui, pal, "RetroArch hotkeys");
             if ctx.profile.capture_keyboard {
-                Badge::accent("KEY COMBOS ON").show(ui, pal);
+                Badge::accent("Key combos on").show(ui, pal);
             }
         });
         ui.small(
@@ -785,12 +795,16 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
         quick_picks,
     } = row;
     let mut updated = None;
+    let label_width = 180.0_f32.min(ui.available_width());
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(
-            egui::vec2(230.0_f32.min(ui.available_width()), 24.0),
+            egui::vec2(label_width, CONTROL_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(label).color(pal.text_2));
+                // Without this the label takes only its own width and the keys zigzag.
+                ui.set_min_width(label_width);
+                let text = egui::RichText::new(label).color(pal.text_2);
+                ui.add(egui::Label::new(text).truncate());
             },
         );
 
@@ -804,7 +818,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                 if slot == 0 {
                     "Unbound".to_string()
                 } else {
-                    "+ Alt / Combo".to_string()
+                    "+ Alternative".to_string()
                 }
             } else {
                 current_val.to_string()
@@ -834,7 +848,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                     pal.border_strong
                 },
             ))
-            .min_size(egui::vec2(124.0, 22.0));
+            .min_size(egui::vec2(124.0, CONTROL_HEIGHT));
 
             if ui
                 .add(btn)
@@ -856,11 +870,14 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                 }
             }
 
-            egui::ComboBox::from_id_salt((id_salt, key_id, slot, "pick"))
-                .selected_text("...")
-                .width(38.0)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(current_val.is_empty(), "(Clear)").clicked() {
+            let picker =
+                ActionButton::icon((id_salt, key_id, slot, "pick"), VectorIcon::ChevronDown)
+                    .show(ui, pal)
+                    .on_hover_text("Pick from a list");
+            egui::Popup::menu(&picker).show(|ui| {
+                ui.set_min_width(140.0);
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    if ui.selectable_label(current_val.is_empty(), "Not set").clicked() {
                         updated = Some((slot, String::new()));
                     }
                     for &pick in quick_picks {
@@ -869,6 +886,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                         }
                     }
                 });
+            });
         }
     });
     updated

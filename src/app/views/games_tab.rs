@@ -11,7 +11,8 @@ use crate::providers::id_and_slug_for_title;
 use crate::ui::{
     ActionButton, Badge, ButtonState, CollapsiblePanelSpec, FormGrid, JizihubPalette,
     ListVisibility, Noun, SplitLayout, SplitPaneSpec, TrailingActionRow, UiDensity,
-    VectorIcon, VerticalScroll, ViewportClass, glass_frame_2, panel_frame, plural,
+    VectorIcon, VerticalScroll, ViewportClass, combo_box, glass_frame_2, panel_frame,
+    plural, text_field,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -20,13 +21,7 @@ pub(crate) const COMPACT_GAMES_WIDTH: f32 = 760.0;
 const GAMES_COLLAPSE_SPEC: CollapsiblePanelSpec = CollapsiblePanelSpec {
     compact_below: COMPACT_GAMES_WIDTH,
 };
-const SIDE_BY_SIDE_SPEC: SplitPaneSpec = SplitPaneSpec {
-    side_by_side_min: 760.0,
-    list_fraction: 0.30,
-    list_min: 240.0,
-    list_max: 360.0,
-    detail_min: 420.0,
-};
+const SIDE_BY_SIDE_SPEC: SplitPaneSpec = SplitPaneSpec::WORKSPACE;
 
 struct PaneGeometry {
     density: UiDensity,
@@ -240,7 +235,7 @@ impl SaveVaultApp {
             egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| {
-                    Badge::accent("NOT PROTECTED YET").show(ui, pal);
+                    Badge::accent("Not protected yet").show(ui, pal);
                     ui.label(format!(
                         "{} not in your list:",
                         plural(self.untracked.len(), untracked_noun)
@@ -260,6 +255,7 @@ impl SaveVaultApp {
                 },
             );
             VerticalScroll::new("untracked_scroll")
+                .fit_content()
                 .max_height(Some(90.0))
                 .show(ui, |ui| {
                     for g in &self.untracked {
@@ -332,14 +328,14 @@ impl SaveVaultApp {
                 .label_width(96.0)
                 .max_width(720.0)
                 .show(ui, pal, |rows| {
-                    rows.row("Name:", |ui| {
+                    rows.row("Name", |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.add_game_draft.name)
+                            text_field(&mut self.add_game_draft.name)
                                 .desired_width(ui.available_width()),
                         );
                     });
-                    rows.row("Store:", |ui| {
-                        egui::ComboBox::from_id_salt("add_game_provider")
+                    rows.row("Store", |ui| {
+                        combo_box("add_game_provider")
                             .selected_text(self.add_game_draft.provider.display_name())
                             .show_ui(ui, |ui| {
                                 for &p in Provider::all() {
@@ -351,7 +347,7 @@ impl SaveVaultApp {
                                 }
                             });
                     });
-                    rows.row("Save folder:", |ui| {
+                    rows.row("Save folder", |ui| {
                         let mut browse_clicked = false;
                         TrailingActionRow::new("add_game_folder_row")
                             .stack_below(320.0)
@@ -359,7 +355,7 @@ impl SaveVaultApp {
                                 ui,
                                 |ui| {
                                     ui.add(
-                                        egui::TextEdit::singleline(
+                                        text_field(
                                             &mut self.add_game_draft.save_dir,
                                         )
                                         .desired_width(ui.available_width()),
@@ -472,9 +468,9 @@ fn render_scan_banner_contents(
     actions: &mut ScanBannerActions,
 ) {
     let badge = if has_suggestions {
-        Badge::accent("SCAN")
+        Badge::accent("Scan")
     } else {
-        Badge::subtle("SCAN")
+        Badge::subtle("Scan")
     };
     if compact {
         egui::Sides::new().shrink_left().show(
@@ -545,11 +541,16 @@ fn render_untracked_game_row(
     ignore: &mut Vec<GameId>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        if ui.small_button("Protect").clicked() {
+        if ActionButton::ghost("Protect")
+            .compact()
+            .show(ui, pal)
+            .clicked()
+        {
             track.push(g.id.clone());
         }
-        if ui
-            .small_button("Never")
+        if ActionButton::ghost("Never")
+            .compact()
+            .show(ui, pal)
             .on_hover_text("Do not offer this game again")
             .clicked()
         {

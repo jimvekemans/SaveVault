@@ -2672,6 +2672,7 @@ dependencies = [
  "dirs",
  "eframe",
  "flate2",
+ "getrandom 0.4.3",
  "globset",
  "hostname",
  "libc",

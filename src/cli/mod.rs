@@ -10,6 +10,7 @@ mod import;
 mod interrupt;
 mod scan;
 mod status;
+mod storage;
 mod sync;
 mod trial;
 mod version;
@@ -163,6 +164,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("config", include_str!("topics/config.txt")),
     ("env", include_str!("topics/env.txt")),
     ("secrets", include_str!("topics/secrets.txt")),
+    ("storage", include_str!("topics/storage.txt")),
     ("preview", include_str!("topics/preview.txt")),
     ("exit-codes", include_str!("topics/exit-codes.txt")),
     ("examples", include_str!("topics/examples.txt")),
@@ -226,7 +228,17 @@ BACKUP & SYNC:
         --allow-public-repo           With --sync*, --wrap: upload to a PUBLIC GitHub repository
                                       anyway (anyone can read the saves; remembered per repository)
         --pull                        Fetch the cloud catalog and list games saved on other PCs
-        --reinstate [REPO_OR_PATH]    Rebuild games and saves from a repository after a reset (skips running games)
+        --reinstate [REPO_OR_PATH]    Rebuild games and saves from a repository (or a backup file) after
+                                      a reset (skips running games)
+
+BACKUPS IN YOUR CLOUD STORAGE (see `help storage`):
+        --storage-connect <PROVIDER>  Sign in to your own storage in the browser (google-drive)
+        --storage-disconnect          Forget it on this PC (the backups in it stay)
+        --storage-backup [--force]    Put the whole snapshot history there as one file (skipped when
+                                      nothing changed, unless --force)
+        --storage-list                List the backups in it, from every PC
+        --storage-download <BACKUP> <FILE>
+                                      Fetch a backup (a name, or latest) to restore with --reinstate
 
 HISTORY SIZE:
         --compact-history <DAYS>      Fold snapshots older than DAYS into one starting snapshot
@@ -283,6 +295,8 @@ ENVIRONMENT:
                                       ~/.local/share/save_game_manager. For portable setups.
     SAVEVAULT_CONFIG                  Path to config.json (and sibling secrets.json) instead of
                                       the default ~/.config/save_game_manager/config.json.
+    SAVEVAULT_GOOGLE_CLIENT_ID        Google OAuth client (type \"Desktop app\") for --storage-connect;
+    SAVEVAULT_GOOGLE_CLIENT_SECRET    only needed in builds that have none built in.
     SAVEVAULT_SIZE=<WxH>              Initial GUI window size (e.g. 1220x820; minimum 560x480).
     SAVEVAULT_SCREENSHOT=<FILE.ppm>   Capture one GUI frame (read-only config) and exit.
     SAVEVAULT_THEME=dark|light        Theme override during SAVEVAULT_SCREENSHOT captures.
@@ -647,7 +661,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
     match cmd {
         "-h" | "--help" => Some(HELP),
         "help" => Some(
-            "Usage: save_game_manager help [TOPIC]\n\nShow help topic index or print a specific topic (config, env, secrets, preview, exit-codes, examples, troubleshooting).",
+            "Usage: save_game_manager help [TOPIC]\n\nShow help topic index or print a specific topic (config, env, secrets, storage, preview, exit-codes, examples, troubleshooting).",
         ),
         other => find_command(other).map(|spec| spec.usage),
     }
@@ -696,6 +710,7 @@ fn run_explain_config(ctx: &AppContext, output: Output) -> CliResult<Exit> {
             "custom_remote": redacted_remote,
             "tracked_games": config.games.len(),
             "enabled_games": enabled_games,
+            "cloud_storage": storage::describe_settings_as_json(&config.cloud_storage),
         }))?;
         return Ok(Exit::Success);
     }
@@ -730,6 +745,10 @@ fn run_explain_config(ctx: &AppContext, output: Output) -> CliResult<Exit> {
     outln!(
         "Custom remote:   {}",
         redacted_remote.as_deref().unwrap_or("(none)")
+    );
+    outln!(
+        "Cloud storage:   {}",
+        storage::describe_settings(&config.cloud_storage)
     );
     outln!(
         "Tracked games:   {} ({enabled_games} enabled)",
@@ -780,6 +799,7 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
     }
     let sign_in_problem = config.missing_sign_in();
     warnings.extend(sign_in_problem.clone());
+    warnings.extend(config.cloud_storage.missing_sign_in());
     let repo_folder_problem =
         crate::repo_folder::check_folder(&config.local_repo_path).err();
     warnings.extend(repo_folder_problem.as_ref().map(ToString::to_string));
@@ -802,6 +822,7 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
             "detection_db_games": db_games,
             "cloud_sync_enabled": config.sync_enabled,
             "cloud_sign_in_usable": sign_in_problem.is_none(),
+            "cloud_storage_connected": config.cloud_storage.account.is_some(),
             "warnings": warnings,
         }))?;
     } else {
@@ -873,6 +894,10 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
                 (true, None) => "on, sign-in usable",
                 (true, Some(_)) => "ON, BUT NO USABLE SIGN-IN",
             }
+        );
+        outln!(
+            "  storage:    {}",
+            storage::describe_settings(&config.cloud_storage)
         );
         for w in &warnings {
             outln!("  WARNING:    {w}");
@@ -1104,7 +1129,7 @@ mod command_line_tests;
 mod tests {
     use super::*;
 
-    const COMMAND_SOURCES: [&str; 11] = [
+    const COMMAND_SOURCES: [&str; 12] = [
         include_str!("mod.rs"),
         include_str!("commands.rs"),
         include_str!("accounts.rs"),
@@ -1113,12 +1138,13 @@ mod tests {
         include_str!("import.rs"),
         include_str!("scan.rs"),
         include_str!("status.rs"),
+        include_str!("storage.rs"),
         include_str!("sync.rs"),
         include_str!("trial.rs"),
         include_str!("version.rs"),
     ];
 
-    pub(super) const DOCUMENTED_COMMANDS: [&str; 36] = [
+    pub(super) const DOCUMENTED_COMMANDS: [&str; 41] = [
         "--help",
         "--version",
         "--minimized",
@@ -1142,6 +1168,11 @@ mod tests {
         "--wrap",
         "--pull",
         "--reinstate",
+        "--storage-connect",
+        "--storage-disconnect",
+        "--storage-backup",
+        "--storage-list",
+        "--storage-download",
         "--import-ludusavi",
         "--compact-history",
         "--history",

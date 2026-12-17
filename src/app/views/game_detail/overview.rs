@@ -5,9 +5,9 @@ use crate::app::{AppTab, ConflictChoice, SaveVaultApp};
 use crate::models::{CategoryMembership, GameEntry};
 use crate::sync_engine::{GameHealth, GameStorageStats, LiveState, human_bytes};
 use crate::ui::{
-    ActionButton, Badge, ButtonState, ButtonTone, JizihubPalette, MenuButton, Noun,
-    TrailingActionRow, UiDensity, card_title, plural, relative_time_human,
-    subcard_frame,
+    ActionButton, Badge, ButtonState, ButtonTone, ChipAction, JizihubPalette,
+    MenuButton, Noun, RemovableChip, TrailingActionRow, UiDensity, card_title,
+    outline_controls_in_menu, plural, relative_time_human, subcard_frame, text_field,
 };
 use chrono::Local;
 use eframe::egui;
@@ -122,7 +122,7 @@ impl SaveVaultApp {
     ) {
         let all_categories = self.config.all_categories();
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Categories:").small().color(pal.text_3));
+            ui.label(egui::RichText::new("Categories").color(pal.text_3));
             for cat in &game.categories {
                 render_overview_category_chip(ui, pal, cat, actions);
             }
@@ -133,26 +133,29 @@ impl SaveVaultApp {
                     ui.set_min_width(210.0);
                     if all_categories.is_empty() {
                         ui.small(
-                            egui::RichText::new("No categories yet — add one below.")
+                            egui::RichText::new("No categories yet. Add one below.")
                                 .color(pal.text_3),
                         );
                     } else {
-                        for cat in &all_categories {
-                            let mut checked = game.has_category(cat);
-                            if ui.checkbox(&mut checked, cat).changed() {
-                                actions.push(GameAction::SetCategory(
-                                    cat.clone(),
-                                    if checked {
-                                        CategoryMembership::Assigned
-                                    } else {
-                                        CategoryMembership::Unassigned
-                                    },
-                                ));
+                        ui.scope(|ui| {
+                            outline_controls_in_menu(ui, pal);
+                            for cat in &all_categories {
+                                let mut checked = game.has_category(cat);
+                                if ui.checkbox(&mut checked, cat).changed() {
+                                    actions.push(GameAction::SetCategory(
+                                        cat.clone(),
+                                        if checked {
+                                            CategoryMembership::Assigned
+                                        } else {
+                                            CategoryMembership::Unassigned
+                                        },
+                                    ));
+                                }
                             }
-                        }
+                        });
                     }
                     ui.separator();
-                    self.render_category_menu_quick_add(ui, actions);
+                    self.render_category_menu_quick_add(ui, pal, actions);
                     ui.separator();
                     if ui.button("Manage categories...").clicked() {
                         self.manage_categories_open = true;
@@ -165,11 +168,13 @@ impl SaveVaultApp {
     fn render_category_menu_quick_add(
         &mut self,
         ui: &mut egui::Ui,
+        pal: &JizihubPalette,
         actions: &mut Vec<GameAction>,
     ) {
         ui.horizontal(|ui| {
+            outline_controls_in_menu(ui, pal);
             let edit_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.detail_new_category_input)
+                text_field(&mut self.detail_new_category_input)
                     .hint_text("New category...")
                     .desired_width(140.0),
             );
@@ -178,7 +183,10 @@ impl SaveVaultApp {
             let can_add =
                 crate::models::normalize_category_name(&self.detail_new_category_input)
                     .is_some();
-            let clicked = ui.add_enabled(can_add, egui::Button::new("Add")).clicked();
+            let clicked = ActionButton::ghost("Add")
+                .state(ButtonState::from(can_add))
+                .show(ui, pal)
+                .clicked();
             if (clicked || enter_pressed) && can_add {
                 actions.push(GameAction::CreateAndAssignCategory(
                     self.detail_new_category_input.clone(),
@@ -261,7 +269,7 @@ impl SaveVaultApp {
                 ui,
                 |ui| {
                     ui.add(
-                        egui::TextEdit::singleline(label_buf)
+                        text_field(label_buf)
                             .hint_text(
                                 "Name this moment (optional), e.g. Before final boss",
                             )
@@ -317,19 +325,19 @@ impl SaveVaultApp {
         subcard_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                Badge::accent("RETROARCH").show(ui, pal);
+                Badge::accent("RetroArch").show(ui, pal);
                 card_title(ui, pal, &format!("Core: {}", meta.core_name));
                 if let Some(sys) = &meta.system_name {
                     ui.label(egui::RichText::new(sys).small().color(pal.text_3));
                 }
                 if meta.kbm_enabled {
                     Badge::accent(&format!(
-                        "KBM ON ({:.0}x)",
+                        "KBM on ({:.0}x)",
                         meta.kbm_profile.mouse_sensitivity
                     ))
                     .show(ui, pal);
                 } else {
-                    Badge::subtle("GAMEPAD MODE").show(ui, pal);
+                    Badge::subtle("Gamepad mode").show(ui, pal);
                 }
             });
             ui.add(
@@ -343,7 +351,7 @@ impl SaveVaultApp {
             )
             .on_hover_text(meta.rom_path.display().to_string());
             ui.horizontal_wrapped(|ui| {
-                if ActionButton::secondary("Keybindings & Sensitivity")
+                if ActionButton::secondary("Key bindings & sensitivity")
                     .show(ui, pal)
                     .clicked()
                 {
@@ -351,14 +359,14 @@ impl SaveVaultApp {
                 }
                 if let Some(states_root) =
                     game.extra_roots.iter().find(|r| r.id == "savestates")
-                    && ui.button("Open Save States").clicked()
+                    && ui.button("Open save states").clicked()
                 {
                     actions.push(GameAction::OpenFolder(states_root.path.clone()));
                 }
             });
             ui.small(
                 egui::RichText::new(format!(
-                    "Tracked Save States: {}{}",
+                    "Tracked save states: {}{}",
                     plural(state_files.len(), Noun::FILE),
                     if state_files.is_empty() {
                         ""
@@ -394,7 +402,8 @@ impl SaveVaultApp {
         let max_fact_col = (ui.available_width() - 130.0).max(140.0);
         egui::Grid::new("overview_facts")
             .num_columns(2)
-            .spacing([14.0, 5.0])
+            .spacing([14.0, 4.0])
+            .min_row_height(20.0)
             .max_col_width(max_fact_col)
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("Last snapshot").color(pal.text_3));
@@ -475,7 +484,11 @@ impl SaveVaultApp {
                     labels.join(", "),
                     steam_accounts.len()
                 ));
-                if ui.small_button("Choose accounts").clicked() {
+                if ActionButton::ghost("Choose accounts")
+                    .compact()
+                    .show(ui, pal)
+                    .clicked()
+                {
                     actions.push(GameAction::OpenFoldersTab);
                 }
             });
@@ -504,21 +517,33 @@ impl SaveVaultApp {
         actions: &mut Vec<GameAction>,
     ) {
         let mut open_editor_tab = false;
-        ui.horizontal(|ui| {
-            card_title(
-                ui,
-                pal,
-                &format!("Files ({})", self.available_files_cache.len()),
-            );
-            if ui.small_button("Refresh").clicked() {
-                actions.push(GameAction::RefreshFiles);
-            }
-            if !self.available_files_cache.is_empty()
-                && ui.small_button("Open in Editor").clicked()
-            {
-                open_editor_tab = true;
-            }
-        });
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                card_title(
+                    ui,
+                    pal,
+                    &format!("Files ({})", self.available_files_cache.len()),
+                );
+            },
+            |ui| {
+                if !self.available_files_cache.is_empty()
+                    && ActionButton::ghost("Open in editor")
+                        .compact()
+                        .show(ui, pal)
+                        .clicked()
+                {
+                    open_editor_tab = true;
+                }
+                if ActionButton::ghost("Refresh")
+                    .compact()
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    actions.push(GameAction::RefreshFiles);
+                }
+            },
+        );
         if open_editor_tab {
             self.active_tab = AppTab::SaveEditor;
         }
@@ -526,24 +551,50 @@ impl SaveVaultApp {
             actions.push(GameAction::RefreshFiles);
         }
         let preview_limit = 12usize;
-        for f in self.available_files_cache.iter().take(preview_limit) {
-            ui.horizontal(|ui| {
-                if ui.small_button("View").clicked() {
-                    actions.push(GameAction::OpenEditor(game.save_dir.join(f)));
-                }
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(f).monospace().small().color(pal.text_2),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(f);
-            });
+        for (row, f) in self
+            .available_files_cache
+            .iter()
+            .take(preview_limit)
+            .enumerate()
+        {
+            let fill = if row % 2 == 0 {
+                pal.glass_2
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::Frame::new()
+                .fill(fill)
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    egui::Sides::new().shrink_left().height(22.0).show(
+                        ui,
+                        |ui| {
+                            let name = egui::RichText::new(f)
+                                .monospace()
+                                .small()
+                                .color(pal.text_2);
+                            ui.add(egui::Label::new(name).truncate()).on_hover_text(f);
+                        },
+                        |ui| {
+                            if ActionButton::ghost("View")
+                                .compact()
+                                .show(ui, pal)
+                                .clicked()
+                            {
+                                actions.push(GameAction::OpenEditor(
+                                    game.save_dir.join(f),
+                                ));
+                            }
+                        },
+                    );
+                });
         }
         if self.available_files_cache.len() > preview_limit {
             ui.small(
                 egui::RichText::new(format!(
-                    "...and {} more (open Folders or Save Editor to browse all).",
+                    "...and {} more (open Folders or Save editor to browse all).",
                     self.available_files_cache.len() - preview_limit
                 ))
                 .color(pal.text_3),
@@ -558,31 +609,14 @@ fn render_overview_category_chip(
     cat: &str,
     actions: &mut Vec<GameAction>,
 ) {
-    egui::Frame::new()
-        .fill(pal.glass_2)
-        .stroke(egui::Stroke::new(1.0, pal.border_strong))
-        .corner_radius(egui::CornerRadius::same(3))
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(egui::RichText::new(cat).small().color(pal.text_1));
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("×").small().color(pal.text_3),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text("Remove from category")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                actions.push(GameAction::SetCategory(
-                    cat.to_string(),
-                    CategoryMembership::Unassigned,
-                ));
-            }
-        });
+    if RemovableChip::new(cat, "Remove from category").show(ui, pal)
+        == ChipAction::Removed
+    {
+        actions.push(GameAction::SetCategory(
+            cat.to_string(),
+            CategoryMembership::Unassigned,
+        ));
+    }
 }
 
 fn render_conflict_alert_card(
@@ -646,7 +680,7 @@ fn render_location_suggestion_card(
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            Badge::accent("TIP").show(ui, pal);
+            Badge::accent("Tip").show(ui, pal);
             card_title(ui, pal, "A more precise save location is known");
         });
         ui.small(egui::RichText::new(&det.info.reason).color(pal.text_3));
@@ -833,7 +867,6 @@ fn render_storage_stat(
             });
             ui.label(
                 egui::RichText::new(stat.size_text)
-                    .monospace()
                     .strong()
                     .color(pal.text_1),
             );

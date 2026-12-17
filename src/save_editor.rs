@@ -296,7 +296,7 @@ pub enum EditRefused {
     #[error("{0}")]
     Invalid(String),
     #[error(
-        "{} is not what was opened here: the game or another program changed it since. Nothing was written. Copy your text if you want to keep it, then use Reload from Disk.",
+        "{} is not what was opened here: the game or another program changed it since. Nothing was written. Copy your text if you want to keep it, then use Reload from disk.",
         .0.display()
     )]
     ChangedOnDisk(PathBuf),
