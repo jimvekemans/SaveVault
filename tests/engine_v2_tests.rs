@@ -24,6 +24,7 @@ use save_game_manager::models::{
     ModSourceKind, Provider, ProviderLibraryConfig, RootKind, SaveRoot,
     SyncSelectionMode,
 };
+use save_game_manager::overwrite::RunningGames;
 use save_game_manager::profiles::{
     ProfileStart, create_profile, delete_profile, profile_summaries, rename_profile,
     switch_profile,
@@ -38,6 +39,7 @@ use save_game_manager::sync_engine::{
     resolve_conflict_keep_local, resolve_conflict_use_cloud, rollback_game_to_commit,
     sync_games,
 };
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -292,6 +294,7 @@ fn conflicting_progress_is_never_overwritten_silently() {
         &mut b,
         &GameId::new("steam:clash"),
         RemoteMode::PushAndPull,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(restored, 1);
@@ -535,6 +538,7 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
         &GameId::new("steam:one_slot"),
         &mage,
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert!(!dir.join("character.sav").exists());
@@ -550,6 +554,7 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
         &GameId::new("steam:one_slot"),
         "",
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(n, 1);
@@ -559,6 +564,7 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
         &GameId::new("steam:one_slot"),
         &mage,
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&dir.join("character.sav")), "mage lvl 6");
@@ -621,6 +627,7 @@ fn profiles_keep_separate_characters_for_single_slot_games() {
         &GameId::new("steam:one_slot"),
         &branched,
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&dir.join("character.sav")), "mage lvl 5");
@@ -679,6 +686,7 @@ fn profiles_sync_between_machines_without_cross_talk() {
         &GameId::new("steam:shared"),
         &alt,
         RemoteMode::PushAndPull,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     write(&a_dir.join("c.sav"), "alt on a");
@@ -704,6 +712,7 @@ fn profiles_sync_between_machines_without_cross_talk() {
         &GameId::new("steam:shared"),
         &alt,
         RemoteMode::PushAndPull,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&b_dir.join("c.sav")), "alt on a v2");
@@ -790,6 +799,7 @@ fn extra_roots_and_mod_fingerprints_are_part_of_every_snapshot() {
         &GameId::new("steam:modded"),
         &Revision::new(&first),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&saves.join("quick.ess")), "save A");
@@ -811,6 +821,7 @@ fn extra_roots_and_mod_fingerprints_are_part_of_every_snapshot() {
         &GameId::new("steam:modded"),
         &alt,
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert!(!saves.join("quick.ess").exists());
@@ -1655,6 +1666,7 @@ fn compacting_folds_old_snapshots_and_keeps_labelled_and_recent_ones() {
         id,
         &Revision::new(&oldest.commit_hash),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&file), "v1 before the boss");
@@ -1663,6 +1675,7 @@ fn compacting_folds_old_snapshots_and_keeps_labelled_and_recent_ones() {
         id,
         &Revision::new(&after[0].commit_hash),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&file), "v5 newest");
@@ -1983,6 +1996,7 @@ fn registry_saves_in_a_wine_prefix_are_snapshotted_and_restored() {
         id,
         &Revision::new(&first_commit),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     let live = read(&prefix.join("user.reg"));
@@ -2158,6 +2172,7 @@ fn symbolic_links_in_a_save_folder_are_followed_without_looping() {
         id,
         &Revision::new(&first_commit),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&elsewhere.join("linked.sav")), "linked file 1");
@@ -2398,6 +2413,7 @@ fn rollback_of_a_paused_game_still_records_its_snapshot() {
         &id,
         &Revision::new(&first),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
 
@@ -2552,6 +2568,7 @@ fn steam_multi_account_userdata_partial_sync_and_preserves_toggles_on_rescan() {
         &id,
         &Revision::new(&snap),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&acc1.join("slot.sav")), "alice v1");
@@ -2651,6 +2668,7 @@ fn steam_multi_account_subfolders_split_label_and_partial_sync() {
         &id,
         &Revision::new(&snap),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(read(&kept_dir.join("ER0000.sl2")), expected_kept);
@@ -2967,6 +2985,7 @@ fn purging_a_game_backup_erases_history_safety_zips_and_trials_while_preserving_
         &id_a,
         &Revision::new(&oldest),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert!(!list_safety_backups(&cfg, &cfg.games[0]).is_empty());
@@ -3174,6 +3193,7 @@ fn storage_stats_report_snapshots_and_safety_backups_per_game() {
         &id_a,
         &Revision::new(oldest),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
 
@@ -3247,7 +3267,14 @@ fn snapshot_sizes_track_each_commit_and_isolate_profiles() {
 
     // Creating a named profile with its own save size must not leak into default profile sizes.
     create_profile(&mut cfg, &id, "Challenge", "", ProfileStart::Empty).unwrap();
-    switch_profile(&mut cfg, &id, "challenge", RemoteMode::LocalOnly).unwrap();
+    switch_profile(
+        &mut cfg,
+        &id,
+        "challenge",
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
     let prof_bytes = "tiny";
     snapshot(
         &mut cfg,
@@ -3266,4 +3293,2137 @@ fn snapshot_sizes_track_each_commit_and_isolate_profiles() {
     );
     let rechecked_default = compute_snapshot_sizes(&cfg, &id, "", &default_snaps);
     assert_eq!(rechecked_default, default_sizes);
+}
+
+// ---- Backups that must not miss files -------------------------------------------------
+
+fn tracked_paths(repo: &Path) -> String {
+    git_in(repo, &["ls-tree", "-r", "--name-only", "HEAD"]).1
+}
+
+/// The health of the first game, from a fresh look at its live files.
+fn health_of(cfg: &AppConfig) -> GameHealth {
+    let live = live_state(cfg, &cfg.games[0]);
+    game_health(
+        &cfg.games[0],
+        HealthInputs {
+            process: ProcessState::NotRunning,
+            store: StoreState::On,
+            live: Some(&live),
+        },
+    )
+}
+
+fn two_machines(
+    tmp: &TempDir,
+    game_name: &str,
+) -> (AppConfig, AppConfig, PathBuf, PathBuf) {
+    let remote = bare_remote(tmp.path());
+    let mut first = machine(tmp.path(), "first", Some(&remote));
+    let mut second = machine(tmp.path(), "second", Some(&remote));
+    let first_saves = tmp.path().join("first/saves");
+    let second_saves = tmp.path().join("second/saves");
+    fs::create_dir_all(&second_saves).unwrap();
+    first.games.push(game(game_name, first_saves.clone()));
+    second.games.push(game(game_name, second_saves.clone()));
+    (first, second, first_saves, second_saves)
+}
+
+#[test]
+fn a_gitignore_in_a_save_folder_hides_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let (mut first, mut second, first_saves, second_saves) =
+        two_machines(&tmp, "Ignored");
+    write(&first_saves.join(".gitignore"), "*.sav\n");
+    write(&first_saves.join("hero.sav"), "hero");
+    write(&first_saves.join("options.txt"), "options");
+
+    sync(&mut first, "steam:ignored");
+    sync(&mut second, "steam:ignored");
+
+    assert!(tracked_paths(&first.local_repo_path).contains("hero.sav"));
+    assert_eq!(read(&second_saves.join("hero.sav")), "hero");
+}
+
+#[test]
+fn a_global_ignore_file_hides_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("hero.sav"), "hero");
+    write(&saves.join("options.txt"), "options");
+    cfg.games.push(game("Globally Ignored", saves));
+    // The user's global ignore file is `core.excludesFile`; setting it on the repository
+    // exercises the same rule without touching this machine's git configuration.
+    save_game_manager::git_ops::init_or_open_local_repo(&cfg.local_repo_path, None)
+        .unwrap();
+    let ignore_file = tmp.path().join("global_ignore");
+    write(&ignore_file, "*.sav\n");
+    git_in(
+        &cfg.local_repo_path,
+        &[
+            "config",
+            "core.excludesFile",
+            &ignore_file.display().to_string(),
+        ],
+    );
+
+    sync(&mut cfg, "steam:globally_ignored");
+
+    assert!(tracked_paths(&cfg.local_repo_path).contains("hero.sav"));
+}
+
+#[test]
+fn a_gitattributes_in_a_save_folder_leaves_every_byte_alone() {
+    let tmp = TempDir::new().unwrap();
+    let (mut first, mut second, first_saves, second_saves) = two_machines(&tmp, "Attr");
+    write(&first_saves.join(".gitattributes"), "* text=auto eol=lf\n");
+    write(&first_saves.join("save.ini"), "a=1\r\nb=2\r\n");
+
+    sync(&mut first, "steam:attr");
+    sync(&mut second, "steam:attr");
+
+    assert_eq!(
+        fs::read(second_saves.join("save.ini")).unwrap(),
+        b"a=1\r\nb=2\r\n"
+    );
+}
+
+#[test]
+fn a_rollback_restores_files_a_gitattributes_marks_export_ignore() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join(".gitattributes"), "hero.sav export-ignore\n");
+    write(&saves.join("hero.sav"), "hero");
+    write(&saves.join("slot.sav"), "1");
+    cfg.games.push(game("Exported", saves.clone()));
+    let id = GameId::new("steam:exported");
+    sync(&mut cfg, "steam:exported");
+    let first = list_snapshots(&cfg, &id, "", 5).unwrap()[0]
+        .commit_hash
+        .clone();
+    write(&saves.join("slot.sav"), "22");
+    sync(&mut cfg, "steam:exported");
+
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &Revision::new(first),
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    assert_eq!(read(&saves.join("hero.sav")), "hero");
+    assert_eq!(read(&saves.join("slot.sav")), "1");
+}
+
+#[cfg(unix)]
+mod unreadable_saves {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Running as root ignores permissions; these scenarios cannot be set up then.
+    fn permissions_are_enforced(locked_folder: &Path) -> bool {
+        let enforced = fs::read_dir(locked_folder).is_err();
+        if !enforced {
+            set_mode(locked_folder, 0o755);
+        }
+        enforced
+    }
+
+    #[test]
+    fn an_unreadable_subfolder_is_not_backed_up_as_a_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let (mut first, mut second, first_saves, second_saves) =
+            two_machines(&tmp, "Locked");
+        write(&first_saves.join("slot1.sav"), "1");
+        write(&first_saves.join("chars/hero.sav"), "hero");
+        sync(&mut first, "steam:locked");
+        sync(&mut second, "steam:locked");
+        assert!(second_saves.join("chars/hero.sav").exists());
+        set_mode(&first_saves.join("chars"), 0o000);
+        if !permissions_are_enforced(&first_saves.join("chars")) {
+            return;
+        }
+        write(&first_saves.join("slot1.sav"), "1 changed");
+
+        let outcome = sync(&mut first, "steam:locked");
+        set_mode(&first_saves.join("chars"), 0o755);
+        sync(&mut second, "steam:locked");
+
+        assert_eq!(
+            outcome.uploaded,
+            vec!["steam:locked"],
+            "the readable file is saved"
+        );
+        assert_eq!(read(&second_saves.join("slot1.sav")), "1 changed");
+        assert_eq!(
+            read(&second_saves.join("chars/hero.sav")),
+            "hero",
+            "the other PC must not lose a file only because it could not be read here"
+        );
+        assert!(
+            outcome.warnings.iter().any(|w| w.message.contains("chars")),
+            "a warning names the folder: {:?}",
+            outcome.warnings
+        );
+    }
+
+    #[test]
+    fn a_game_with_an_unreadable_folder_is_incomplete_not_protected() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = machine(tmp.path(), "solo", None);
+        let saves = tmp.path().join("saves");
+        write(&saves.join("slot1.sav"), "1");
+        write(&saves.join("chars/hero.sav"), "hero");
+        cfg.games.push(game("Half Read", saves.clone()));
+        sync(&mut cfg, "steam:half_read");
+        assert_eq!(health_of(&cfg), GameHealth::Protected);
+        set_mode(&saves.join("chars"), 0o000);
+        if !permissions_are_enforced(&saves.join("chars")) {
+            return;
+        }
+
+        sync(&mut cfg, "steam:half_read");
+        let health = health_of(&cfg);
+        set_mode(&saves.join("chars"), 0o755);
+
+        assert_eq!(health, GameHealth::Incomplete);
+        assert_eq!(health.label(), "Incomplete");
+        assert_eq!(
+            health_of(&cfg),
+            GameHealth::ChangesPending,
+            "readable again"
+        );
+    }
+
+    #[test]
+    fn a_save_folder_that_cannot_be_listed_is_not_taken_for_an_empty_one() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = machine(tmp.path(), "solo", None);
+        let saves = tmp.path().join("saves");
+        write(&saves.join("slot1.sav"), "from the last backup");
+        cfg.games.push(game("Hidden Folder", saves.clone()));
+        sync(&mut cfg, "steam:hidden_folder");
+        write(&saves.join("slot1.sav"), "newer progress");
+        // Writing is allowed, listing is not: a download would replace the file unseen.
+        set_mode(&saves, 0o300);
+        if !permissions_are_enforced(&saves) {
+            return;
+        }
+
+        let outcome = sync(&mut cfg, "steam:hidden_folder");
+        set_mode(&saves, 0o755);
+
+        assert!(outcome.downloaded.is_empty(), "{outcome:?}");
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(read(&saves.join("slot1.sav")), "newer progress");
+    }
+
+    #[test]
+    fn an_unreadable_folder_in_one_store_does_not_delete_the_files_of_the_other() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = machine(tmp.path(), "solo", None);
+        let (steam, gog) = (tmp.path().join("steam"), tmp.path().join("gog"));
+        let mut on_steam = game("Linked", steam.clone());
+        let mut on_gog = game("Linked", gog.clone());
+        on_gog.provider = Provider::Gog;
+        on_gog.id = GameId::new("gog:linked");
+        for entry in [&mut on_steam, &mut on_gog] {
+            entry.sync_across_providers = true;
+        }
+        cfg.games.push(on_steam);
+        cfg.games.push(on_gog);
+        write(&gog.join("slot.sav"), "gog");
+        write(&gog.join("chars/hero.sav"), "hero");
+        let an_hour_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for file in [gog.join("slot.sav"), gog.join("chars/hero.sav")] {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(an_hour_ago)
+                .unwrap();
+        }
+        write(&steam.join("slot.sav"), "steam, newer");
+        write(&steam.join("chars/hero.sav"), "hero");
+        set_mode(&steam.join("chars"), 0o000);
+        if !permissions_are_enforced(&steam.join("chars")) {
+            return;
+        }
+
+        sync_games(
+            &mut cfg,
+            &[GameId::new("steam:linked")],
+            SyncOptions::default(),
+        )
+        .unwrap();
+        set_mode(&steam.join("chars"), 0o755);
+
+        assert_eq!(read(&gog.join("chars/hero.sav")), "hero");
+    }
+
+    #[test]
+    fn a_rollback_changes_nothing_when_a_folder_cannot_be_backed_up_first() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = machine(tmp.path(), "solo", None);
+        let saves = tmp.path().join("saves");
+        write(&saves.join("slot1.sav"), "1");
+        write(&saves.join("chars/hero.sav"), "hero");
+        cfg.games.push(game("Backup First", saves.clone()));
+        let id = GameId::new("steam:backup_first");
+        sync(&mut cfg, "steam:backup_first");
+        let first = list_snapshots(&cfg, &id, "", 5).unwrap()[0]
+            .commit_hash
+            .clone();
+        write(&saves.join("slot1.sav"), "22");
+        sync(&mut cfg, "steam:backup_first");
+        write(&saves.join("slot1.sav"), "333 not yet saved");
+        // Searchable but not readable: files in it can be written and deleted, not zipped.
+        set_mode(&saves.join("chars"), 0o300);
+        if !permissions_are_enforced(&saves.join("chars")) {
+            return;
+        }
+
+        let result = rollback_game_to_commit(
+            &mut cfg,
+            &id,
+            &Revision::new(first),
+            RemoteMode::LocalOnly,
+            RunningGames::Known(&BTreeSet::new()),
+        );
+        set_mode(&saves.join("chars"), 0o755);
+
+        assert!(result.is_err(), "no safety backup could be made");
+        assert_eq!(read(&saves.join("slot1.sav")), "333 not yet saved");
+        assert_eq!(read(&saves.join("chars/hero.sav")), "hero");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failing_game_does_not_take_another_games_new_files_with_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let (first_saves, last_saves) = (tmp.path().join("aaa"), tmp.path().join("zzz"));
+    write(&first_saves.join("slot1.sav"), "1");
+    write(&last_saves.join("z.sav"), "z");
+    cfg.games.push(game("Aaa", first_saves.clone()));
+    cfg.games.push(game("Zzz", last_saves.clone()));
+    let ids = [GameId::new("steam:aaa"), GameId::new("steam:zzz")];
+    sync_games(&mut cfg, &ids, SyncOptions::default()).unwrap();
+    write(&first_saves.join("slot2.sav"), "new slot");
+    write(&last_saves.join("z.sav"), "zz");
+    fs::set_permissions(last_saves.join("z.sav"), fs::Permissions::from_mode(0o000))
+        .unwrap();
+    if fs::read(last_saves.join("z.sav")).is_ok() {
+        return; // running as root
+    }
+
+    let outcome = sync_games(&mut cfg, &ids, SyncOptions::default()).unwrap();
+    let again = sync_games(&mut cfg, &ids[..1], SyncOptions::default()).unwrap();
+
+    assert_eq!(outcome.uploaded, vec!["steam:aaa"]);
+    assert!(tracked_paths(&cfg.local_repo_path).contains("steam/aaa/slot2.sav"));
+    assert_eq!(
+        again.unchanged,
+        vec!["steam:aaa"],
+        "nothing is left to retry"
+    );
+    assert!(outcome.skipped.iter().any(|(id, _)| id == "steam:zzz"));
+}
+
+#[test]
+fn a_failed_commit_leaves_the_game_looking_unsaved() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    let mut locked_out = game("Locked Out", saves);
+    locked_out.version_tracking = save_game_manager::models::VersionTracking::Manual;
+    cfg.games.push(locked_out);
+    let build = save_game_manager::models::GameVersion {
+        key: save_game_manager::models::VersionKey::new("101"),
+        name: "build 101".to_string(),
+        source: save_game_manager::models::VersionSource::Manual,
+    };
+    save_game_manager::git_ops::init_or_open_local_repo(&cfg.local_repo_path, None)
+        .unwrap();
+    // A git that was killed half-way leaves this behind; it blocks every commit.
+    write(&cfg.local_repo_path.join(".git/index.lock"), "");
+
+    let failed = sync_games(
+        &mut cfg,
+        &[GameId::new("steam:locked_out")],
+        SyncOptions {
+            label: Some("before the boss"),
+            version_override: Some(build.clone()),
+            ..Default::default()
+        },
+    );
+
+    assert!(failed.is_err());
+    let game = &cfg.games[0];
+    assert!(
+        game.last_sync_status
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Failed"),
+        "{:?}",
+        game.last_sync_status
+    );
+    assert_eq!(game.last_synced_at, None);
+    assert_eq!(game.sync_state.live_fingerprint, None);
+    assert_eq!(game.active_save_label, None);
+    assert_eq!(game.version_state.saves_written_by, None);
+    assert_ne!(health_of(&cfg), GameHealth::Protected);
+
+    fs::remove_file(cfg.local_repo_path.join(".git/index.lock")).unwrap();
+    sync(&mut cfg, "steam:locked_out");
+    assert_eq!(health_of(&cfg), GameHealth::Protected);
+}
+
+#[test]
+fn a_file_git_leaves_out_of_the_snapshot_fails_the_game_instead_of_protecting_it() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    cfg.games.push(game("Skipped", saves.clone()));
+    sync(&mut cfg, "steam:skipped");
+    // With this flag set, `git add` silently keeps the old content of the file.
+    git_in(
+        &cfg.local_repo_path,
+        &["update-index", "--skip-worktree", "steam/skipped/slot.sav"],
+    );
+    write(&saves.join("slot.sav"), "2 changed");
+
+    let outcome = sync(&mut cfg, "steam:skipped");
+
+    assert!(outcome.uploaded.is_empty(), "{outcome:?}");
+    let (id, why) = outcome.skipped.first().expect("the game is reported");
+    assert_eq!(id, "steam:skipped");
+    assert!(matches!(why, SkipReason::SaveFailed(_)), "{why}");
+    assert_eq!(health_of(&cfg), GameHealth::ChangesPending);
+    assert!(
+        cfg.games[0]
+            .last_sync_status
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Failed")
+    );
+}
+
+// ---- Upgrading from a fingerprint without a format version ---------------------------------
+
+/// The fingerprint releases up to 1.0.0-rc.4 recorded: today's recipe without the format line.
+fn fingerprint_recorded_by_rc4(cfg: &AppConfig, game: &GameEntry) -> String {
+    use save_game_manager::chunker::{normalize_rel_path, to_hex};
+    use save_game_manager::sync_engine::collect_root_files;
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(format!(
+        "split={};threshold={};chunk={}\n",
+        cfg.split_large_saves, cfg.lfs_warning_threshold_mb, cfg.chunk_size_mb
+    ));
+    for root in game.active_roots() {
+        hasher.update(format!(
+            "root={}|{}|{:?}|{:?}|{}\n",
+            root.id,
+            root.path.display(),
+            root.include,
+            root.exclude,
+            root.shared_across_profiles
+        ));
+        let files =
+            collect_root_files(&root, &game.exclude_globs, &cfg.global_exclude_globs)
+                .unwrap();
+        for rel in files {
+            let meta = fs::metadata(root.path.join(&rel)).unwrap();
+            let nanos = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            hasher.update(format!(
+                "{}\0{}\0{}\n",
+                normalize_rel_path(&rel),
+                meta.len(),
+                nanos
+            ));
+        }
+    }
+    to_hex(&hasher.finalize())
+}
+
+/// Makes the game look as if rc.4 had been the last to sync it.
+fn record_as_rc4_did(cfg: &mut AppConfig) {
+    let recorded = fingerprint_recorded_by_rc4(cfg, &cfg.games[0]);
+    assert_ne!(
+        recorded,
+        live_state(cfg, &cfg.games[0]).fingerprint,
+        "the format version changes every fingerprint"
+    );
+    cfg.games[0].sync_state.live_fingerprint = Some(recorded);
+}
+
+#[test]
+fn the_recheck_after_an_upgrade_leaves_a_game_that_is_in_sync_alone() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    write(&saves.join("options.ini"), "o");
+    cfg.games.push(game("Upgraded", saves));
+    sync(&mut cfg, "steam:upgraded");
+    record_as_rc4_did(&mut cfg);
+    assert_eq!(health_of(&cfg), GameHealth::Protected, "no false alarm");
+
+    let first = sync(&mut cfg, "steam:upgraded");
+    let second = sync(&mut cfg, "steam:upgraded");
+
+    assert_eq!(first.unchanged, vec!["steam:upgraded"], "{first:?}");
+    assert!(first.committed_sha.is_none());
+    assert!(first.conflicts.is_empty() && first.downloaded.is_empty());
+    assert_eq!(
+        cfg.games[0].sync_state.live_fingerprint,
+        Some(live_state(&cfg, &cfg.games[0]).fingerprint),
+        "recorded in the current format, so the recheck happens once"
+    );
+    assert_eq!(second.unchanged, vec!["steam:upgraded"]);
+}
+
+#[test]
+fn the_recheck_after_an_upgrade_saves_a_file_the_old_version_never_stored() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    write(&saves.join("hero.sav"), "hero");
+    cfg.games.push(game("Upgraded", saves));
+    sync(&mut cfg, "steam:upgraded");
+    // What an ignore rule did before: the snapshot lacks hero.sav, yet the game was in sync.
+    git_in(
+        &cfg.local_repo_path,
+        &["rm", "--cached", "-q", "steam/upgraded/hero.sav"],
+    );
+    git_in(
+        &cfg.local_repo_path,
+        &["commit", "-q", "-m", "as rc.4 left it"],
+    );
+    let tree = save_game_manager::git_ops::list_tree(&cfg.local_repo_path, "HEAD")
+        .into_iter()
+        .collect();
+    cfg.games[0].sync_state.mirror_digest = Some(
+        save_game_manager::sync_engine::mirror_digest(&tree, &cfg, &cfg.games[0], "").0,
+    );
+    record_as_rc4_did(&mut cfg);
+
+    let outcome = sync(&mut cfg, "steam:upgraded");
+
+    assert_eq!(outcome.uploaded, vec!["steam:upgraded"], "{outcome:?}");
+    assert!(outcome.conflicts.is_empty() && outcome.downloaded.is_empty());
+    assert!(tracked_paths(&cfg.local_repo_path).contains("hero.sav"));
+}
+
+#[test]
+fn a_newer_cloud_snapshot_in_the_pass_of_the_upgrade_is_taken_not_called_a_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let (mut first, mut second, first_saves, second_saves) =
+        two_machines(&tmp, "Upgraded");
+    write(&first_saves.join("slot.sav"), "1");
+    sync(&mut first, "steam:upgraded");
+    sync(&mut second, "steam:upgraded");
+    record_as_rc4_did(&mut second);
+    write(&first_saves.join("slot.sav"), "2 from the other PC");
+    sync(&mut first, "steam:upgraded");
+
+    let outcome = sync(&mut second, "steam:upgraded");
+
+    assert!(outcome.conflicts.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.downloaded, vec!["steam:upgraded"], "{outcome:?}");
+    assert_eq!(read(&second_saves.join("slot.sav")), "2 from the other PC");
+}
+
+#[test]
+fn the_upgrade_does_not_hide_a_save_that_really_changed_on_both_sides() {
+    let tmp = TempDir::new().unwrap();
+    let (mut first, mut second, first_saves, second_saves) =
+        two_machines(&tmp, "Upgraded");
+    write(&first_saves.join("slot.sav"), "1");
+    sync(&mut first, "steam:upgraded");
+    sync(&mut second, "steam:upgraded");
+    record_as_rc4_did(&mut second);
+    write(&first_saves.join("slot.sav"), "2 from the other PC");
+    sync(&mut first, "steam:upgraded");
+    write(&second_saves.join("slot.sav"), "3 played on this PC");
+
+    let outcome = sync(&mut second, "steam:upgraded");
+
+    assert_eq!(outcome.conflicts, vec!["steam:upgraded"], "{outcome:?}");
+    assert_eq!(read(&second_saves.join("slot.sav")), "3 played on this PC");
+}
+
+#[test]
+fn a_hidden_file_picked_up_by_another_games_snapshot_is_not_downloaded_back() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let (hidden_saves, other_saves) =
+        (tmp.path().join("hidden"), tmp.path().join("other"));
+    write(&hidden_saves.join(".gitignore"), "*.sav\n");
+    write(&hidden_saves.join("hero.sav"), "hero");
+    write(&other_saves.join("slot.sav"), "1");
+    cfg.games.push(game("Hidden", hidden_saves.clone()));
+    cfg.games.push(game("Other", other_saves.clone()));
+    let both = [GameId::new("steam:hidden"), GameId::new("steam:other")];
+    sync_games(&mut cfg, &both, SyncOptions::default()).unwrap();
+    // As rc.4 left it: the ignored file is in the repository folder but not in the snapshot.
+    git_in(
+        &cfg.local_repo_path,
+        &["rm", "--cached", "-q", "steam/hidden/hero.sav"],
+    );
+    git_in(
+        &cfg.local_repo_path,
+        &["commit", "-q", "-m", "as rc.4 left it"],
+    );
+    let tree = save_game_manager::git_ops::list_tree(&cfg.local_repo_path, "HEAD")
+        .into_iter()
+        .collect();
+    cfg.games[0].sync_state.mirror_digest = Some(
+        save_game_manager::sync_engine::mirror_digest(&tree, &cfg, &cfg.games[0], "").0,
+    );
+    let recorded = fingerprint_recorded_by_rc4(&cfg, &cfg.games[0]);
+    cfg.games[0].sync_state.live_fingerprint = Some(recorded);
+    // A pass for the other game alone commits everything in the repository folder.
+    write(&other_saves.join("slot.sav"), "2");
+    sync(&mut cfg, "steam:other");
+    assert!(tracked_paths(&cfg.local_repo_path).contains("hero.sav"));
+
+    let outcome = sync(&mut cfg, "steam:hidden");
+
+    assert_eq!(outcome.unchanged, vec!["steam:hidden"], "{outcome:?}");
+    assert!(outcome.downloaded.is_empty() && outcome.conflicts.is_empty());
+    assert!(list_safety_backups(&cfg, &cfg.games[0]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_half_copied_folder_that_cannot_be_removed_stops_the_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let (first_saves, last_saves) = (tmp.path().join("aaa"), tmp.path().join("zzz"));
+    write(&first_saves.join("slot1.sav"), "1");
+    write(&last_saves.join("a_first.sav"), "copied before the failure");
+    write(&last_saves.join("z_locked.sav"), "z");
+    cfg.games.push(game("Aaa", first_saves.clone()));
+    cfg.games.push(game("Zzz", last_saves.clone()));
+    let ids = [GameId::new("steam:aaa"), GameId::new("steam:zzz")];
+    sync_games(&mut cfg, &ids, SyncOptions::default()).unwrap();
+    write(&first_saves.join("slot1.sav"), "2");
+    write(&last_saves.join("a_first.sav"), "changed");
+    fs::set_permissions(
+        last_saves.join("z_locked.sav"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    if fs::read(last_saves.join("z_locked.sav")).is_ok() {
+        return; // running as root
+    }
+    // With the index locked, git cannot put the half-copied folder back as it was.
+    write(&cfg.local_repo_path.join(".git/index.lock"), "");
+
+    let result = sync_games(&mut cfg, &ids, SyncOptions::default());
+
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("half-copied folder of Zzz"), "{err}");
+    let status = cfg.games[0].last_sync_status.clone().unwrap_or_default();
+    assert!(status.starts_with("Failed"), "{status}");
+    assert_eq!(
+        git_in(&cfg.local_repo_path, &["rev-list", "--count", "HEAD"]).1,
+        "1",
+        "no snapshot was made"
+    );
+}
+
+// ---- Replacing live saves safely ---------------------------------------------------------
+
+fn first_snapshot(cfg: &AppConfig, id: &str) -> Revision {
+    let newest = &list_snapshots(cfg, &GameId::new(id), "", 5).unwrap()[0];
+    Revision::new(newest.commit_hash.clone())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_keeps_a_file_whose_name_no_backup_can_hold() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    let odd = saves.join(std::ffi::OsStr::from_bytes(b"caf\xe9.sav"));
+    fs::write(&odd, "odd").unwrap();
+    cfg.games.push(game("Odd Names", saves.clone()));
+    let id = GameId::new("steam:odd_names");
+    sync(&mut cfg, "steam:odd_names");
+    let first = first_snapshot(&cfg, "steam:odd_names");
+    write(&saves.join("slot.sav"), "22");
+    sync(&mut cfg, "steam:odd_names");
+
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    assert!(odd.exists(), "the odd file was deleted");
+    assert_eq!(read(&saves.join("slot.sav")), "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restore_with_an_unreadable_file_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    cfg.games.push(game("Locked File", saves.clone()));
+    let id = GameId::new("steam:locked_file");
+    sync(&mut cfg, "steam:locked_file");
+    let first = first_snapshot(&cfg, "steam:locked_file");
+    write(&saves.join("slot.sav"), "22");
+    write(&saves.join("locked.sav"), "precious");
+    let locked = saves.join("locked.sav");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = fs::read(&locked).is_err();
+
+    let result = rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+
+    if !enforced {
+        return; // running as root
+    }
+    assert!(
+        result.is_err(),
+        "a restore that cannot copy a file first must stop"
+    );
+    assert_eq!(read(&locked), "precious");
+    assert_eq!(read(&saves.join("slot.sav")), "22");
+}
+
+#[test]
+fn a_restore_leaves_a_gitkeep_alone() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    write(&saves.join("empty_folder/.gitkeep"), "keep");
+    cfg.games.push(game("Keeps", saves.clone()));
+    let id = GameId::new("steam:keeps");
+    sync(&mut cfg, "steam:keeps");
+    let first = first_snapshot(&cfg, "steam:keeps");
+    write(&saves.join("slot.sav"), "22");
+    sync(&mut cfg, "steam:keeps");
+
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    assert!(saves.join("empty_folder/.gitkeep").exists());
+    assert_eq!(read(&saves.join("slot.sav")), "1");
+}
+
+fn linked_stores(tmp: &TempDir) -> (AppConfig, PathBuf, PathBuf) {
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let steam = tmp.path().join("steam_saves");
+    let gog = tmp.path().join("gog_saves");
+    let mut on_steam = game("Linked", steam.clone());
+    on_steam.sync_across_providers = true;
+    let mut on_gog = game("Linked", gog.clone());
+    on_gog.id = GameId::new("gog:linked");
+    on_gog.provider = Provider::Gog;
+    on_gog.sync_across_providers = true;
+    cfg.games.push(on_steam);
+    cfg.games.push(on_gog);
+    (cfg, steam, gog)
+}
+
+/// Makes a file look like it was last played an hour ago, so another copy wins.
+fn make_older(path: &Path) {
+    let an_hour_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(an_hour_ago)
+        .unwrap();
+}
+
+#[test]
+fn a_running_linked_copy_is_not_overwritten() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    write(&gog.join("slot.sav"), "gog progress");
+    make_older(&gog.join("slot.sav"));
+    write(&steam.join("slot.sav"), "steam");
+    let mut options = SyncOptions::default();
+    options.running.insert(GameId::new("gog:linked"));
+
+    sync_games(&mut cfg, &[GameId::new("steam:linked")], options).unwrap();
+
+    assert_eq!(read(&gog.join("slot.sav")), "gog progress");
+}
+
+#[test]
+fn a_linked_copy_is_not_overwritten_when_its_safety_backup_fails() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    write(&gog.join("slot.sav"), "gog progress");
+    make_older(&gog.join("slot.sav"));
+    write(&steam.join("slot.sav"), "steam");
+    // A file where the safety backup folder should be makes every backup fail.
+    write(&tmp.path().join("solo/data/safety_backups"), "not a folder");
+
+    sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked")],
+        SyncOptions::default(),
+    )
+    .ok();
+
+    assert_eq!(read(&gog.join("slot.sav")), "gog progress");
+}
+
+#[test]
+fn files_a_game_excludes_are_not_copied_to_its_linked_copy() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    for linked in &mut cfg.games {
+        linked.exclude_globs = vec!["video.ini".to_string()];
+    }
+    write(&gog.join("slot.sav"), "same");
+    write(&gog.join("video.ini"), "gog settings");
+    make_older(&gog.join("slot.sav"));
+    make_older(&gog.join("video.ini"));
+    write(&steam.join("slot.sav"), "same");
+    write(&steam.join("video.ini"), "steam settings");
+
+    sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked")],
+        SyncOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(read(&gog.join("video.ini")), "gog settings");
+}
+
+#[cfg(unix)]
+#[test]
+fn one_failing_linked_copy_does_not_stop_the_other_games() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    write(&steam.join("slot.sav"), "steam");
+    let other_saves = tmp.path().join("other_saves");
+    write(&other_saves.join("o.sav"), "o");
+    cfg.games.push(game("Other", other_saves));
+    fs::create_dir_all(&gog).unwrap();
+    fs::set_permissions(&gog, fs::Permissions::from_mode(0o555)).unwrap();
+    let enforced = fs::write(gog.join("probe"), "x").is_err();
+
+    let result = sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked"), GameId::new("steam:other")],
+        SyncOptions::default(),
+    );
+    fs::set_permissions(&gog, fs::Permissions::from_mode(0o755)).unwrap();
+
+    if !enforced {
+        return; // running as root
+    }
+    let outcome = result.expect("a failing copy is a skip, not a failed pass");
+    assert!(outcome.uploaded.contains(&GameId::new("steam:other")));
+    let skipped: Vec<_> = outcome.skipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(skipped.contains(&"gog:linked"), "{skipped:?}");
+}
+
+#[test]
+fn a_linked_copy_on_an_unplugged_drive_gets_no_folder() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, _gog) = linked_stores(&tmp);
+    cfg.games[1].save_dir = tmp.path().join("mnt/usb/deep/er/saves");
+    cfg.games[1].install_dir = Some(tmp.path().join("mnt/usb/game"));
+    write(&steam.join("slot.sav"), "steam");
+
+    sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked")],
+        SyncOptions::default(),
+    )
+    .unwrap();
+
+    assert!(
+        !tmp.path().join("mnt").exists(),
+        "a folder was made on the unplugged drive"
+    );
+}
+
+/// What a safety backup zip holds under `entry`, e.g. `saves/slot.sav`.
+fn zip_entry(zip: &Path, entry: &str) -> String {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
+    let mut text = String::new();
+    archive
+        .by_name(entry)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+#[test]
+fn restore_all_keeps_a_safety_copy_of_newer_saves() {
+    use save_game_manager::portability::reinstate_full_structure;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Restore All");
+    cfg.provider_libraries.clear();
+    write(&saves.join("slot.sav"), "old");
+    sync(&mut cfg, "steam:restore_all");
+    write(&saves.join("slot.sav"), "newer unsaved progress");
+
+    reinstate_full_structure(
+        &mut cfg,
+        None,
+        &tmp.path().join("fallback"),
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    let backups = list_safety_backups(&cfg, &cfg.games[0]);
+    assert_eq!(backups.len(), 1, "one safety backup of the newer saves");
+    assert_eq!(
+        zip_entry(&backups[0].path, "saves/slot.sav"),
+        "newer unsaved progress"
+    );
+}
+
+#[test]
+fn restore_all_puts_a_cloud_only_game_in_the_fallback_folder() {
+    use save_game_manager::portability::reinstate_full_structure;
+    let tmp = TempDir::new().unwrap();
+    let (mut first, mut second, first_saves, _) = two_machines(&tmp, "Cloud Only");
+    first.provider_libraries.clear();
+    second.provider_libraries.clear();
+    write(&first_saves.join("slot.sav"), "s");
+    sync(&mut first, "steam:cloud_only");
+    second.games.clear();
+    pull_cloud_catalog(&mut second).unwrap();
+    assert!(second.games[0].is_placeholder());
+    let fallback = tmp.path().join("fallback");
+
+    reinstate_full_structure(
+        &mut second,
+        None,
+        &fallback,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    let located = &second.games[0];
+    assert_eq!(located.save_dir, fallback.join("steam").join("cloud_only"));
+    assert!(!located.is_placeholder());
+    assert!(located.enabled, "a located game is protected");
+    assert_eq!(read(&located.save_dir.join("slot.sav")), "s");
+}
+
+#[test]
+fn undoing_to_the_oldest_safety_backup_restores_from_it() {
+    use save_game_manager::safety::{create_safety_backup, undo_from_safety_backup};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Undo Oldest");
+    cfg.safety_backup_keep = 2;
+    write(&saves.join("slot.sav"), "one");
+    let game = cfg.games[0].clone();
+    let oldest = create_safety_backup(&cfg, &game, "one").unwrap().unwrap();
+    write(&saves.join("slot.sav"), "two");
+    create_safety_backup(&cfg, &game, "two").unwrap();
+    write(&saves.join("slot.sav"), "three");
+
+    let put_back = undo_from_safety_backup(
+        &cfg,
+        &game,
+        &oldest,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+
+    assert_eq!(put_back.unwrap(), 1);
+    assert_eq!(read(&saves.join("slot.sav")), "one");
+    let kept: Vec<String> = list_safety_backups(&cfg, &game)
+        .iter()
+        .map(|backup| backup.reason.clone())
+        .collect();
+    assert_eq!(
+        kept,
+        ["before undo", "two"],
+        "the present was backed up before it"
+    );
+    let present = &list_safety_backups(&cfg, &game)[0].path;
+    assert_eq!(zip_entry(present, "saves/slot.sav"), "three");
+}
+
+#[test]
+fn a_safety_backup_of_more_than_twenty_thousand_files_can_be_put_back() {
+    use save_game_manager::safety::{create_safety_backup, undo_from_safety_backup};
+    let tmp = TempDir::new().unwrap();
+    let (cfg, _other, saves, _) = two_machines(&tmp, "Many Files");
+    fs::create_dir_all(&saves).unwrap();
+    for number in 0..20_050 {
+        fs::write(saves.join(format!("f{number}")), "x").unwrap();
+    }
+    let game = cfg.games[0].clone();
+    let zip = create_safety_backup(&cfg, &game, "big").unwrap().unwrap();
+    fs::remove_dir_all(&saves).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+
+    let put_back = undo_from_safety_backup(
+        &cfg,
+        &game,
+        &zip,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+
+    assert_eq!(put_back.unwrap(), 20_050);
+    assert_eq!(fs::read_dir(&saves).unwrap().count(), 20_050);
+}
+
+#[test]
+fn a_zip_that_only_claims_to_be_a_safety_backup_stays_bounded() {
+    use save_game_manager::safety::ArchiveTrust;
+    let tmp = TempDir::new().unwrap();
+    let (cfg, _other, saves, _) = two_machines(&tmp, "Claims");
+    write(&saves.join("slot.sav"), "1");
+    let game = cfg.games[0].clone();
+    let own = save_game_manager::safety::create_safety_backup(&cfg, &game, "mine")
+        .unwrap()
+        .unwrap();
+    let copied_elsewhere = tmp.path().join("downloaded.zip");
+    fs::copy(&own, &copied_elsewhere).unwrap();
+
+    assert_eq!(ArchiveTrust::of(&cfg, &own), ArchiveTrust::OwnBackup);
+    assert!(
+        read_backup_info(&copied_elsewhere).is_some(),
+        "it says it is ours"
+    );
+    assert_eq!(
+        ArchiveTrust::of(&cfg, &copied_elsewhere),
+        ArchiveTrust::Untrusted
+    );
+}
+
+#[test]
+fn safety_backups_are_named_in_utc_and_never_collide() {
+    use save_game_manager::safety::create_safety_backup;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Names");
+    cfg.safety_backup_keep = 20;
+    write(&saves.join("slot.sav"), "1");
+    let game = cfg.games[0].clone();
+
+    let made: Vec<PathBuf> = (0..5)
+        .map(|_| create_safety_backup(&cfg, &game, "again").unwrap().unwrap())
+        .collect();
+
+    let mut distinct = made.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 5, "five backups, five files: {made:?}");
+    let name = made[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.contains("Z_") || name.contains("Z-"),
+        "UTC marker in {name}"
+    );
+    let listed: Vec<PathBuf> = list_safety_backups(&cfg, &game)
+        .into_iter()
+        .map(|backup| backup.path)
+        .collect();
+    let mut newest_first = made.clone();
+    newest_first.reverse();
+    assert_eq!(listed, newest_first);
+}
+
+#[test]
+fn safety_backups_made_before_the_names_were_utc_are_still_listed_in_order() {
+    use save_game_manager::safety::create_safety_backup;
+    let tmp = TempDir::new().unwrap();
+    let (cfg, _other, saves, _) = two_machines(&tmp, "Old Names");
+    write(&saves.join("slot.sav"), "1");
+    let game = cfg.games[0].clone();
+    let new = create_safety_backup(&cfg, &game, "new").unwrap().unwrap();
+    let folder = new.parent().unwrap().to_path_buf();
+    // Two backups from the time when stamps were local time, one long ago and one in 2999.
+    fs::copy(&new, folder.join("20200101-120000000_long-ago.zip")).unwrap();
+    fs::copy(&new, folder.join("29991231-120000000_far-future.zip")).unwrap();
+
+    let listed: Vec<String> = list_safety_backups(&cfg, &game)
+        .into_iter()
+        .map(|backup| backup.reason)
+        .collect();
+
+    assert_eq!(listed, ["far future", "new", "long ago"]);
+}
+
+// ---- Switching profiles safely ---------------------------------------------------------
+
+/// A game with the saves of a main profile that has unsaved progress, and a second profile.
+fn game_with_two_profiles(tmp: &TempDir) -> (AppConfig, PathBuf) {
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("a.sav"), "main a");
+    write(&saves.join("z.sav"), "main z");
+    cfg.games.push(game("Two Profiles", saves.clone()));
+    let id = GameId::new("steam:two_profiles");
+    sync(&mut cfg, "steam:two_profiles");
+    create_profile(&mut cfg, &id, "Alt", "", ProfileStart::CopyOfCurrent).unwrap();
+    (cfg, saves)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_switch_stops_when_the_outgoing_saves_could_not_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, saves) = game_with_two_profiles(&tmp);
+    let id = GameId::new("steam:two_profiles");
+    write(&saves.join("a.sav"), "main a, played since");
+    let alt = cfg.games[0].profiles[0].id.clone();
+    // The repository copy cannot be written: the progress cannot be saved before the switch.
+    let stored = cfg.local_repo_path.join("steam/two_profiles");
+    fs::set_permissions(stored.join("a.sav"), fs::Permissions::from_mode(0o444))
+        .unwrap();
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o555)).unwrap();
+    let enforced = fs::write(stored.join("probe"), "x").is_err();
+
+    let switched = switch_profile(
+        &mut cfg,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(stored.join("a.sav"), fs::Permissions::from_mode(0o644))
+        .unwrap();
+
+    if !enforced {
+        return; // running as root
+    }
+    assert!(switched.is_err(), "the switch went ahead: {switched:?}");
+    assert_eq!(cfg.games[0].active_profile, "");
+    assert_eq!(read(&saves.join("a.sav")), "main a, played since");
+}
+
+#[test]
+fn a_profile_switch_that_fails_halfway_puts_the_files_back() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, saves) = game_with_two_profiles(&tmp);
+    let id = GameId::new("steam:two_profiles");
+    let alt = cfg.games[0].profiles[0].id.clone();
+    // The other profile holds a changed file, then a split file whose parts are gone.
+    let alt_folder = cfg
+        .local_repo_path
+        .join("steam/two_profiles")
+        .join(PROFILES_DIR)
+        .join(&alt);
+    write(&alt_folder.join("a.sav"), "alt a");
+    write(
+        &alt_folder.join("z.sav.sgm_manifest.json"),
+        r#"{"original_file_name":"z.sav","total_size":3,"full_sha256":"00","chunk_size":3,"chunks":[{"part_file_name":"z.sav.sgm_part.000","index":0,"size":3,"sha256":"00"}]}"#,
+    );
+    fs::remove_file(alt_folder.join("z.sav")).unwrap();
+
+    let switched = switch_profile(
+        &mut cfg,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+
+    let message = format!("{:#}", switched.unwrap_err());
+    assert!(message.contains("put back as it was"), "{message}");
+    assert_eq!(read(&saves.join("a.sav")), "main a");
+    assert_eq!(read(&saves.join("z.sav")), "main z");
+    assert_eq!(cfg.games[0].active_profile, "");
+}
+
+#[test]
+fn restore_all_skips_a_running_game_and_says_so() {
+    use save_game_manager::portability::reinstate_full_structure;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Busy");
+    cfg.provider_libraries.clear();
+    write(&saves.join("slot.sav"), "old");
+    sync(&mut cfg, "steam:busy");
+    write(&saves.join("slot.sav"), "being played right now");
+    let running: BTreeSet<GameId> = [GameId::new("steam:busy")].into();
+
+    let outcome = reinstate_full_structure(
+        &mut cfg,
+        None,
+        &tmp.path().join("fallback"),
+        RunningGames::Known(&running),
+    )
+    .unwrap();
+
+    assert_eq!(outcome.games_reinstated, 0);
+    assert_eq!(
+        outcome.skipped,
+        vec![(GameId::new("steam:busy"), SkipReason::GameRunning)]
+    );
+    assert_eq!(read(&saves.join("slot.sav")), "being played right now");
+    assert!(list_safety_backups(&cfg, &cfg.games[0]).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_all_does_not_write_into_a_folder_that_is_only_a_guess() {
+    use save_game_manager::portability::reinstate_full_structure;
+    let tmp = TempDir::new().unwrap();
+    let (mut first, mut second, first_saves, _) = two_machines(&tmp, "Guessed");
+    first.provider_libraries.clear();
+    write(&first_saves.join("slot.sav"), "s");
+    sync(&mut first, "steam:guessed");
+    second.games.clear();
+    pull_cloud_catalog(&mut second).unwrap();
+    // Installed here, with some other program's folder in its Proton prefix: the launcher
+    // lists that as the game's save folder, but nothing says it is.
+    let steam = tmp.path().join("steam_second");
+    second.provider_libraries = fake_steam(&steam, &[("999", "Guessed", "Guessed")]);
+    let studio = steam
+        .join("steamapps/compatdata/999/pfx/drive_c/users/steamuser/AppData/Roaming/SomeStudio");
+    write(&studio.join("other.dat"), "somebody else's");
+    let fallback = tmp.path().join("fallback");
+
+    reinstate_full_structure(
+        &mut second,
+        None,
+        &fallback,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    assert_eq!(second.games[0].save_dir, fallback.join("steam/guessed"));
+    assert!(!studio.join("slot.sav").exists(), "restored into the guess");
+}
+
+#[test]
+fn a_failing_linked_copy_counts_as_a_failure_for_on_error() {
+    use save_game_manager::sync_engine::OnError;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    write(&gog.join("slot.sav"), "gog progress");
+    make_older(&gog.join("slot.sav"));
+    write(&steam.join("slot.sav"), "steam");
+    write(&tmp.path().join("solo/data/safety_backups"), "not a folder");
+    let other_saves = tmp.path().join("other_saves");
+    write(&other_saves.join("o.sav"), "o");
+    cfg.games.push(game("Other", other_saves));
+
+    let outcome = sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked"), GameId::new("steam:other")],
+        SyncOptions {
+            on_error: OnError::Abort,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        outcome
+            .skipped
+            .iter()
+            .any(|(id, reason)| id == "gog:linked" && reason.needs_attention()),
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(
+        outcome.uploaded.is_empty(),
+        "nothing was attempted after it"
+    );
+    assert!(outcome.not_attempted.contains(&GameId::new("steam:other")));
+}
+
+#[test]
+fn a_linked_copy_waiting_for_a_decision_neither_gives_nor_receives() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    write(&gog.join("slot.sav"), "gog progress");
+    make_older(&gog.join("slot.sav"));
+    write(&steam.join("slot.sav"), "steam");
+    cfg.games[1].sync_state.conflict = Some(save_game_manager::models::ConflictInfo {
+        detected_at: chrono::Utc::now(),
+        cloud_commit: "abc".into(),
+        cloud_machine: None,
+        cloud_time: None,
+    });
+
+    sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked")],
+        SyncOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(read(&gog.join("slot.sav")), "gog progress");
+}
+
+#[test]
+fn a_game_whose_restore_was_interrupted_waits_until_a_snapshot_is_restored() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "1");
+    cfg.games.push(game("Half Done", saves.clone()));
+    let id = GameId::new("steam:half_done");
+    sync(&mut cfg, "steam:half_done");
+    let first = first_snapshot(&cfg, "steam:half_done");
+    cfg.games[0].sync_state.interrupted_restore =
+        Some(save_game_manager::models::InterruptedRestore {
+            noticed_at: chrono::Utc::now(),
+            message: "The restore of Half Done was interrupted.".to_string(),
+        });
+    write(&saves.join("slot.sav"), "a mix of old and new");
+
+    let waiting =
+        sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default())
+            .unwrap();
+
+    assert!(matches!(
+        waiting.skipped.as_slice(),
+        [(_, SkipReason::RestoreInterrupted(_))]
+    ));
+    assert_eq!(health_of(&cfg), GameHealth::RestoreInterrupted);
+
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    assert!(cfg.games[0].sync_state.interrupted_restore.is_none());
+    assert_ne!(health_of(&cfg), GameHealth::RestoreInterrupted);
+}
+
+#[test]
+fn an_online_save_is_not_laid_over_a_game_that_is_running() {
+    use save_game_manager::models::Provider as P;
+    use save_game_manager::portability::{OnlineSaveImportRequest, import_online_save};
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("saves");
+    write(&saves.join("slot.sav"), "mine");
+    let download = tmp.path().join("download/slot.sav");
+    write(&download, "from the internet");
+    let running: BTreeSet<GameId> = [GameId::new("steam:imported")].into();
+    let request = OnlineSaveImportRequest {
+        source_path: download,
+        game_name: "Imported".into(),
+        provider: P::Steam,
+        target_save_dir: saves.clone(),
+        label: None,
+        backup_existing_before_import: false,
+    };
+
+    let result = import_online_save(
+        &mut cfg,
+        &request,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&running),
+    );
+
+    assert!(result.is_err());
+    assert_eq!(read(&saves.join("slot.sav")), "mine");
+}
+
+// ---- Putting saves in place: what a review found --------------------------------------------
+
+/// What every safety backup of the first game holds for files named `file_name`.
+fn zipped_copies(cfg: &AppConfig, file_name: &str) -> Vec<String> {
+    use std::io::Read;
+    let mut copies = Vec::new();
+    for backup in list_safety_backups(cfg, &cfg.games[0]) {
+        let mut archive =
+            zip::ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            if entry.name().unwrap().ends_with(file_name) {
+                let mut text = String::new();
+                entry.read_to_string(&mut text).unwrap();
+                copies.push(text);
+            }
+        }
+    }
+    copies
+}
+
+/// The content of `path` in the newest snapshot.
+fn newest_stored(cfg: &AppConfig, path: &str) -> String {
+    git_in(&cfg.local_repo_path, &["show", &format!("HEAD:{path}")]).1
+}
+
+#[test]
+fn an_import_that_overwrites_an_excluded_file_keeps_a_copy_of_it() {
+    use save_game_manager::overwrite::{
+        Leftovers, LiveOverwrite, OverwriteReason, RootContent,
+    };
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Excluded");
+    cfg.games[0].exclude_globs = vec!["settings.ini".into()];
+    write(&saves.join("slot.sav"), "1");
+    write(&saves.join("settings.ini"), "mine");
+    write(&saves.join("Logs/run.txt"), "mine");
+    let incoming = tmp.path().join("incoming");
+    write(&incoming.join("settings.ini"), "theirs");
+    write(&incoming.join("Logs/run.txt"), "theirs");
+    let game = cfg.games[0].clone();
+    let contents = [RootContent::from_loose_files(
+        &game.primary_root(),
+        &incoming,
+        Leftovers::Keep,
+    )
+    .unwrap()];
+
+    LiveOverwrite::of(&game)
+        .because(OverwriteReason::Import)
+        .while_running(RunningGames::CheckedByCaller)
+        .put_in_place(&cfg, &contents)
+        .unwrap();
+
+    assert_eq!(read(&saves.join("settings.ini")), "theirs");
+    assert_eq!(zipped_copies(&cfg, "settings.ini"), ["mine"]);
+    assert_eq!(zipped_copies(&cfg, "run.txt"), ["mine"]);
+}
+
+#[test]
+fn an_overwrite_of_a_folder_with_only_excluded_files_still_zips_them() {
+    use save_game_manager::overwrite::{
+        Leftovers, LiveOverwrite, OverwriteReason, RootContent,
+    };
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Only Excluded");
+    cfg.games[0].exclude_globs = vec!["settings.ini".into()];
+    write(&saves.join("settings.ini"), "mine");
+    let incoming = tmp.path().join("incoming");
+    write(&incoming.join("settings.ini"), "theirs");
+    let game = cfg.games[0].clone();
+    let contents = [RootContent::from_loose_files(
+        &game.primary_root(),
+        &incoming,
+        Leftovers::Keep,
+    )
+    .unwrap()];
+
+    LiveOverwrite::of(&game)
+        .because(OverwriteReason::Import)
+        .while_running(RunningGames::CheckedByCaller)
+        .put_in_place(&cfg, &contents)
+        .unwrap();
+
+    assert_eq!(zipped_copies(&cfg, "settings.ini"), ["mine"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_import_does_not_delete_an_excluded_file() {
+    use save_game_manager::overwrite::{
+        Leftovers, LiveOverwrite, OverwriteReason, RootContent,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Failing Import");
+    cfg.games[0].exclude_globs = vec!["a_settings.ini".into()];
+    write(&saves.join("slot.sav"), "1");
+    write(&saves.join("a_settings.ini"), "mine");
+    write(&saves.join("ro/x.sav"), "x");
+    let incoming = tmp.path().join("incoming");
+    write(&incoming.join("a_settings.ini"), "theirs");
+    write(&incoming.join("ro/x.sav"), "new");
+    fs::set_permissions(saves.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+    let enforced = fs::write(saves.join("ro/probe"), "x").is_err();
+    let game = cfg.games[0].clone();
+    let contents = [RootContent::from_loose_files(
+        &game.primary_root(),
+        &incoming,
+        Leftovers::Keep,
+    )
+    .unwrap()];
+
+    let result = LiveOverwrite::of(&game)
+        .because(OverwriteReason::Import)
+        .while_running(RunningGames::CheckedByCaller)
+        .put_in_place(&cfg, &contents);
+    fs::set_permissions(saves.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    if !enforced {
+        return; // running as root
+    }
+    assert!(result.is_err());
+    assert_eq!(read(&saves.join("a_settings.ini")), "mine");
+}
+
+#[test]
+fn recovery_waits_for_a_drive_that_is_unplugged() {
+    use save_game_manager::instance::JobLock;
+    use save_game_manager::overwrite::{
+        Leftovers, LiveOverwrite, OverwriteReason, RootContent, recover_interrupted,
+    };
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("mnt/usb/g/saves");
+    cfg.games.push(game("Usb Game", saves.clone()));
+    write(&saves.join("s1.sav"), "old1");
+    write(&saves.join("s2.sav"), "old2");
+    let incoming = tmp.path().join("incoming");
+    write(&incoming.join("s1.sav"), "new1");
+    write(&incoming.join("s2.sav"), "new2");
+    let game = cfg.games[0].clone();
+    let contents = [RootContent::from_loose_files(
+        &game.primary_root(),
+        &incoming,
+        Leftovers::Keep,
+    )
+    .unwrap()];
+    let mut overwrite = LiveOverwrite::of(&game)
+        .because(OverwriteReason::Restore)
+        .while_running(RunningGames::CheckedByCaller)
+        .prepare(&cfg)
+        .unwrap();
+    overwrite.replace_with(&cfg, &contents).unwrap();
+    std::mem::forget(overwrite); // SaveVault was killed before it could finish
+    fs::write(saves.join("s2.sav"), "old2").unwrap(); // the second file had not been written yet
+    fs::rename(tmp.path().join("mnt/usb"), tmp.path().join("away")).unwrap();
+    let lock = JobLock::try_acquire_at(&tmp.path().join("job.lock")).unwrap();
+
+    let while_away =
+        recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+
+    assert!(
+        !tmp.path().join("mnt/usb").exists(),
+        "no folder is made on the missing drive"
+    );
+    assert!(
+        while_away
+            .notices
+            .iter()
+            .all(|n| n.message.contains("drive")),
+        "{:?}",
+        while_away.notices
+    );
+    fs::rename(tmp.path().join("away"), tmp.path().join("mnt/usb")).unwrap();
+    recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+    assert_eq!(read(&saves.join("s1.sav")), "old1");
+    assert_eq!(read(&saves.join("s2.sav")), "old2");
+}
+
+#[test]
+fn a_profile_switch_whose_config_was_never_saved_does_not_mix_profiles() {
+    use save_game_manager::instance::JobLock;
+    use save_game_manager::overwrite::recover_interrupted;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Mixed");
+    let id = GameId::new("steam:mixed");
+    let nobody = BTreeSet::new();
+    write(&saves.join("s.sav"), "main");
+    sync(&mut cfg, "steam:mixed");
+    let alt = create_profile(&mut cfg, &id, "Alt", "", ProfileStart::Empty).unwrap();
+    switch_profile(
+        &mut cfg,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&nobody),
+    )
+    .unwrap();
+    write(&saves.join("s.sav"), "alt");
+    switch_profile(
+        &mut cfg,
+        &id,
+        "",
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&nobody),
+    )
+    .unwrap();
+    assert_eq!(read(&saves.join("s.sav")), "main");
+    // Switch once more, but the process stops before its config is saved.
+    let mut never_saved = cfg.clone();
+    switch_profile(
+        &mut never_saved,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&nobody),
+    )
+    .unwrap();
+    drop(never_saved);
+    let lock = JobLock::try_acquire_at(&tmp.path().join("job.lock")).unwrap();
+
+    recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+    sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default()).unwrap();
+
+    assert_eq!(read(&saves.join("s.sav")), "main");
+    assert_eq!(newest_stored(&cfg, "steam/mixed/s.sav"), "main");
+}
+
+/// A switch whose settings were never saved, after which the player went on playing.
+fn switched_without_saving_then_played_on(
+    tmp: &TempDir,
+) -> (AppConfig, PathBuf, GameId, String) {
+    let (mut cfg, _other, saves, _) = two_machines(tmp, "Played On");
+    let id = GameId::new("steam:played_on");
+    let nobody = BTreeSet::new();
+    write(&saves.join("s.sav"), "main");
+    sync(&mut cfg, "steam:played_on");
+    let alt = create_profile(&mut cfg, &id, "Alt", "", ProfileStart::Empty).unwrap();
+    let mut never_saved = cfg.clone();
+    switch_profile(
+        &mut never_saved,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&nobody),
+    )
+    .unwrap();
+    drop(never_saved);
+    write(&saves.join("s.sav"), "alt, played on");
+    (cfg, saves, id, alt)
+}
+
+#[test]
+fn playing_on_after_an_unsaved_profile_switch_completes_the_switch() {
+    use save_game_manager::overwrite::{RecoveryOutcome, recover_interrupted};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, saves, id, alt) = switched_without_saving_then_played_on(&tmp);
+    let lock = job_lock(&tmp);
+
+    let report =
+        recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+    report.discard_settled_notes();
+    sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default()).unwrap();
+
+    assert_eq!(report.notices.len(), 1, "{:?}", report.notices);
+    assert_eq!(report.notices[0].outcome, RecoveryOutcome::SwitchCompleted);
+    assert!(
+        report.notices[0].message.contains("Alt"),
+        "{:?}",
+        report.notices
+    );
+    assert!(report.config_changed);
+    assert_eq!(cfg.games[0].active_profile, alt);
+    assert_eq!(read(&saves.join("s.sav")), "alt, played on");
+    assert_eq!(newest_stored(&cfg, "steam/played_on/s.sav"), "main");
+    let in_alt = format!("steam/played_on/@sgm_profiles/{alt}/s.sav");
+    assert_eq!(newest_stored(&cfg, &in_alt), "alt, played on");
+}
+
+#[test]
+fn an_unsaved_profile_switch_to_a_deleted_profile_uploads_nothing() {
+    use save_game_manager::overwrite::{RecoveryOutcome, recover_interrupted};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, saves, id, alt) = switched_without_saving_then_played_on(&tmp);
+    cfg.games[0].profiles.retain(|profile| profile.id != alt);
+    let lock = job_lock(&tmp);
+
+    let report =
+        recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+    let synced =
+        sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default())
+            .unwrap();
+
+    assert_eq!(report.notices[0].outcome, RecoveryOutcome::NeedsAttention);
+    assert!(cfg.games[0].sync_state.interrupted_restore.is_some());
+    assert!(synced.uploaded.is_empty(), "{:?}", synced.uploaded);
+    assert_eq!(read(&saves.join("s.sav")), "alt, played on");
+    assert_eq!(newest_stored(&cfg, "steam/played_on/s.sav"), "main");
+}
+
+#[test]
+fn a_half_restored_game_is_not_uploaded_by_a_profile_switch() {
+    use save_game_manager::models::InterruptedRestore;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Half");
+    let id = GameId::new("steam:half");
+    write(&saves.join("s.sav"), "good");
+    sync(&mut cfg, "steam:half");
+    let alt = create_profile(&mut cfg, &id, "Alt", "", ProfileStart::Empty).unwrap();
+    write(&saves.join("s.sav"), "half");
+    cfg.games[0].sync_state.interrupted_restore = Some(InterruptedRestore {
+        noticed_at: chrono::Utc::now(),
+        message: "The restore of Half was interrupted.".into(),
+    });
+
+    let switched = switch_profile(
+        &mut cfg,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+
+    assert!(format!("{:#}", switched.unwrap_err()).contains("was interrupted"));
+    assert_eq!(newest_stored(&cfg, "steam/half/s.sav"), "good");
+    assert_eq!(cfg.games[0].active_profile, "");
+}
+
+// ---- An overwrite that never finished: waiting, blocking, settling ----------------------------
+
+/// Puts `files` over the first game's save folder and then stops, as a killed SaveVault would:
+/// the note stays behind.
+fn leave_an_overwrite_unfinished(cfg: &AppConfig, files: &[(&str, &str)]) {
+    use save_game_manager::overwrite::{
+        Leftovers, LiveOverwrite, OverwriteReason, RootContent, StoredFile,
+        StoredSource,
+    };
+    let game = cfg.games[0].clone();
+    let contents = [RootContent {
+        root: game.primary_root(),
+        files: files
+            .iter()
+            .map(|(name, text)| StoredFile {
+                rel: PathBuf::from(name),
+                source: StoredSource::Bytes(text.as_bytes().to_vec()),
+            })
+            .collect(),
+        leftovers: Leftovers::Keep,
+    }];
+    let mut overwrite = LiveOverwrite::of(&game)
+        .because(OverwriteReason::Restore)
+        .while_running(RunningGames::CheckedByCaller)
+        .prepare(cfg)
+        .unwrap();
+    overwrite.replace_with(cfg, &contents).unwrap();
+    std::mem::forget(overwrite);
+}
+
+fn job_lock(tmp: &TempDir) -> save_game_manager::instance::JobLock {
+    save_game_manager::instance::JobLock::try_acquire_at(&tmp.path().join("job.lock"))
+        .unwrap()
+}
+
+#[test]
+fn recovery_waits_while_the_game_is_open_and_says_so_once() {
+    use save_game_manager::overwrite::{RecoveryOutcome, recover_interrupted};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Open Game");
+    write(&saves.join("slot.sav"), "mine");
+    leave_an_overwrite_unfinished(&cfg, &[("slot.sav", "half restored")]);
+    let running: BTreeSet<GameId> = [GameId::new("steam:open_game")].into();
+    let lock = job_lock(&tmp);
+
+    let first = recover_interrupted(&mut cfg, &lock, RunningGames::Known(&running));
+    let second = recover_interrupted(&mut cfg, &lock, RunningGames::Known(&running));
+    let after_closing =
+        recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+
+    assert_eq!(first.notices.len(), 1, "{first:?}");
+    assert_eq!(first.notices[0].outcome, RecoveryOutcome::Waiting);
+    assert!(first.notices[0].message.contains("running"));
+    assert!(second.notices.is_empty(), "said again: {second:?}");
+    assert_eq!(after_closing.notices[0].outcome, RecoveryOutcome::PutBack);
+    after_closing.discard_settled_notes();
+    assert_eq!(read(&saves.join("slot.sav")), "mine");
+    assert_eq!(
+        save_game_manager::overwrite::pending_journals(&cfg).len(),
+        0
+    );
+}
+
+#[test]
+fn a_drive_that_is_away_is_waited_for_and_said_once_while_sync_leaves_the_game_alone() {
+    use save_game_manager::overwrite::recover_interrupted;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = machine(tmp.path(), "solo", None);
+    let saves = tmp.path().join("mnt/usb/g/saves");
+    cfg.games.push(game("Away Game", saves.clone()));
+    write(&saves.join("s.sav"), "mine");
+    leave_an_overwrite_unfinished(&cfg, &[("s.sav", "half restored")]);
+    fs::rename(tmp.path().join("mnt/usb"), tmp.path().join("away")).unwrap();
+    let lock = job_lock(&tmp);
+
+    let first = recover_interrupted(&mut cfg, &lock, RunningGames::CheckedByCaller);
+    let second = recover_interrupted(&mut cfg, &lock, RunningGames::CheckedByCaller);
+    let synced = sync_games(
+        &mut cfg,
+        &[GameId::new("steam:away_game")],
+        SyncOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(first.notices.len(), 1);
+    assert!(second.notices.is_empty(), "said again: {second:?}");
+    assert!(
+        matches!(
+            synced.skipped.as_slice(),
+            [(_, SkipReason::RestoreInterrupted(_))]
+                | [(_, SkipReason::LocationUnavailable)]
+        ),
+        "{:?}",
+        synced.skipped
+    );
+    assert!(first.config_changed, "the status says what it waits for");
+}
+
+#[test]
+fn while_a_restore_is_unsettled_nothing_else_is_put_on_the_game_and_its_zip_is_kept() {
+    use save_game_manager::overwrite::{
+        Leftovers, LiveOverwrite, OverwriteError, OverwriteReason, OverwriteRefused,
+        RootContent, recover_interrupted,
+    };
+    use save_game_manager::safety::create_safety_backup;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Unsettled");
+    cfg.safety_backup_keep = 1;
+    write(&saves.join("slot.sav"), "v1");
+    sync(&mut cfg, "steam:unsettled");
+    let first = first_snapshot(&cfg, "steam:unsettled");
+    write(&saves.join("slot.sav"), "v2, played since");
+    leave_an_overwrite_unfinished(&cfg, &[("slot.sav", "half restored")]);
+    let pending_zip = list_safety_backups(&cfg, &cfg.games[0])[0].path.clone();
+    let id = GameId::new("steam:unsettled");
+    let running: BTreeSet<GameId> = [id.clone()].into();
+    let lock = job_lock(&tmp);
+    recover_interrupted(&mut cfg, &lock, RunningGames::Known(&running));
+    let game = cfg.games[0].clone();
+
+    let synced =
+        sync_games(&mut cfg, std::slice::from_ref(&id), SyncOptions::default())
+            .unwrap();
+    let import = LiveOverwrite::of(&game)
+        .because(OverwriteReason::Import)
+        .while_running(RunningGames::CheckedByCaller)
+        .put_in_place(
+            &cfg,
+            &[RootContent::empty(&game.primary_root(), Leftovers::Keep)],
+        );
+    for _ in 0..3 {
+        create_safety_backup(&cfg, &game, "more").unwrap();
+    }
+
+    assert!(matches!(
+        synced.skipped.as_slice(),
+        [(_, SkipReason::RestoreInterrupted(_))]
+    ));
+    assert!(matches!(
+        import,
+        Err(OverwriteError::Refused(
+            OverwriteRefused::RestoreInterrupted { .. }
+        ))
+    ));
+    assert!(
+        pending_zip.is_file(),
+        "a zip a note points to is not pruned"
+    );
+    // The player's own choice of a snapshot settles it.
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+    assert_eq!(read(&saves.join("slot.sav")), "v1");
+    assert!(save_game_manager::overwrite::pending_journals(&cfg).is_empty());
+}
+
+#[test]
+fn the_note_outlives_recovery_until_the_settings_that_carry_the_mark_are_saved() {
+    use save_game_manager::overwrite::recover_interrupted;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "No Zip");
+    cfg.safety_backups = false;
+    write(&saves.join("slot.sav"), "mine");
+    leave_an_overwrite_unfinished(&cfg, &[("slot.sav", "half restored")]);
+    let lock = job_lock(&tmp);
+
+    let report = recover_interrupted(&mut cfg, &lock, RunningGames::CheckedByCaller);
+
+    assert!(report.config_changed);
+    assert!(cfg.games[0].sync_state.interrupted_restore.is_some());
+    assert_eq!(
+        save_game_manager::overwrite::pending_journals(&cfg).len(),
+        1,
+        "still there: the settings are not saved yet"
+    );
+    report.discard_settled_notes();
+    assert!(save_game_manager::overwrite::pending_journals(&cfg).is_empty());
+}
+
+#[test]
+fn a_sync_that_merely_keeps_local_saves_does_not_lift_the_mark_but_an_explicit_choice_does()
+ {
+    use save_game_manager::models::InterruptedRestore;
+    use save_game_manager::sync_engine::{ConflictOverride, InterruptedRestorePolicy};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Marked");
+    let id = GameId::new("steam:marked");
+    write(&saves.join("s.sav"), "good");
+    sync(&mut cfg, "steam:marked");
+    write(&saves.join("s.sav"), "half");
+    cfg.games[0].sync_state.interrupted_restore = Some(InterruptedRestore {
+        noticed_at: chrono::Utc::now(),
+        message: "The restore of Marked was interrupted.".into(),
+    });
+    let keep_local = SyncOptions {
+        on_conflict: ConflictOverride::KeepLocal,
+        ..Default::default()
+    };
+
+    let kept = sync_games(&mut cfg, std::slice::from_ref(&id), keep_local).unwrap();
+    assert!(matches!(
+        kept.skipped.as_slice(),
+        [(_, SkipReason::RestoreInterrupted(_))]
+    ));
+    assert_eq!(newest_stored(&cfg, "steam/marked/s.sav"), "good");
+    assert!(cfg.games[0].sync_state.interrupted_restore.is_some());
+
+    let chosen = SyncOptions {
+        on_conflict: ConflictOverride::KeepLocal,
+        interrupted_restore: InterruptedRestorePolicy::TakeFilesAsTheyAre,
+        ..Default::default()
+    };
+    sync_games(&mut cfg, std::slice::from_ref(&id), chosen).unwrap();
+    assert_eq!(newest_stored(&cfg, "steam/marked/s.sav"), "half");
+    assert!(cfg.games[0].sync_state.interrupted_restore.is_none());
+}
+
+#[test]
+fn a_half_restored_game_cannot_start_a_trial_or_be_copied_into_a_profile() {
+    use save_game_manager::models::InterruptedRestore;
+    use save_game_manager::trial::{TrialOptions, start_trial};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Half Trial");
+    let id = GameId::new("steam:half_trial");
+    write(&saves.join("s.sav"), "good");
+    sync(&mut cfg, "steam:half_trial");
+    let first = first_snapshot(&cfg, "steam:half_trial");
+    write(&saves.join("s.sav"), "half");
+    cfg.games[0].sync_state.interrupted_restore = Some(InterruptedRestore {
+        noticed_at: chrono::Utc::now(),
+        message: "The restore of Half Trial was interrupted.".into(),
+    });
+
+    let trial = start_trial(
+        &mut cfg,
+        &id,
+        &first,
+        TrialOptions {
+            revert: save_game_manager::models::TrialRevert::Manual,
+            track_changes: false,
+            source_label: "v1".into(),
+        },
+    );
+    let copy = create_profile(&mut cfg, &id, "Copy", "", ProfileStart::CopyOfCurrent);
+
+    assert!(format!("{:#}", trial.unwrap_err()).contains("was interrupted"));
+    assert!(format!("{:#}", copy.unwrap_err()).contains("was interrupted"));
+    assert_eq!(newest_stored(&cfg, "steam/half_trial/s.sav"), "good");
+    assert_eq!(read(&saves.join("s.sav")), "half");
+}
+
+#[test]
+fn a_profile_switch_that_was_saved_is_left_alone_by_the_next_job() {
+    use save_game_manager::overwrite::recover_interrupted;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Saved Switch");
+    let id = GameId::new("steam:saved_switch");
+    write(&saves.join("s.sav"), "main");
+    sync(&mut cfg, "steam:saved_switch");
+    let alt = create_profile(&mut cfg, &id, "Alt", "", ProfileStart::Empty).unwrap();
+    switch_profile(
+        &mut cfg,
+        &id,
+        &alt,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+    assert_eq!(cfg.games[0].active_profile, alt);
+    assert!(!saves.join("s.sav").exists());
+
+    let lock = job_lock(&tmp);
+    let report = recover_interrupted(&mut cfg, &lock, RunningGames::CheckedByCaller);
+    report.discard_settled_notes();
+
+    assert!(report.notices.is_empty(), "{report:?}");
+    assert!(!saves.join("s.sav").exists(), "the switch stays");
+    assert!(save_game_manager::overwrite::pending_journals(&cfg).is_empty());
+}
+
+#[test]
+fn a_linked_copy_that_takes_no_part_in_a_restore_is_not_said_to_have_been_rolled_back()
+{
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, steam, gog) = linked_stores(&tmp);
+    write(&steam.join("slot.sav"), "v1");
+    write(&gog.join("slot.sav"), "v1");
+    cfg.games[1].primary_root_enabled = false;
+    sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked")],
+        SyncOptions::default(),
+    )
+    .unwrap();
+    let first = first_snapshot(&cfg, "steam:linked");
+    write(&steam.join("slot.sav"), "v2");
+    write(&gog.join("slot.sav"), "gog's own");
+    sync_games(
+        &mut cfg,
+        &[GameId::new("steam:linked")],
+        SyncOptions::default(),
+    )
+    .unwrap();
+
+    rollback_game_to_commit(
+        &mut cfg,
+        &GameId::new("steam:linked"),
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
+
+    assert_eq!(read(&steam.join("slot.sav")), "v1");
+    assert_eq!(read(&gog.join("slot.sav")), "gog's own");
+    let status = cfg.games[1].last_sync_status.clone().unwrap_or_default();
+    assert!(!status.contains("Rolled back"), "{status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rollback_that_could_not_be_recorded_keeps_the_status_that_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _other, saves, _) = two_machines(&tmp, "Unrecorded");
+    let id = GameId::new("steam:unrecorded");
+    write(&saves.join("slot.sav"), "v1");
+    sync(&mut cfg, "steam:unrecorded");
+    let first = first_snapshot(&cfg, "steam:unrecorded");
+    write(&saves.join("slot.sav"), "v2");
+    sync(&mut cfg, "steam:unrecorded");
+    // The repository's working copy cannot be written, so the restored state cannot be saved.
+    let stored = cfg.local_repo_path.join("steam/unrecorded");
+    fs::set_permissions(stored.join("slot.sav"), fs::Permissions::from_mode(0o444))
+        .unwrap();
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o555)).unwrap();
+    let enforced = fs::write(stored.join("probe"), "x").is_err();
+
+    let rolled = rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &first,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(stored.join("slot.sav"), fs::Permissions::from_mode(0o644))
+        .unwrap();
+
+    if !enforced {
+        return; // running as root
+    }
+    assert!(
+        rolled.is_ok(),
+        "the files themselves were restored: {rolled:?}"
+    );
+    assert_eq!(read(&saves.join("slot.sav")), "v1");
+    let status = cfg.games[0].last_sync_status.clone().unwrap_or_default();
+    assert!(status.starts_with("Failed"), "{status}");
+}
+
+// ---- Stopping a pass on request (Ctrl-C) -----------------------------------------------
+
+#[test]
+fn a_stop_request_ends_the_pass_between_games_and_keeps_what_was_done() {
+    use std::cell::Cell;
+    let tmp = TempDir::new().unwrap();
+    let remote = bare_remote(tmp.path());
+    let mut cfg = machine(tmp.path(), "solo", Some(&remote));
+    let ids = ["steam:first", "steam:second", "steam:third"].map(GameId::new);
+    for (name, id) in ["First", "Second", "Third"].iter().zip(&ids) {
+        let saves = tmp
+            .path()
+            .join(format!("saves_{}", id.as_str().replace(':', "_")));
+        write(&saves.join("slot.sav"), name);
+        cfg.games.push(game(name, saves));
+    }
+    // Asked before every game: the second question is Ctrl-C.
+    let asked = Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() >= 2
+    };
+
+    let outcome = sync_games(
+        &mut cfg,
+        &ids,
+        SyncOptions {
+            remote: RemoteMode::PushAndPull,
+            stop_requested: Some(&stop),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(outcome.interrupted);
+    assert_eq!(outcome.uploaded, [ids[0].clone()]);
+    assert_eq!(outcome.not_attempted, [ids[1].clone(), ids[2].clone()]);
+    let stored = git_in(
+        &cfg.local_repo_path,
+        &["ls-tree", "-r", "--name-only", "HEAD"],
+    )
+    .1;
+    assert!(
+        stored.contains("steam/first/slot.sav"),
+        "what was done is committed"
+    );
+    assert!(!stored.contains("steam/second"), "{stored}");
+    assert!(!stored.contains("steam/third"), "{stored}");
+    assert!(cfg.games[0].sync_state.live_fingerprint.is_some());
+    assert!(cfg.games[1].sync_state.live_fingerprint.is_none());
+    assert!(
+        !outcome.pushed_to_remote,
+        "an interrupted pass uploads nothing"
+    );
+    let uploaded = git_in(&remote, &["rev-parse", "--verify", "-q", "HEAD"]).0;
+    assert!(!uploaded, "nothing reached the cloud");
 }

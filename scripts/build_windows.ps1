@@ -45,7 +45,7 @@ if (-not $Output) {
 
 if (-not $SkipCargoBuild) {
     Write-Host "==> Building release binary (cargo build --release)..."
-    cargo build --release --bin save_game_manager --manifest-path $CargoToml
+    cargo build --release --locked --bin save_game_manager --manifest-path $CargoToml
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 }
 

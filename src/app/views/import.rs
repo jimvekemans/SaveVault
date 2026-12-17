@@ -1,6 +1,6 @@
 //! Import & Restore workspace for system recovery, Ludusavi backups, shared vaults, and online saves.
 
-use crate::app::{ImportWorkflow, SaveVaultApp};
+use crate::app::{ImportWorkflow, RestoreAllRequest, SaveVaultApp};
 use crate::models::{GameId, Provider};
 use crate::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, RepoInspection,
@@ -216,7 +216,10 @@ impl SaveVaultApp {
                 .then(|| self.import_state.reinstate_source.clone());
             let fallback =
                 PathBuf::from(self.import_state.reinstate_fallback_dir.trim());
-            self.start_reinstate(src, fallback);
+            self.restore_all_dialog = Some(RestoreAllRequest {
+                source: src,
+                fallback_dir: fallback,
+            });
         }
     }
 

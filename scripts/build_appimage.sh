@@ -89,7 +89,7 @@ RELEASE_BIN="${PROJECT_DIR}/target/release/save_game_manager"
 if [[ "${SKIP_CARGO_BUILD}" -eq 0 ]]; then
     echo "==> Building release binary via cargo build --release..."
     RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--disable-new-dtags,-rpath,${BUNDLE_RPATH}" \
-        cargo build --release --manifest-path "${PROJECT_DIR}/Cargo.toml"
+        cargo build --release --locked --manifest-path "${PROJECT_DIR}/Cargo.toml"
 fi
 
 if [[ ! -x "${RELEASE_BIN}" ]]; then
@@ -309,27 +309,64 @@ exec "${HERE}/usr/bin/save_game_manager" "$@"
 EOF
 chmod 755 "${APPDIR}/AppRun"
 
+# appimagetool is downloaded and run, so it is pinned to a fixed release and checked against
+# the SHA-256 GitHub publishes for that release asset (api.github.com/repos/AppImage/appimagetool/
+# releases, field "digest"); the moving "continuous" build is not used. Release 1.9.0 and older
+# publish no digest. Bump the tag and the digests together.
+APPIMAGETOOL_TAG="1.9.1"
+declare -A APPIMAGETOOL_SHA256=(
+    [x86_64]="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    [aarch64]="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+)
+
+file_sha256() {
+    sha256sum -- "$1" | cut -d' ' -f1
+}
+
+download_appimagetool() {
+    local url="$1" target="$2"
+    echo "==> Downloading appimagetool ${APPIMAGETOOL_TAG} from ${url}..." >&2
+    mkdir -p "${WORK_DIR}"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "${url}" -o "${target}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "${target}" "${url}"
+    else
+        echo "Error: neither appimagetool nor curl/wget is installed." >&2
+        return 1
+    fi
+}
+
 resolve_appimagetool() {
     if command -v appimagetool >/dev/null 2>&1; then
         command -v appimagetool
         return 0
     fi
 
-    local cached="${WORK_DIR}/appimagetool-${ARCH}.AppImage"
-    if [[ ! -x "${cached}" ]]; then
-        local url="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
-        echo "==> Downloading appimagetool from ${url}..." >&2
-        mkdir -p "${WORK_DIR}"
-        if command -v curl >/dev/null 2>&1; then
-            curl -fsSL "${url}" -o "${cached}"
-        elif command -v wget >/dev/null 2>&1; then
-            wget -qO "${cached}" "${url}"
-        else
-            echo "Error: neither appimagetool nor curl/wget is installed." >&2
-            return 1
-        fi
-        chmod 755 "${cached}"
+    local expected="${APPIMAGETOOL_SHA256[${ARCH}]:-}"
+    if [[ -z "${expected}" ]]; then
+        echo "Error: no pinned appimagetool for ${ARCH}; install appimagetool and put it on PATH." >&2
+        return 1
     fi
+    local cached="${WORK_DIR}/appimagetool-${APPIMAGETOOL_TAG}-${ARCH}.AppImage"
+    if [[ -f "${cached}" && "$(file_sha256 "${cached}")" == "${expected}" ]]; then
+        printf '%s\n' "${cached}"
+        return 0
+    fi
+
+    # Checked before the file is made executable, and never kept when it does not match.
+    local partial="${cached}.part"
+    download_appimagetool \
+        "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_TAG}/appimagetool-${ARCH}.AppImage" \
+        "${partial}"
+    if [[ "$(file_sha256 "${partial}")" != "${expected}" ]]; then
+        rm -f -- "${partial}"
+        echo "Error: the downloaded appimagetool ${APPIMAGETOOL_TAG} does not match its pinned" \
+            "SHA-256 ${expected}; it was not used." >&2
+        return 1
+    fi
+    chmod 755 "${partial}"
+    mv -f -- "${partial}" "${cached}"
     printf '%s\n' "${cached}"
 }
 

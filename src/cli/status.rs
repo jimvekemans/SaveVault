@@ -45,6 +45,13 @@ fn health_inputs<'a>(
     }
 }
 
+fn unreadable_as_json(live: &LiveState) -> Vec<serde_json::Value> {
+    live.unreadable
+        .iter()
+        .map(|place| serde_json::json!({ "path": place.path, "reason": place.reason }))
+        .collect()
+}
+
 fn status_as_json(
     config: &AppConfig,
     config_path: &Path,
@@ -89,6 +96,7 @@ fn status_as_json(
                 "running": running.contains(&g.id),
                 "state": game_health(g, health_inputs(config, g, running, live.as_ref())).label(),
                 "files": live.as_ref().map(|l| l.files).unwrap_or(0),
+                "unreadable": live.as_ref().map(unreadable_as_json).unwrap_or_default(),
                 "save_dir": g.save_dir,
                 "active_profile": g.active_profile,
                 "conflict": g.sync_state.conflict.is_some(),
@@ -119,15 +127,15 @@ fn status_as_json(
 }
 
 fn print_settings(ctx: &AppContext, config: &AppConfig, config_path: &Path) {
-    println!(
+    outln!(
         "SaveVault {} on {}",
         env!("CARGO_PKG_VERSION"),
         Platform::current().display_name()
     );
-    println!("This PC: {}", config.machine_name);
-    println!("Git: {}", git_program().describe());
-    println!("Config: {}", config_path.display());
-    println!("Local repository: {}", config.local_repo_path.display());
+    outln!("This PC: {}", config.machine_name);
+    outln!("Git: {}", git_program().describe());
+    outln!("Config: {}", config_path.display());
+    outln!("Local repository: {}", config.local_repo_path.display());
     let cloud = match (config.custom_remote(), config.auth.has_remote_credentials()) {
         (Some(url), _) => format!("custom remote {}", redact_url_credentials(url)),
         (None, true) => format!(
@@ -138,14 +146,16 @@ fn print_settings(ctx: &AppContext, config: &AppConfig, config_path: &Path) {
         (None, false) => "not connected (snapshots stay on this PC)".to_string(),
     };
     let automatic = if config.sync_enabled { "on" } else { "off" };
-    println!("Cloud: {cloud} | automatic sync: {automatic}");
-    println!("Schedule: {}", config.global_sync_rate.display_label());
-    println!(
+    outln!("Cloud: {cloud} | automatic sync: {automatic}");
+    outln!("Schedule: {}", config.global_sync_rate.display_label());
+    outln!(
         "Snapshot when a game closes: {} | safety backups: {} (keep {})",
-        config.backup_on_game_exit, config.safety_backups, config.safety_backup_keep
+        config.backup_on_game_exit,
+        config.safety_backups,
+        config.safety_backup_keep
     );
     match load_db(ctx) {
-        Some(db) => println!(
+        Some(db) => outln!(
             "Save location database: {} games{}",
             db.len(),
             db.meta
@@ -154,7 +164,7 @@ fn print_settings(ctx: &AppContext, config: &AppConfig, config_path: &Path) {
                 .unwrap_or_default()
         ),
         None => {
-            println!("Save location database: not downloaded yet (run --update-db)")
+            outln!("Save location database: not downloaded yet (run --update-db)")
         }
     }
     if !config.steam_account_labels.is_empty() {
@@ -163,12 +173,12 @@ fn print_settings(ctx: &AppContext, config: &AppConfig, config_path: &Path) {
             .iter()
             .map(|(id, label)| format!("{id}={label}"))
             .collect();
-        println!("Steam account labels: {}", labels.join(", "));
+        outln!("Steam account labels: {}", labels.join(", "));
     }
 }
 
 fn print_launchers(config: &AppConfig) {
-    println!("\nLaunchers:");
+    outln!("\nLaunchers:");
     for library in &config.provider_libraries {
         let found = library.library_paths.iter().filter(|p| p.exists()).count();
         let tracked = config
@@ -181,7 +191,7 @@ fn print_launchers(config: &AppConfig) {
         } else {
             String::new()
         };
-        println!(
+        outln!(
             "  {:<24} {} ({found}/{} folders found{paused})",
             library.provider.display_name(),
             if library.enabled { "on " } else { "off" },
@@ -192,7 +202,7 @@ fn print_launchers(config: &AppConfig) {
 
 fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
     let discovered_accounts = gather_steam_accounts(&config.provider_libraries);
-    println!("\nGames ({}):", config.games.len());
+    outln!("\nGames ({}):", config.games.len());
     for g in &config.games {
         let live = (!g.is_placeholder()).then(|| live_state(config, g));
         let health = game_health(g, health_inputs(config, g, running, live.as_ref()));
@@ -201,7 +211,7 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
         } else {
             format!(" | profile: {}", g.profile_name(&g.active_profile))
         };
-        println!(
+        outln!(
             "  [{:<10}] {:<44} {:<20} {} file(s){profile}",
             g.provider.display_name(),
             g.name,
@@ -213,9 +223,16 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
         } else {
             g.save_dir.display().to_string()
         };
-        println!("      saves: {saves}");
+        outln!("      saves: {saves}");
+        for place in live.iter().flat_map(|l| &l.unreadable) {
+            outln!(
+                "      could not be read: {} ({}); its last saved copy was kept",
+                place.path.display(),
+                place.reason
+            );
+        }
         if let Some(d) = &g.detection {
-            println!(
+            outln!(
                 "      found by: {} ({}%) - {}",
                 d.source.display_name(),
                 d.confidence,
@@ -237,7 +254,7 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
                     )
                 })
                 .collect();
-            println!("      steam accounts: {}", formatted.join(", "));
+            outln!("      steam accounts: {}", formatted.join(", "));
         }
         if g.version_tracking != VersionTracking::Off {
             let roots = provider_roots_for(config, g.provider);
@@ -246,15 +263,15 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
                 .or_else(|| g.version_state.installed.clone());
             match detected {
                 Some(v) => {
-                    println!("      version: {} ({})", v.name, v.source.display_name())
+                    outln!("      version: {} ({})", v.name, v.source.display_name())
                 }
-                None => println!(
+                None => outln!(
                     "      version: not reported ({})",
                     g.version_tracking.display_name()
                 ),
             }
         }
-        println!(
+        outln!(
             "      repository folder: {}",
             repo_subpath_for_game(g, config.repo_layout()).display()
         );
@@ -264,22 +281,22 @@ fn print_games(config: &AppConfig, running: &BTreeSet<GameId>) {
 fn print_store_warnings(config: &AppConfig) {
     let shared = shared_save_folders(config);
     if !shared.is_empty() {
-        println!(
+        outln!(
             "\nWARNING: these folders are tracked as a whole by more than one game;"
         );
-        println!(
+        outln!(
             "restoring one of the games would roll the others back too. Limit each game to its own files:"
         );
         for s in &shared {
-            println!("  - {}: {}", s.folder.display(), s.games.join(", "));
+            outln!("  - {}: {}", s.folder.display(), s.games.join(", "));
         }
     }
     let multi = find_multi_provider_groups(&config.games);
     if !multi.is_empty() {
-        println!("\nOwned on several stores:");
+        outln!("\nOwned on several stores:");
         for (slug, providers) in multi {
             let names: Vec<&str> = providers.iter().map(|p| p.display_name()).collect();
-            println!("  - {}: {}", slug, names.join(", "));
+            outln!("  - {}: {}", slug, names.join(", "));
         }
     }
 }

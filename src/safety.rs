@@ -6,13 +6,18 @@
 //! used for imports, which never write outside their destination.
 
 use crate::chunker::normalize_rel_path;
+use crate::live_files::gather_live_files;
 use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
-use crate::sync_engine::collect_root_files;
+use crate::overwrite::{
+    Leftovers, LiveOverwrite, OverwriteReason, RootContent, RunningGames,
+};
+use crate::sync_engine::root_filter_from;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -32,6 +37,10 @@ pub enum SafetyError {
         "Archive exceeds total extracted byte limit ({limit} bytes) at entry '{entry}'"
     )]
     TotalSizeExceeded { entry: String, limit: u64 },
+    #[error(
+        "{path} cannot be read ({reason}), so it cannot be copied into a safety backup. Check its permissions"
+    )]
+    Unreadable { path: PathBuf, reason: String },
 }
 
 /// Bounds enforced when extracting untrusted `.zip` or `.tar*` archives.
@@ -48,6 +57,54 @@ impl Default for ArchiveLimits {
             max_entries: 20_000,
             max_file_bytes: 512 * 1024 * 1024,
             max_total_bytes: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl ArchiveLimits {
+    /// No bound at all: for archives SaveVault wrote itself.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_entries: usize::MAX,
+            max_file_bytes: u64::MAX,
+            max_total_bytes: u64::MAX,
+        }
+    }
+}
+
+/// How far an archive is believed about its own size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveTrust {
+    /// A zip SaveVault wrote into its own folders: a game with many files or one huge file
+    /// must still be restorable, so no limit applies.
+    OwnBackup,
+    /// Anything that came from elsewhere: bounded by [`ArchiveLimits::default`].
+    Untrusted,
+}
+
+impl ArchiveTrust {
+    /// Decided by where the file lies (SaveVault's safety backup and trial folders), never by
+    /// what the archive says about itself: anyone can put a `savevault_backup.json` in a zip.
+    pub fn of(config: &AppConfig, archive: &Path) -> Self {
+        let Ok(archive) = fs::canonicalize(archive) else {
+            return ArchiveTrust::Untrusted;
+        };
+        let own_folders = [safety_root(config), crate::trial::trials_root(config)];
+        let inside_own_folder = own_folders
+            .iter()
+            .filter_map(|folder| fs::canonicalize(folder).ok())
+            .any(|folder| archive.starts_with(folder));
+        if inside_own_folder {
+            ArchiveTrust::OwnBackup
+        } else {
+            ArchiveTrust::Untrusted
+        }
+    }
+
+    fn limits(self) -> ArchiveLimits {
+        match self {
+            ArchiveTrust::OwnBackup => ArchiveLimits::unbounded(),
+            ArchiveTrust::Untrusted => ArchiveLimits::default(),
         }
     }
 }
@@ -174,6 +231,23 @@ fn zip_options() -> SimpleFileOptions {
         .large_file(true)
 }
 
+/// A file the exclude rules would leave out of a zip, that goes in anyway because something is
+/// about to replace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraFile {
+    pub root_id: String,
+    /// Path below the root.
+    pub rel: PathBuf,
+}
+
+/// What goes into a zip: the files of `roots` the rules accept, plus `extras`.
+pub struct ZipSource<'a> {
+    pub roots: &'a [SaveRoot],
+    pub game_excludes: &'a [String],
+    pub global_excludes: &'a [String],
+    pub extras: &'a [ExtraFile],
+}
+
 /// Writes the files of `roots` into a zip at `dst` (layout `<root id>/<relative path>`).
 /// Returns the number of files written.
 pub fn write_roots_zip(
@@ -181,6 +255,21 @@ pub fn write_roots_zip(
     roots: &[SaveRoot],
     game_excludes: &[String],
     global_excludes: &[String],
+    info: &BackupInfo,
+) -> Result<usize> {
+    let source = ZipSource {
+        roots,
+        game_excludes,
+        global_excludes,
+        extras: &[],
+    };
+    write_zip(dst, &source, info)
+}
+
+/// [`write_roots_zip`] for a [`ZipSource`] that also names files the rules leave out.
+pub fn write_zip(
+    dst: &Path,
+    source: &ZipSource<'_>,
     info: &BackupInfo,
 ) -> Result<usize> {
     let parent = dst
@@ -199,22 +288,31 @@ pub fn write_roots_zip(
     {
         let mut zip = ZipWriter::new(BufWriter::new(tmp.as_file_mut()));
         let mut info = info.clone();
-        info.roots = roots.iter().map(|r| r.id.clone()).collect();
+        info.roots = source.roots.iter().map(|r| r.id.clone()).collect();
         zip.start_file(BACKUP_INFO_FILE, zip_options())?;
         zip.write_all(serde_json::to_string_pretty(&info)?.as_bytes())?;
 
-        for root in roots {
-            for rel in collect_root_files(root, game_excludes, global_excludes)? {
-                let src = root.path.join(&rel);
-                let Ok(mut f) = File::open(&src) else {
-                    continue; // vanished while we were walking
-                };
-                zip.start_file(
-                    format!("{}/{}", root.id, normalize_rel_path(&rel)),
-                    zip_options(),
-                )?;
-                io::copy(&mut f, &mut zip)?;
-                count += 1;
+        let mut written: BTreeSet<String> = BTreeSet::new();
+        for root in source.roots {
+            let filter =
+                root_filter_from(root, source.game_excludes, source.global_excludes);
+            let live = gather_live_files(root, &filter);
+            // A zip that silently lacks a file would let the caller delete or replace that file
+            // as if it were safe.
+            if let Some(place) = live.unreadable.first() {
+                return Err(SafetyError::Unreadable {
+                    path: place.path.clone(),
+                    reason: place.reason.clone(),
+                }
+                .into());
+            }
+            for rel in live.files {
+                count += add_to_zip(&mut zip, root, &rel, &mut written)?;
+            }
+        }
+        for extra in source.extras {
+            if let Some(root) = source.roots.iter().find(|r| r.id == extra.root_id) {
+                count += add_to_zip(&mut zip, root, &extra.rel, &mut written)?;
             }
         }
         zip.finish()?.flush()?;
@@ -228,6 +326,97 @@ pub fn write_roots_zip(
     Ok(count)
 }
 
+/// Adds one file of `root` to the zip unless it is in already. A file that is gone is skipped;
+/// one that cannot be read is an error. Returns how many files went in.
+fn add_to_zip(
+    zip: &mut ZipWriter<BufWriter<&mut File>>,
+    root: &SaveRoot,
+    rel: &Path,
+    written: &mut BTreeSet<String>,
+) -> Result<usize> {
+    let name = format!("{}/{}", root.id, normalize_rel_path(rel));
+    if written.contains(&name) {
+        return Ok(0);
+    }
+    let src = root.path.join(rel);
+    let mut file = match File::open(&src) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(SafetyError::Unreadable {
+                path: src,
+                reason: crate::live_files::plain_reason(&err),
+            }
+            .into());
+        }
+    };
+    zip.start_file(name.clone(), zip_options())?;
+    io::copy(&mut file, zip)?;
+    written.insert(name);
+    Ok(1)
+}
+
+/// Layout of the time stamp that starts a safety backup's file name: UTC down to the
+/// millisecond, so names sort in the order the backups were made.
+const STAMP_FORMAT: &str = "%Y%m%d-%H%M%S%3f";
+
+/// `20261217-135054216Z_before-restore.zip`, or `...Z-2_...` when that name is taken. Backups
+/// made before the stamp was UTC carry no `Z` and the local time of that PC.
+fn safety_file_name(taken_at: DateTime<Utc>, reason: &str, attempt: u32) -> String {
+    let stamp = taken_at.format(STAMP_FORMAT);
+    let counter = if attempt <= 1 {
+        String::new()
+    } else {
+        format!("-{attempt}")
+    };
+    format!("{stamp}Z{counter}_{}.zip", slug(reason))
+}
+
+fn unused_safety_path(dir: &Path, taken_at: DateTime<Utc>, reason: &str) -> PathBuf {
+    (1u32..)
+        .map(|attempt| dir.join(safety_file_name(taken_at, reason, attempt)))
+        .find(|path| !path.exists())
+        .expect("an unused name exists")
+}
+
+/// When a safety backup was made, from its name (any era), else from the file's own time.
+fn taken_at(path: &Path) -> Option<DateTime<Utc>> {
+    let stem = path.file_stem()?.to_str()?;
+    let stamp = stem.split('_').next()?;
+    let (digits, utc) = match stamp.split_once('Z') {
+        Some((digits, _counter)) => (digits, true),
+        None => (stamp, false),
+    };
+    let naive = NaiveDateTime::parse_from_str(digits, STAMP_FORMAT).ok()?;
+    if utc {
+        Some(Utc.from_utc_datetime(&naive))
+    } else {
+        Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|local| local.with_timezone(&Utc))
+    }
+}
+
+/// Oldest first; names that cannot be read as a time fall back to the file's modified time.
+fn chronological_key(path: &Path) -> (DateTime<Utc>, PathBuf) {
+    let when = taken_at(path)
+        .or_else(|| {
+            fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(DateTime::<Utc>::from)
+        })
+        .unwrap_or_default();
+    (when, path.to_path_buf())
+}
+
+/// What a safety backup covers besides the files its rules accept.
+pub struct SafetyCover {
+    pub roots: Vec<SaveRoot>,
+    pub extras: Vec<ExtraFile>,
+}
+
 /// Zips the game's live files for the active profile. Returns `None` when there is nothing
 /// to protect. Old backups beyond `safety_backup_keep` are pruned.
 pub fn create_safety_backup(
@@ -235,44 +424,64 @@ pub fn create_safety_backup(
     game: &GameEntry,
     reason: &str,
 ) -> Result<Option<PathBuf>> {
+    let cover = SafetyCover {
+        roots: game.active_roots(),
+        extras: Vec::new(),
+    };
+    create_safety_backup_covering(config, game, reason, &cover)
+}
+
+/// [`create_safety_backup`] for the folders and extra files of `cover`: the files about to be
+/// replaced go into the zip whatever the exclude rules say.
+pub fn create_safety_backup_covering(
+    config: &AppConfig,
+    game: &GameEntry,
+    reason: &str,
+    cover: &SafetyCover,
+) -> Result<Option<PathBuf>> {
     if !config.safety_backups {
         return Ok(None);
     }
-    let roots: Vec<SaveRoot> = game
-        .active_roots()
-        .into_iter()
+    let roots: Vec<SaveRoot> = cover
+        .roots
+        .iter()
         .filter(|r| r.path.is_dir())
+        .cloned()
         .collect();
     if roots.is_empty() {
         return Ok(None);
     }
     let dir = game_safety_dir(config, game);
-    let stamp = Local::now().format("%Y%m%d-%H%M%S%3f");
-    let dst = dir.join(format!("{stamp}_{}.zip", slug(reason)));
+    let now = Utc::now();
+    let dst = unused_safety_path(&dir, now, reason);
     let info = BackupInfo {
         game_id: game.id.clone(),
         game_name: game.name.clone(),
         profile: game.active_profile.clone(),
-        created_at: Utc::now(),
+        created_at: now,
         reason: reason.to_string(),
         machine: config.machine_name.clone(),
         roots: Vec::new(),
     };
-    let written = write_roots_zip(
-        &dst,
-        &roots,
-        &game.exclude_globs,
-        &config.global_exclude_globs,
-        &info,
-    )?;
-    if written == 0 {
+    let source = ZipSource {
+        roots: &roots,
+        game_excludes: &game.exclude_globs,
+        global_excludes: &config.global_exclude_globs,
+        extras: &cover.extras,
+    };
+    if write_zip(&dst, &source, &info)? == 0 {
         return Ok(None);
     }
-    prune_safety_backups(&dir, config.safety_backup_keep.max(1) as usize);
+    // The backup just made is the one being relied on: it is never the one pruned.
+    let mut kept = crate::overwrite::zips_kept_by_notes(config);
+    kept.insert(dst.clone());
+    prune_safety_backups(&dir, config.safety_backup_keep.max(1) as usize, &kept);
     Ok(Some(dst))
 }
 
-fn prune_safety_backups(dir: &Path, keep: usize) {
+/// Removes the oldest backups beyond `keep`, except those in `kept` (the one just made, and
+/// those a recovery note still points to).
+fn prune_safety_backups(dir: &Path, keep: usize, kept: &BTreeSet<PathBuf>) {
     let mut zips: Vec<PathBuf> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -280,9 +489,12 @@ fn prune_safety_backups(dir: &Path, keep: usize) {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("zip"))
         .collect();
-    zips.sort();
+    zips.sort_by_cached_key(|zip| chronological_key(zip));
     while zips.len() > keep {
-        let _ = fs::remove_file(zips.remove(0));
+        let Some(oldest) = zips.iter().position(|zip| !kept.contains(zip)) else {
+            break;
+        };
+        let _ = fs::remove_file(zips.remove(oldest));
     }
 }
 
@@ -311,7 +523,7 @@ pub fn list_safety_backups(config: &AppConfig, game: &GameEntry) -> Vec<SafetyBa
             })
         })
         .collect();
-    out.sort_by(|a, b| b.path.cmp(&a.path));
+    out.sort_by_cached_key(|backup| std::cmp::Reverse(chronological_key(&backup.path)));
     out
 }
 
@@ -384,8 +596,11 @@ pub fn read_backup_info(zip_path: &Path) -> Option<BackupInfo> {
     serde_json::from_str(&raw).ok()
 }
 
-/// Puts the files from a SaveVault zip back into the game's tracked folders (overwriting
-/// same-named files, leaving others alone). Returns the number of files written.
+/// Unpacks the files of a SaveVault zip into `roots` (overwriting same-named files, leaving
+/// others alone), bounded like any archive from elsewhere. Returns the number of files written.
+///
+/// This writes straight into the folders it is given. The saves of a tracked game are put back
+/// with [`undo_from_safety_backup`], which keeps a safety backup of what it replaces.
 pub fn restore_roots_zip(zip_path: &Path, roots: &[SaveRoot]) -> Result<usize> {
     restore_roots_zip_with_limits(zip_path, roots, ArchiveLimits::default())
 }
@@ -448,6 +663,46 @@ pub fn restore_roots_zip_with_limits(
     Ok(count)
 }
 
+/// Puts the files of a safety backup back into the game's folders: same-named files are
+/// replaced, others are left alone. What is there now is zipped first, so this can be undone
+/// in turn. Returns the number of files put back.
+///
+/// The chosen backup is read in full before the new one is made: with few backups kept, the
+/// new one can push the chosen one out of the folder.
+pub fn undo_from_safety_backup(
+    config: &AppConfig,
+    game: &GameEntry,
+    zip: &Path,
+    running: RunningGames<'_>,
+) -> Result<usize> {
+    let data_folder = safety_root(config)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&data_folder)?;
+    let staged = tempfile::Builder::new()
+        .prefix(".undo-")
+        .tempdir_in(&data_folder)
+        .with_context(|| {
+            format!("Failed to create a folder in {}", data_folder.display())
+        })?;
+    extract_zip(zip, staged.path(), ArchiveTrust::of(config, zip))?;
+    let contents = game
+        .active_roots()
+        .into_iter()
+        .filter(|root| staged.path().join(&root.id).is_dir())
+        .map(|root| {
+            let folder = staged.path().join(&root.id);
+            RootContent::from_loose_files(&root, &folder, Leftovers::Keep)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let report = LiveOverwrite::of(game)
+        .because(OverwriteReason::Undo)
+        .while_running(running)
+        .put_in_place(config, &contents)?;
+    Ok(report.files_in_place)
+}
+
 fn safe_relative(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -464,9 +719,20 @@ fn safe_relative(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Extracts a zip into `dst`, refusing entries that would land outside it.
+/// Extracts a zip into `dst`, refusing entries that would land outside it and bounding its
+/// size like any archive that came from elsewhere.
 pub fn extract_zip_safely(archive_path: &Path, dst: &Path) -> Result<usize> {
-    extract_zip_with_limits(archive_path, dst, ArchiveLimits::default())
+    extract_zip(archive_path, dst, ArchiveTrust::Untrusted)
+}
+
+/// Extracts a zip into `dst`; entries that would land outside it are refused whatever the
+/// trust, and only an archive of [`ArchiveTrust::Untrusted`] origin is bounded in size.
+pub fn extract_zip(
+    archive_path: &Path,
+    dst: &Path,
+    trust: ArchiveTrust,
+) -> Result<usize> {
+    extract_zip_with_limits(archive_path, dst, trust.limits())
 }
 
 /// [`extract_zip_safely`] enforcing explicit entry and byte bounds.
@@ -643,6 +909,68 @@ mod tests {
             .collect();
         assert_eq!(written.len(), n);
         assert!(written.iter().all(|e| e.path().starts_with(&dst)));
+    }
+
+    #[cfg(unix)]
+    fn backup_info() -> BackupInfo {
+        BackupInfo {
+            game_id: GameId::new("steam:test"),
+            game_name: "Test".to_string(),
+            profile: String::new(),
+            created_at: Utc::now(),
+            reason: "test".to_string(),
+            machine: String::new(),
+            roots: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_is_refused_when_part_of_the_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let saves = tmp.path().join("saves");
+        fs::create_dir_all(saves.join("chars")).unwrap();
+        fs::write(saves.join("slot1.sav"), b"1").unwrap();
+        fs::write(saves.join("chars/hero.sav"), b"hero").unwrap();
+        fs::write(saves.join("locked.sav"), b"locked").unwrap();
+        let root = SaveRoot {
+            path: saves.clone(),
+            enabled: true,
+            ..Default::default()
+        };
+        let zip = tmp.path().join("out/backup.zip");
+        let lock = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        lock(&saves.join("chars"), 0o000);
+        lock(&saves.join("locked.sav"), 0o000);
+        if fs::read(saves.join("locked.sav")).is_ok() {
+            return; // running as root
+        }
+
+        let folder_result = write_roots_zip(
+            &zip,
+            std::slice::from_ref(&root),
+            &["locked.sav".to_string()],
+            &[],
+            &backup_info(),
+        );
+        let file_result = write_roots_zip(
+            &zip,
+            std::slice::from_ref(&root),
+            &["chars".to_string()],
+            &[],
+            &backup_info(),
+        );
+        lock(&saves.join("chars"), 0o755);
+        lock(&saves.join("locked.sav"), 0o644);
+
+        let folder_error = folder_result.unwrap_err().to_string();
+        assert!(folder_error.contains("chars"), "{folder_error}");
+        let file_error = file_result.unwrap_err().to_string();
+        assert!(file_error.contains("locked.sav"), "{file_error}");
+        assert!(!zip.exists(), "no zip that lacks files is left behind");
     }
 
     #[test]

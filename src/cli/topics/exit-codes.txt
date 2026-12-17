@@ -3,13 +3,23 @@ EXIT CODES
 
 0   Success
 1   Runtime error (config parse error, missing path, git/network failure)
-2   Usage error (unknown option, invalid flag value, or missing argument)
+2   Usage error (unknown option, an option the command does not take, invalid value,
+    missing or extra argument, a --config that names no file, or --preview-file on a
+    command that has no preview). Nothing was changed.
 3   Needs attention:
       - --sync* found a conflict, failed cloud upload, skipped game, or
         stopped early due to --on-error
       - --wrap finished a game with exit code 0, but sync needs attention
       - --doctor found actionable environment or permission warnings
-130 Interrupted by SIGINT (Ctrl-C)
+      - --reinstate left games alone (running, in a trial, drive missing)
+      - cloud sync is switched on but there is no usable sign-in (backups were
+        still made on this PC; --doctor names the problem)
+      - a public GitHub repository was not uploaded to (see --allow-public-repo)
+130 Interrupted by SIGINT (Ctrl-C). A sync pass stops after the game in progress, keeps
+    and commits what it did, uploads nothing; a second Ctrl-C stops at once.
 
 Note: `--wrap <GAME> -- <command...>` returns the wrapped game's own exit code,
 unless the game exited 0 and SaveVault's pre/post sync needs attention (exit 3).
+
+A closed output (`save_game_manager --sync-all | head`) does not change any of this: the job
+finishes and ends with its own exit code.

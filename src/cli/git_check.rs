@@ -18,7 +18,7 @@ use std::path::Path;
 
 pub(super) fn run_check_git(args: &[String]) -> CliResult<Exit> {
     let program = git_program();
-    println!("Git: {}", program.describe());
+    outln!("Git: {}", program.describe());
     if program.version().is_none() {
         return Err(anyhow::anyhow!(
             "SaveVault cannot run git ({})",
@@ -28,10 +28,10 @@ pub(super) fn run_check_git(args: &[String]) -> CliResult<Exit> {
     }
     let dir = tempfile::tempdir().context("Could not create a temporary folder")?;
     check_snapshot_round_trip(dir.path())?;
-    println!("Local snapshot, upload and download: ok");
+    outln!("Local snapshot, upload and download: ok");
     if let Some(url) = args.get(1) {
         check_remote_reachable(url)?;
-        println!("Reaching {}: ok", redact_url_credentials(url));
+        outln!("Reaching {}: ok", redact_url_credentials(url));
     }
     Ok(Exit::Success)
 }

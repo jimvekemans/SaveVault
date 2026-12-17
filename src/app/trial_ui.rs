@@ -1,6 +1,7 @@
 //! Temporary trials in the desktop app: the "Use temporarily" dialog, the banner while a trial
 //! is active, the change log of finished trials, reverting when the game or SaveVault closes.
 
+use super::job_rules::{CloseDecision, decide_close};
 use super::views::game_detail::{EndTrialGuard, GameAction, TrialOutcomeChoice};
 use super::*;
 use crate::game_version::VersionMismatch;
@@ -460,6 +461,17 @@ impl SaveVaultApp {
             && !self.close.confirmed
             && !self.close.closing
         {
+            let running_job = self.busy.then_some(self.busy_title.as_str());
+            if let CloseDecision::WaitFor { job } = decide_close(running_job) {
+                // Closing now would kill the job between two steps of what it is doing.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_after_job = true;
+                self.set_status_with_tone(
+                    format!("Waiting for \"{job}\" to finish before closing."),
+                    StatusTone::Normal,
+                );
+                return;
+            }
             if self.app_mode_trials().is_empty() {
                 return;
             }
@@ -468,6 +480,11 @@ impl SaveVaultApp {
                 closing: true,
                 ..Default::default()
             };
+        }
+        if self.close_after_job && !self.busy {
+            self.close_after_job = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         if !self.close.closing || self.busy || self.close.prompt.is_some() {
             return;
@@ -566,7 +583,7 @@ impl SaveVaultApp {
         let changed = self
             .live_states
             .get(&game.id)
-            .map(|l| trial::changed_since_start(trial, &l.fingerprint));
+            .map(|l| trial::changed_since_start(trial, l));
         let busy = self.busy;
         egui::Frame::new()
             .fill(pal.accent_soft)

@@ -4,17 +4,19 @@
 //! on a copy of the configuration and reports back over a channel. A watcher thread reports
 //! play sessions and save-file changes so snapshots happen on their own.
 
+mod job_rules;
 mod kbm_ui;
 mod trial_ui;
 mod views;
 
-use crate::models::GameId;
+use crate::models::{GameId, RemoteMode};
 use kbm_ui::KbmRebindState;
 
 use crate::auth::{
     RepoEnsureResult, ensure_remote_repo_exists, read_public_key_for_private_key,
     remote_url_for_auth, upload_ssh_public_key_to_github, verify_github_token,
 };
+use crate::config::{ConfigEdits, WindowConfig};
 use crate::context::AppContext;
 use crate::detect::db::{Refresh, SaveDb, UpdateOutcome, update_database};
 use crate::detect::heuristics::{Candidate, learn_from_session};
@@ -30,7 +32,8 @@ use crate::game_version::{
     version_mismatch,
 };
 use crate::git_ops::{
-    Revision, init_or_open_local_repo, list_commits_for_path, unpushed_commit_count,
+    IndexLockCleanup, Revision, clear_stale_index_lock, init_or_open_local_repo,
+    list_commits_for_path, unpushed_commit_count,
 };
 use crate::logo::{APP_NAME, WINDOW_TITLE, build_app_icon, paint_logo_mark};
 use crate::models::{
@@ -38,6 +41,7 @@ use crate::models::{
     GameEntry, LargeFileWarning, LogEntry, LogLevel, Provider, RootKind, Secret,
     StoreState, SyncRate, SyncSelectionMode, ThemeMode, VersionKey, VersionTracking,
 };
+use crate::overwrite::RunningGames;
 use crate::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, RepoInspection,
     import_game_from_external_repo, import_online_save, inspect_repository,
@@ -47,8 +51,8 @@ use crate::profiles::{
     ProfileStart, ProfileSummary, create_profile, delete_profile, switch_profile,
 };
 use crate::safety::{
-    BackupInfo, SafetyBackup, create_safety_backup, list_safety_backups,
-    restore_roots_zip, write_roots_zip,
+    BackupInfo, SafetyBackup, list_safety_backups, undo_from_safety_backup,
+    write_roots_zip,
 };
 use crate::save_editor::{LoadedSaveFile, inspect_save_file};
 use crate::steam_accounts::{SteamAccountId, display_name_of, gather_steam_accounts};
@@ -70,6 +74,7 @@ use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
 use anyhow::Result;
 use chrono::{Local, Utc};
 use eframe::egui;
+use job_rules::{JobEnd, run_catching};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -133,11 +138,11 @@ enum GameFilter {
     Category(String),
 }
 
-#[derive(Clone, PartialEq)]
-struct GameLocalEdits {
-    retroarch: Option<crate::models::RetroArchGameMeta>,
-    favorite: bool,
-    categories: Vec<String>,
+/// A public GitHub repository that saves were not uploaded to, waiting for the player's word.
+struct PublicRepoPrompt {
+    repo: crate::remote_guard::GitHubRepo,
+    /// Where `origin` is set once the player agrees; `None` when it is already set.
+    remote_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +329,38 @@ enum WorkerEvent {
         config: Option<Box<AppConfig>>,
         result: Result<JobOutput>,
     },
+    /// The job's thread panicked: its copy of the settings is not to be trusted.
+    Crashed { title: String, message: String },
+}
+
+/// Before a sync uses the cloud: a public GitHub repository the player did not confirm is
+/// not uploaded to (the pass runs on this PC only, and the window asks); one that cannot be
+/// checked is used with a warning. Returns the remote mode to use and the refused repository.
+fn gate_public_repository(
+    config: &AppConfig,
+    remote: RemoteMode,
+    ctx: &JobCtx,
+) -> (RemoteMode, Option<String>) {
+    use crate::remote_guard::{GitHubApi, RemoteCheck, check_remote};
+    if remote != RemoteMode::PushAndPull {
+        return (remote, None);
+    }
+    match check_remote(config, &GitHubApi::for_config(config)) {
+        RemoteCheck::PublicNeedsConfirmation { repo } => {
+            ctx.log(
+                LogLevel::Warning,
+                "sync",
+                crate::remote_guard::public_repository_refusal(&repo),
+            );
+            (RemoteMode::LocalOnly, Some(repo.to_string()))
+        }
+        other => {
+            if let Some(warning) = other.warning() {
+                ctx.log(LogLevel::Warning, "sync", warning);
+            }
+            (remote, None)
+        }
+    }
 }
 
 /// Handed to job closures.
@@ -410,6 +447,12 @@ struct RestoreDialog {
     preview: Option<RestorePreview>,
     mod_diff: ModDiff,
     version_mismatch: Option<VersionMismatch>,
+}
+
+/// What "Restore All" would do, shown to the user before it does it.
+struct RestoreAllRequest {
+    source: Option<String>,
+    fallback_dir: PathBuf,
 }
 
 struct DeleteSnapshotDialog {
@@ -569,8 +612,12 @@ pub struct SaveVaultApp {
     editing_label_commit: Option<String>,
     editing_label_text: String,
     restore_dialog: Option<RestoreDialog>,
+    /// Set while the player is asked whether saves may go to a public GitHub repository.
+    public_repo_prompt: Option<PublicRepoPrompt>,
     delete_snapshot_dialog: Option<DeleteSnapshotDialog>,
     purge_game_dialog: Option<GameId>,
+    /// "Restore All" waiting for the user to confirm it.
+    restore_all_dialog: Option<RestoreAllRequest>,
     trial_dialog: Option<trial_ui::TrialDialog>,
     trial_view: Option<trial_ui::TrialView>,
     close: trial_ui::CloseState,
@@ -659,12 +706,15 @@ pub struct SaveVaultApp {
     unpushed: usize,
     /// Held by the one SaveVault window that runs automatic work; see [`Self::owns_background`].
     background_lock: Option<fs::File>,
-    /// Local edits of every game when the running job started, to tell edits made
-    /// during the job apart from the job's own stale copy.
-    job_base_game_edits: HashMap<GameId, GameLocalEdits>,
-    job_base_categories: Vec<String>,
+    /// The settings as the running job started with them, to tell what the job changed
+    /// from what the player (or another window) changed meanwhile.
+    job_base: Option<AppConfig>,
+    /// The window was asked to close while a job ran: it closes when the job ends.
+    close_after_job: bool,
+    /// Why nothing is saved and no job runs: the settings file is from a newer SaveVault.
+    config_locked: Option<String>,
     /// Cross-window job lock, held from job start until its result is merged and saved.
-    job_lock: Option<fs::File>,
+    job_lock: Option<crate::instance::JobLock>,
     /// Settings > History: age (days) beyond which snapshots are folded, and whether the user
     /// has been asked to confirm.
     compact_keep_days: u32,
@@ -798,9 +848,16 @@ impl SaveVaultApp {
         launch: GuiLaunchOptions,
     ) -> Self {
         let config_path = ctx.paths().config_path.clone();
-        // LiveConfigStore archives broken settings files instead of overwriting them;
-        // ReadOnlyConfigStore inspects without mutating disk.
-        let (config, load_problem) = ctx.config_store().load_or_archive(&config_path);
+        // LiveConfigStore archives broken settings files instead of overwriting them, and
+        // leaves one from a newer SaveVault exactly as it is; ReadOnlyConfigStore inspects
+        // without mutating disk.
+        let (config, load_problem, config_locked) =
+            match ctx.config_store().load_for_window(&config_path) {
+                WindowConfig::Ready { config, notice } => (config, notice, None),
+                WindowConfig::Locked { config, notice } => {
+                    (config, Some(notice.clone()), Some(notice))
+                }
+            };
         let config_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
         let is_err = load_problem.is_some();
         let load_msg = load_problem.unwrap_or_else(|| "Ready.".to_string());
@@ -884,8 +941,10 @@ impl SaveVaultApp {
             editing_label_commit: None,
             editing_label_text: String::new(),
             restore_dialog: None,
+            public_repo_prompt: None,
             delete_snapshot_dialog: None,
             purge_game_dialog: None,
+            restore_all_dialog: None,
             trial_dialog: None,
             trial_view: None,
             close: trial_ui::CloseState::default(),
@@ -962,8 +1021,9 @@ impl SaveVaultApp {
             background_lock: crate::instance::try_lock(
                 crate::instance::BACKGROUND_OWNER,
             ),
-            job_base_game_edits: HashMap::new(),
-            job_base_categories: Vec::new(),
+            job_base: None,
+            close_after_job: false,
+            config_locked,
             job_lock: None,
             compact_keep_days: 90,
             compact_confirming: false,
@@ -1106,19 +1166,39 @@ impl SaveVaultApp {
     }
 
     fn persist_config(&mut self) {
+        let _ = self.save_config();
+    }
+
+    /// Saves the settings and refreshes what depends on them. A failure is shown in the status
+    /// bar and returned, for a caller that must not go on as if they were saved.
+    fn save_config(&mut self) -> anyhow::Result<()> {
+        if let Some(reason) = self.config_locked.clone() {
+            // A file from a newer SaveVault is never written over.
+            self.set_error_status(reason.clone());
+            return Err(anyhow::anyhow!(reason));
+        }
         let cfg_path = self.ctx.paths().config_path.clone();
-        if let Err(err) = self.ctx.config_store().save(&cfg_path, &self.config) {
-            self.set_error_status(format!("Failed to save settings: {err}"));
-        } else if !self.ctx.is_read_only() {
-            self.config_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
-            let _ =
-                crate::retroarch::sync_kbm_registry_for_config(&cfg_path, &self.config);
+        let saved = self.ctx.config_store().save(&cfg_path, &self.config);
+        match &saved {
+            Err(err) => {
+                self.set_error_status(format!("Failed to save settings: {err}"))
+            }
+            Ok(()) if !self.ctx.is_read_only() => {
+                self.config_mtime =
+                    fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+                let _ = crate::retroarch::sync_kbm_registry_for_config(
+                    &cfg_path,
+                    &self.config,
+                );
+            }
+            Ok(()) => {}
         }
         if let Some(w) = &self.watcher {
             w.update_config(&self.config);
         }
         self.shared_folders = crate::sync_engine::shared_save_folders(&self.config);
         self.refresh_cloud_facts();
+        saved
     }
 
     fn check_external_config_reload(&mut self) {
@@ -1151,7 +1231,7 @@ impl SaveVaultApp {
         self.kbm_dirty_game_id = Some(game_id.clone());
         if self.kbm_last_live_sync.elapsed() >= Duration::from_millis(150) {
             self.kbm_last_live_sync = Instant::now();
-            if !self.ctx.is_read_only() {
+            if !self.ctx.is_read_only() && self.config_locked.is_none() {
                 let _ = crate::retroarch::sync_kbm_registry_for_config(
                     &self.ctx.paths().config_path,
                     &self.config,
@@ -1443,31 +1523,31 @@ impl SaveVaultApp {
             return false;
         }
         let title = title.into();
-        // One job at a time across every SaveVault window: they share the repository.
-        let Some(job_lock) = crate::instance::try_lock(crate::instance::JOB) else {
-            self.set_error_status(format!(
-                "{title}: another SaveVault window is busy. Try again in a moment."
-            ));
+        if let Some(reason) = self.config_locked.clone() {
+            self.set_error_status(format!("{title}: {reason}"));
             return false;
+        }
+        // One job at a time across every SaveVault window: they share the repository.
+        let lock_spec =
+            crate::instance::JobLockSpec::for_repository(&self.config.local_repo_path);
+        let job_lock = match crate::instance::JobLock::try_acquire(&lock_spec) {
+            Ok(lock) => lock,
+            Err(crate::instance::JobLockError::Busy(_)) => {
+                self.set_error_status(format!(
+                    "{title}: another SaveVault window or command is busy. Try again in a moment."
+                ));
+                return false;
+            }
+            Err(err) => {
+                self.set_error_status(format!("{title}: {err}"));
+                return false;
+            }
         };
+        self.clear_stale_repository_lock(&job_lock);
         // Pick up anything that window saved before working from our copy.
         self.reload_config_if_changed_on_disk();
-        self.job_base_game_edits = self
-            .config
-            .games
-            .iter()
-            .map(|g| {
-                (
-                    g.id.clone(),
-                    GameLocalEdits {
-                        retroarch: g.retroarch.clone(),
-                        favorite: g.favorite,
-                        categories: g.categories.clone(),
-                    },
-                )
-            })
-            .collect();
-        self.job_base_categories = self.config.categories.clone();
+        self.settle_interrupted_work(&job_lock);
+        self.job_base = Some(self.config.clone());
         let mut cfg = self.config.clone();
         let (tx, rx) = mpsc::channel();
         let ctx = JobCtx {
@@ -1483,15 +1563,67 @@ impl SaveVaultApp {
         self.push_log(LogLevel::Info, "job", format!("{title}..."));
 
         std::thread::spawn(move || {
-            let result = work(&mut cfg, &ctx);
-            let _ = tx.send(WorkerEvent::Done {
-                title,
-                config: Some(Box::new(cfg)),
-                result,
-            });
+            let event = match run_catching(|| work(&mut cfg, &ctx)) {
+                JobEnd::Finished(result) => WorkerEvent::Done {
+                    title,
+                    config: Some(Box::new(cfg)),
+                    result,
+                },
+                JobEnd::Panicked { message } => WorkerEvent::Crashed { title, message },
+            };
+            let _ = tx.send(event);
         });
         self.job_lock = Some(job_lock);
         true
+    }
+
+    /// A crash can leave a restore half done, or a trial started but never recorded. Only the
+    /// window that holds the job lock settles that, before any new work starts.
+    fn settle_interrupted_work(&mut self, job_lock: &crate::instance::JobLock) {
+        let running = RunningGames::Known(&self.running);
+        let report =
+            crate::overwrite::recover_interrupted(&mut self.config, job_lock, running);
+        for notice in &report.notices {
+            let level = match notice.outcome {
+                crate::overwrite::RecoveryOutcome::NeedsAttention => LogLevel::Error,
+                _ => LogLevel::Warning,
+            };
+            self.push_log(level, "job", notice.message.clone());
+        }
+        if let Some(notice) = report.notices.last() {
+            self.set_status_with_tone(
+                notice.message.clone(),
+                StatusTone::from(
+                    notice.outcome == crate::overwrite::RecoveryOutcome::NeedsAttention,
+                ),
+            );
+        }
+        if report.config_changed && self.save_config().is_err() {
+            return; // the notes stay, and the next job settles them again
+        }
+        // Only now: a note that went before the mark it left in the settings would lose it.
+        report.discard_settled_notes();
+    }
+
+    /// A crashed git can leave `.git/index.lock` behind, which makes every later backup fail.
+    /// Only the window that holds the job lock may clear one, and only an old one.
+    fn clear_stale_repository_lock(&mut self, job_lock: &crate::instance::JobLock) {
+        match clear_stale_index_lock(&self.config.local_repo_path, job_lock) {
+            Ok(IndexLockCleanup::Removed { age }) => self.push_log(
+                LogLevel::Warning,
+                "job",
+                format!(
+                    "Removed a leftover git lock file ({} minutes old) that was blocking backups.",
+                    age.as_secs() / 60
+                ),
+            ),
+            Ok(IndexLockCleanup::NoLock | IndexLockCleanup::LeftAlone) => {}
+            Err(err) => self.push_log(
+                LogLevel::Warning,
+                "job",
+                format!("A leftover git lock file could not be removed: {err:#}"),
+            ),
+        }
     }
 
     /// True for the single SaveVault window that runs automatic work (snapshots after a play
@@ -1522,42 +1654,15 @@ impl SaveVaultApp {
         true
     }
 
-    /// Takes the fields a job may have changed, keeping settings the user may have edited
-    /// in the meantime.
-    fn merge_job_config(&mut self, mut job: AppConfig) {
-        // Settings saved by another window while the job ran win over our older copy.
+    /// Puts what the job changed onto the settings as they are now, which may hold edits
+    /// the player made while it ran (see [`ConfigEdits`] for who wins when both changed a
+    /// field).
+    fn merge_job_config(&mut self, job: AppConfig) {
+        // Settings saved by another window while the job ran are the starting point.
         self.reload_config_if_changed_on_disk();
-        // Local per-game edits made during the job (here or in that window) must not be
-        // rolled back by the job's stale copy of the game list.
-        let base = std::mem::take(&mut self.job_base_game_edits);
-        let base_categories = std::mem::take(&mut self.job_base_categories);
-        for g in &mut job.games {
-            if let Some(current) = self.config.games.iter().find(|c| c.id == g.id)
-                && let Some(before) = base.get(&g.id)
-            {
-                if before.retroarch != current.retroarch {
-                    g.retroarch = current.retroarch.clone();
-                }
-                if before.favorite != current.favorite {
-                    g.favorite = current.favorite;
-                }
-                if before.categories != current.categories {
-                    g.categories = current.categories.clone();
-                }
-            }
+        if let Some(base) = self.job_base.take() {
+            ConfigEdits::between(&base, &job).apply_to(&mut self.config);
         }
-        self.config.games = job.games;
-        for cat in &job.categories {
-            if !base_categories
-                .iter()
-                .any(|b| crate::models::categories_match(b, cat))
-            {
-                self.config.add_category(cat);
-            }
-        }
-        self.config.save_state_labels = job.save_state_labels;
-        self.config.separate_folder_per_provider = job.separate_folder_per_provider;
-        self.config.ignored_game_ids = job.ignored_game_ids;
         if self
             .selected_game_id
             .as_ref()
@@ -1600,8 +1705,9 @@ impl SaveVaultApp {
                 }) => {
                     self.busy = false;
                     keep = false;
-                    if let Some(cfg) = config {
-                        self.merge_job_config(*cfg);
+                    match config {
+                        Some(cfg) => self.merge_job_config(*cfg),
+                        None => self.job_base = None,
                     }
                     // Merged and saved: other windows may work on the repository again.
                     self.job_lock = None;
@@ -1628,9 +1734,15 @@ impl SaveVaultApp {
                     ctx.request_repaint_after(Duration::from_millis(120));
                     break;
                 }
+                Ok(WorkerEvent::Crashed { title, message }) => {
+                    self.job_ended_without_result(&title, &message);
+                    ctx.request_repaint();
+                    keep = false;
+                    break;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.busy = false;
-                    self.job_lock = None;
+                    let title = self.busy_title.clone();
+                    self.job_ended_without_result(&title, "its thread ended");
                     keep = false;
                     break;
                 }
@@ -1639,6 +1751,20 @@ impl SaveVaultApp {
         if keep {
             self.rx = Some(rx);
         }
+    }
+
+    /// A job panicked or vanished: its copy of the settings is dropped, the player's own
+    /// edits stay in `self.config`, the lock is released and the error is shown and logged.
+    fn job_ended_without_result(&mut self, title: &str, message: &str) {
+        self.busy = false;
+        self.job_base = None;
+        self.job_lock = None;
+        self.db_checked = true;
+        let report = job_rules::crash_report(title, message);
+        self.push_log(LogLevel::Error, "job", report.clone());
+        self.set_error_status(report);
+        self.refresh_cloud_facts();
+        self.refresh_live_states();
     }
 
     fn refresh_cloud_facts(&mut self) {
@@ -1849,6 +1975,12 @@ impl SaveVaultApp {
     }
 
     fn handle_sync_payload(&mut self, outcome: SyncOutcome) {
+        if let Some(repo) = &outcome.public_repository {
+            self.public_repo_prompt = Some(PublicRepoPrompt {
+                repo: crate::remote_guard::GitHubRepo::from_slug(repo),
+                remote_url: None,
+            });
+        }
         for note in &outcome.notes {
             self.push_log(LogLevel::Info, "sync", note.clone());
         }
@@ -1956,6 +2088,22 @@ impl SaveVaultApp {
                     &self.config.local_repo_path,
                     Some(&remote_url),
                 );
+            }
+            RepoEnsureResult::ExistsButPublic { remote_url, repo } => {
+                let repo = crate::remote_guard::GitHubRepo::from_slug(&repo);
+                if crate::remote_guard::is_confirmed_public(&self.config, &repo) {
+                    let _ = init_or_open_local_repo(
+                        &self.config.local_repo_path,
+                        Some(&remote_url),
+                    );
+                } else {
+                    // Not connected until the player has said that a public repository is
+                    // fine.
+                    self.public_repo_prompt = Some(PublicRepoPrompt {
+                        repo,
+                        remote_url: Some(remote_url),
+                    });
+                }
             }
             RepoEnsureResult::NeedsPatOrManual { .. } => {
                 if let Some(url) = remote_url_opt {
@@ -2073,8 +2221,11 @@ impl SaveVaultApp {
         }
         let live = live_state(&self.config, &game);
         if live.files == 0
-            || Some(live.fingerprint.as_str())
-                == game.sync_state.live_fingerprint.as_deref()
+            || game
+                .sync_state
+                .live_fingerprint
+                .as_deref()
+                .is_some_and(|recorded| live.is_unchanged_since(recorded))
         {
             return;
         }
@@ -2083,7 +2234,8 @@ impl SaveVaultApp {
         let gid = game.id;
         self.run_job(title.clone(), move |cfg, ctx| {
             let progress = |level: LogLevel, msg: &str| ctx.log(level, "sync", msg);
-            let outcome = sync_games(
+            let (remote, refused_public) = gate_public_repository(cfg, remote, ctx);
+            let mut outcome = sync_games(
                 cfg,
                 std::slice::from_ref(&gid),
                 SyncOptions {
@@ -2095,6 +2247,7 @@ impl SaveVaultApp {
                     ..Default::default()
                 },
             )?;
+            outcome.public_repository = outcome.public_repository.or(refused_public);
             let message = format_sync_summary_message(&title, &outcome);
             let tone = StatusTone::from(
                 outcome.push_error.is_some() || !outcome.conflicts.is_empty(),
@@ -2196,7 +2349,9 @@ impl SaveVaultApp {
         if self.busy {
             return;
         }
-        if crate::instance::is_locked(crate::instance::JOB) {
+        if crate::instance::JobLockSpec::for_repository(&self.config.local_repo_path)
+            .is_held()
+        {
             // Another window is working on the repository; keep the queue and look again soon.
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
@@ -2268,7 +2423,8 @@ impl SaveVaultApp {
         let remote = self.config.remote_mode();
         self.run_job(title.clone(), move |cfg, ctx| {
             let progress = |level: LogLevel, msg: &str| ctx.log(level, "sync", msg);
-            let outcome = sync_games(
+            let (remote, refused_public) = gate_public_repository(cfg, remote, ctx);
+            let mut outcome = sync_games(
                 cfg,
                 &ids,
                 SyncOptions {
@@ -2288,6 +2444,7 @@ impl SaveVaultApp {
                     ..Default::default()
                 },
             )?;
+            outcome.public_repository = outcome.public_repository.or(refused_public);
             let message = format_sync_summary_message(&title, &outcome);
             let tone = StatusTone::from(
                 outcome.push_error.is_some() || !outcome.conflicts.is_empty(),
@@ -2464,12 +2621,13 @@ impl SaveVaultApp {
     fn start_rollback(&mut self, game_id: GameId, commit_hash: String) {
         let short = commit_hash[..commit_hash.len().min(7)].to_string();
         let remote = self.config.remote_mode();
-        self.run_job(format!("Restoring snapshot {short}"), move |cfg, _| {
+        self.run_job(format!("Restoring snapshot {short}"), move |cfg, ctx| {
             let count = rollback_game_to_commit(
                 cfg,
                 &game_id,
                 &Revision::new(&commit_hash),
                 remote,
+                RunningGames::Known(&ctx.running),
             )?;
             Ok(JobOutput::with(
                 format!(
@@ -2483,10 +2641,11 @@ impl SaveVaultApp {
 
     fn start_resolve_conflict(&mut self, game_id: GameId, choice: ConflictChoice) {
         let remote = self.config.remote_mode();
-        self.run_job("Resolving save conflict", move |cfg, _| {
+        self.run_job("Resolving save conflict", move |cfg, ctx| {
             match choice {
                 ConflictChoice::UseCloud => {
-                    let n = resolve_conflict_use_cloud(cfg, &game_id, remote)?;
+                    let running = RunningGames::Known(&ctx.running);
+                    let n = resolve_conflict_use_cloud(cfg, &game_id, remote, running)?;
                     Ok(JobOutput::with(
                         format!(
                             "Now using the cloud saves ({}). This PC's version is kept under Safety backups.",
@@ -2512,8 +2671,9 @@ impl SaveVaultApp {
             return;
         }
         let remote = self.config.remote_mode();
-        self.run_job("Switching profile", move |cfg, _| {
-            let n = switch_profile(cfg, &game_id, &profile_id, remote)?;
+        self.run_job("Switching profile", move |cfg, ctx| {
+            let running = RunningGames::Known(&ctx.running);
+            let n = switch_profile(cfg, &game_id, &profile_id, remote, running)?;
             let name = cfg
                 .games
                 .iter()
@@ -2546,10 +2706,11 @@ impl SaveVaultApp {
             return;
         }
         let remote = self.config.remote_mode();
-        self.run_job("Creating profile", move |cfg, _| {
+        self.run_job("Creating profile", move |cfg, ctx| {
             let id = create_profile(cfg, &game_id, &draft.name, &draft.note, start)?;
             if draft.switch_after {
-                switch_profile(cfg, &game_id, &id, remote)?;
+                let running = RunningGames::Known(&ctx.running);
+                switch_profile(cfg, &game_id, &id, remote, running)?;
             }
             Ok(JobOutput::with(
                 format!("Profile \"{}\" created.", draft.name.trim()),
@@ -2570,17 +2731,15 @@ impl SaveVaultApp {
             self.set_error_status("Close the game first.");
             return;
         }
-        self.run_job("Putting safety backup back", move |cfg, _| {
+        self.run_job("Putting safety backup back", move |cfg, ctx| {
             let game = cfg
                 .games
                 .iter()
                 .find(|g| g.id == game_id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Game not found"))?;
-            crate::trial::ensure_not_in_trial(&game)?;
-            create_safety_backup(cfg, &game, "before undo")?;
-            let n = restore_roots_zip(&zip, &game.active_roots())?;
-            crate::registry::apply_to_registry(&game)?;
+            let running = RunningGames::Known(&ctx.running);
+            let n = undo_from_safety_backup(cfg, &game, &zip, running)?;
             Ok(JobOutput::with(
                 format!("Put back {} from the safety backup.", plural(n, Noun::FILE)),
                 JobPayload::Refresh,
@@ -2791,7 +2950,9 @@ impl SaveVaultApp {
         }
         let remote = self.config.remote_mode();
         self.run_job("Importing from Ludusavi", move |cfg, ctx| {
-            let outcome = crate::ludusavi_import::import_into_game(cfg, &backup_dir, &game_id)?;
+            let running = RunningGames::Known(&ctx.running);
+            let outcome =
+                crate::ludusavi_import::import_into_game(cfg, &backup_dir, &game_id, running)?;
             let progress = |level: LogLevel, msg: &str| ctx.log(level, "import", msg);
             let synced = sync_games(
                 cfg,
@@ -2840,19 +3001,31 @@ impl SaveVaultApp {
     }
 
     fn start_reinstate(&mut self, source: Option<String>, fallback_dir: PathBuf) {
-        self.run_job("Restoring everything from the repository", move |cfg, _| {
-            let src_opt = source.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let out = reinstate_full_structure(cfg, src_opt, &fallback_dir)?;
-            Ok(JobOutput::with(
-                format!(
+        self.run_job(
+            "Restoring everything from the repository",
+            move |cfg, ctx| {
+                let src_opt =
+                    source.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let running = RunningGames::Known(&ctx.running);
+                let out =
+                    reinstate_full_structure(cfg, src_opt, &fallback_dir, running)?;
+                let mut message = format!(
                     "Restored {}, {}, and imported {}.",
                     plural(out.games_reinstated, Noun::GAME),
                     plural(out.files_restored, Noun::FILE),
                     plural(out.labels_restored, Noun::SAVE_LABEL),
-                ),
-                JobPayload::Refresh,
-            ))
-        });
+                );
+                if !out.skipped.is_empty() {
+                    let names: Vec<String> = out
+                        .skipped
+                        .iter()
+                        .map(|(id, reason)| format!("{id} ({reason})"))
+                        .collect();
+                    message.push_str(&format!(" Left alone: {}.", names.join(", ")));
+                }
+                Ok(JobOutput::with(message, JobPayload::Refresh))
+            },
+        );
     }
 
     fn start_inspect_external(&mut self, source: String) {
@@ -2898,9 +3071,15 @@ impl SaveVaultApp {
     ) {
         let title = format!("Import {} from shared repo", req.source_game.name);
         let remote = self.config.remote_mode();
-        self.run_job(title.clone(), move |cfg, _| {
-            let out =
-                import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
+        self.run_job(title.clone(), move |cfg, ctx| {
+            let running = RunningGames::Known(&ctx.running);
+            let out = import_game_from_external_repo(
+                cfg,
+                &ext_repo_path,
+                &req,
+                remote,
+                running,
+            )?;
             Ok(JobOutput::with(
                 format!("{title}: done."),
                 JobPayload::Sync(out),
@@ -2918,8 +3097,9 @@ impl SaveVaultApp {
         let remote = self.config.remote_mode();
         self.run_job(
             "Importing all games from shared repository",
-            move |cfg, _| {
+            move |cfg, ctx| {
                 let mut imported = 0usize;
+                let mut left_alone: Vec<String> = Vec::new();
                 for entry in inspection.games {
                     let target_dir = cfg
                         .games
@@ -2938,16 +3118,28 @@ impl SaveVaultApp {
                         source_game: entry,
                         commit_hash: None,
                     };
-                    import_game_from_external_repo(cfg, &ext_repo_path, &req, remote)?;
-                    imported += 1;
+                    let name = req.source_game.name.clone();
+                    let running = RunningGames::Known(&ctx.running);
+                    match import_game_from_external_repo(
+                        cfg,
+                        &ext_repo_path,
+                        &req,
+                        remote,
+                        running,
+                    ) {
+                        Ok(_) => imported += 1,
+                        Err(err) => left_alone.push(format!("{name}: {err:#}")),
+                    }
                 }
-                Ok(JobOutput::with(
-                    format!(
-                        "Imported {} from the shared repository.",
-                        plural(imported, Noun::GAME),
-                    ),
-                    JobPayload::Refresh,
-                ))
+                let mut message = format!(
+                    "Imported {} from the shared repository.",
+                    plural(imported, Noun::GAME),
+                );
+                if !left_alone.is_empty() {
+                    message
+                        .push_str(&format!(" Left alone: {}", left_alone.join("; ")));
+                }
+                Ok(JobOutput::with(message, JobPayload::Refresh))
             },
         );
     }
@@ -2955,8 +3147,9 @@ impl SaveVaultApp {
     fn start_online_import(&mut self, req: OnlineSaveImportRequest) {
         let title = format!("Import save for {}", req.game_name);
         let remote = self.config.remote_mode();
-        self.run_job(title.clone(), move |cfg, _| {
-            let out = import_online_save(cfg, &req, remote)?;
+        self.run_job(title.clone(), move |cfg, ctx| {
+            let running = RunningGames::Known(&ctx.running);
+            let out = import_online_save(cfg, &req, remote, running)?;
             Ok(JobOutput::with(
                 format!("{title}: done."),
                 JobPayload::Sync(out),
@@ -3018,6 +3211,12 @@ impl SaveVaultApp {
                     RepoEnsureResult::CreatedPrivate { remote_url } => (
                         format!("Created private GitHub repository: {remote_url}"),
                         StatusTone::Normal,
+                    ),
+                    RepoEnsureResult::ExistsButPublic { repo, .. } => (
+                        crate::remote_guard::public_repository_warning(
+                            &crate::remote_guard::GitHubRepo::from_slug(repo),
+                        ),
+                        StatusTone::Error,
                     ),
                     RepoEnsureResult::NeedsPatOrManual { message, .. } => {
                         (message.clone(), StatusTone::Error)
@@ -3209,7 +3408,12 @@ impl SaveVaultApp {
                     )
                 })
                 .count();
-            let busy_title = self.busy.then_some(self.busy_title.as_str());
+            let waiting_title = job_rules::waiting_to_close_label(&self.busy_title);
+            let busy_title = match (self.busy, self.close_after_job) {
+                (false, _) => None,
+                (true, false) => Some(self.busy_title.as_str()),
+                (true, true) => Some(waiting_title.as_str()),
+            };
             let active_tab_before = self.active_tab;
             let mut active_tab = self.active_tab;
             let mut backup_clicked = false;
@@ -3728,6 +3932,118 @@ impl SaveVaultApp {
         }
     }
 
+    /// Asks before "Restore All": it replaces the saves of every game on this PC that the
+    /// repository has, so newer progress here would be put back to what the repository holds.
+    fn render_restore_all_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+        let Some(request) = self.restore_all_dialog.as_ref() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Restore everything")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.strong("Restore every game from the repository?");
+                ui.add_space(6.0);
+                ui.label(
+                    "Saves on this PC are replaced by the repository's copy, including newer ones. Games with no save folder here are restored into:",
+                );
+                ui.label(
+                    egui::RichText::new(request.fallback_dir.display().to_string())
+                        .monospace()
+                        .color(pal.text_2),
+                );
+                ui.add_space(4.0);
+                ui.small(
+                    egui::RichText::new(
+                        "The files that are replaced are zipped into Safety backups first, so this can be undone. A game that is running is skipped and listed afterwards.",
+                    )
+                    .color(pal.text_3),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ActionButton::primary("Restore everything")
+                        .state(ButtonState::from(!self.busy))
+                        .show(ui, pal)
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            if let Some(request) = self.restore_all_dialog.take() {
+                self.start_reinstate(request.source, request.fallback_dir);
+            }
+        } else if cancel {
+            self.restore_all_dialog = None;
+        }
+    }
+
+    /// Asks whether saves may go to a public GitHub repository. Nothing is uploaded until
+    /// the player agrees; the answer is remembered for that repository.
+    fn render_public_repo_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
+        let Some(prompt) = self.public_repo_prompt.as_ref() else {
+            return;
+        };
+        let warning = crate::remote_guard::public_repository_warning(&prompt.repo);
+        let (mut agree, mut decline) = (false, false);
+        egui::Window::new("Public GitHub repository")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.colored_label(pal.warn_fg, warning);
+                ui.add_space(6.0);
+                ui.label(
+                    "The safest choice is to make the repository private on GitHub. Use it as it is only if you want everyone to see your saves.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ActionButton::primary("Keep it private (do not upload)")
+                        .show(ui, pal)
+                        .clicked()
+                    {
+                        decline = true;
+                    }
+                    if ui.button("Upload to the public repository anyway").clicked() {
+                        agree = true;
+                    }
+                });
+            });
+        if agree {
+            self.confirm_public_repo();
+        } else if decline {
+            self.public_repo_prompt = None;
+        }
+    }
+
+    fn confirm_public_repo(&mut self) {
+        let Some(prompt) = self.public_repo_prompt.take() else {
+            return;
+        };
+        self.config.public_remote_confirmed = Some(prompt.repo.to_string());
+        if let Some(url) = &prompt.remote_url {
+            let _ = init_or_open_local_repo(&self.config.local_repo_path, Some(url));
+        }
+        self.persist_config();
+        self.push_log(
+            LogLevel::Warning,
+            "cloud",
+            format!(
+                "Saves may now be uploaded to the public repository {}.",
+                prompt.repo
+            ),
+        );
+    }
+
     fn render_restore_dialog(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
         let Some(dialog) = self.restore_dialog.as_ref() else {
             return;
@@ -3937,6 +4253,8 @@ impl eframe::App for SaveVaultApp {
 
         self.render_remove_game_prompt(&ctx, &pal);
         self.render_restore_dialog(&ctx, &pal);
+        self.render_public_repo_dialog(&ctx, &pal);
+        self.render_restore_all_dialog(&ctx, &pal);
         self.render_delete_snapshot_dialog(&ctx, &pal);
         self.render_purge_game_dialog(&ctx, &pal);
         self.render_trial_dialog(&ctx, &pal);

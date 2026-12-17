@@ -4,9 +4,10 @@
 use save_game_manager::config::default_config;
 use save_game_manager::git_ops::Revision;
 use save_game_manager::models::{
-    AppConfig, AuthMethod, GameEntry, GameId, Provider, RemoteMode, RemoteUrl, Secret,
-    TrialRevert,
+    AppConfig, AuthMethod, GameEntry, GameId, Provider, RemoteMode, RemoteUrl,
+    SaveRoot, Secret, TrialRevert,
 };
+use save_game_manager::overwrite::RunningGames;
 use save_game_manager::profiles::{ProfileStart, create_profile, switch_profile};
 use save_game_manager::safety::list_safety_backups;
 use save_game_manager::sync_engine::{
@@ -15,7 +16,7 @@ use save_game_manager::sync_engine::{
 use save_game_manager::trial::{
     ChangeKind, RunningGuard, SettleScope, TrialEnd, TrialOptions, apply_checkpoint,
     checkpoint_to_new_profile, checkpoint_trial, end_trial, settle_on_startup,
-    start_trial, trial_changes, trials_root,
+    start_trial, sweep_ended_trials, trial_changes, trials_root,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -183,6 +184,9 @@ fn trial_reverts_to_the_state_before_it_began() {
             .any(|b| b.reason.contains("reverting trial")),
         "the trial's files were zipped before reverting"
     );
+    // The private copy of the old saves stays until the config that no longer lists the
+    // trial is saved; the next job (or this call) removes it.
+    sweep_ended_trials(&cfg);
     assert!(
         !trials_root(&cfg).join("steam_trial_game").exists(),
         "untracked trial leaves nothing behind"
@@ -229,13 +233,23 @@ fn trial_blocks_snapshots_and_other_replacements() {
             &mut cfg,
             &id(),
             &Revision::new(&hashes[1]),
-            RemoteMode::LocalOnly
+            RemoteMode::LocalOnly,
+            RunningGames::Known(&BTreeSet::new())
         )
         .is_err()
     );
     let profile =
         create_profile(&mut cfg, &id(), "Other", "", ProfileStart::Empty).unwrap();
-    assert!(switch_profile(&mut cfg, &id(), &profile, RemoteMode::LocalOnly).is_err());
+    assert!(
+        switch_profile(
+            &mut cfg,
+            &id(),
+            &profile,
+            RemoteMode::LocalOnly,
+            RunningGames::Known(&BTreeSet::new())
+        )
+        .is_err()
+    );
     assert_eq!(
         read(&dir.join("slot1.sav")),
         "v1 played",
@@ -419,7 +433,14 @@ fn trial_result_can_be_saved_as_a_new_profile() {
     assert_eq!(cfg.games[0].active_profile, "alt_ending");
     assert_eq!(read(&dir.join("slot1.sav")), "v1 alt ending");
     // The main profile still has what it had.
-    switch_profile(&mut cfg, &id(), "", RemoteMode::LocalOnly).unwrap();
+    switch_profile(
+        &mut cfg,
+        &id(),
+        "",
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
     assert_eq!(read(&dir.join("slot1.sav")), "v3");
 }
 
@@ -742,4 +763,188 @@ fn cross_provider_siblings_do_not_receive_trial_files() {
         "GOG sibling must keep v2 during Steam's trial"
     );
     assert_eq!(read(&steam_dir.join("slot.sav")), "v1 trial played");
+}
+
+// ---- A trial that is cut short, or ended on a stale config ------------------------------
+
+fn extra_folder(name: &str, path: PathBuf, enabled: bool) -> SaveRoot {
+    SaveRoot {
+        id: name.to_string(),
+        label: name.to_string(),
+        path,
+        enabled,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn reverting_leaves_a_folder_alone_that_was_off_when_the_trial_began() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _dir, hashes) = setup(tmp.path());
+    let settings = tmp.path().join("settings");
+    cfg.games[0]
+        .extra_roots
+        .push(extra_folder("settings", settings.clone(), false));
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
+    // Meanwhile the player switches that folder on, and it holds files SaveVault never saw.
+    cfg.games[0].extra_roots[0].enabled = true;
+    write(&settings.join("video.ini"), "mine");
+
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+
+    assert_eq!(read(&settings.join("video.ini")), "mine");
+}
+
+#[test]
+fn reverting_leaves_a_folder_alone_whose_drive_was_unplugged_when_the_trial_began() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _dir, hashes) = setup(tmp.path());
+    let on_usb = tmp.path().join("usb_saves");
+    cfg.games[0]
+        .extra_roots
+        .push(extra_folder("usb", on_usb.clone(), true));
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
+    // The drive is plugged in again while the trial runs.
+    write(&on_usb.join("slot.sav"), "on the usb drive");
+
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+
+    assert_eq!(read(&on_usb.join("slot.sav")), "on the usb drive");
+}
+
+#[test]
+fn a_trial_can_still_be_reverted_when_the_end_never_reached_the_saved_config() {
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, dir, hashes) = setup(tmp.path());
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
+    let config_on_disk = cfg.clone();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    // The process stopped before the new config was saved: the old one still lists the trial.
+    let mut stale = config_on_disk;
+
+    let second = end_trial(
+        &mut stale,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    );
+
+    assert!(second.is_ok(), "{second:?}");
+    assert!(stale.games[0].trial.is_none());
+    assert_eq!(read(&dir.join("slot1.sav")), "v3");
+}
+
+#[test]
+fn a_trial_started_but_never_recorded_comes_back_at_the_next_job() {
+    use save_game_manager::instance::JobLock;
+    use save_game_manager::overwrite::{RecoveryOutcome, recover_interrupted};
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, dir, hashes) = setup(tmp.path());
+    let config_on_disk = cfg.clone();
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
+    assert_eq!(read(&dir.join("slot1.sav")), "v1");
+    // The process stopped before the config that lists the trial was saved.
+    let mut restarted = config_on_disk;
+    assert!(restarted.games[0].trial.is_none());
+    let lock = JobLock::try_acquire_at(&tmp.path().join("job.lock")).unwrap();
+
+    let report = recover_interrupted(
+        &mut restarted,
+        &lock,
+        RunningGames::Known(&BTreeSet::new()),
+    );
+
+    assert!(report.config_changed);
+    assert_eq!(report.notices.len(), 1, "{report:?}");
+    assert_eq!(report.notices[0].outcome, RecoveryOutcome::TrialRestored);
+    assert!(restarted.games[0].trial.is_some());
+    // The older save is not backed up as the newest one; reverting puts v3 back.
+    let outcome = sync(&mut restarted);
+    assert_eq!(outcome.skipped, vec![(id(), SkipReason::TrialActive)]);
+    end_trial(
+        &mut restarted,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    assert_eq!(read(&dir.join("slot1.sav")), "v3");
+}
+
+#[test]
+fn an_ended_trial_does_not_come_back_at_the_next_job() {
+    use save_game_manager::instance::JobLock;
+    use save_game_manager::overwrite::recover_interrupted;
+    let tmp = TempDir::new().unwrap();
+    let (mut cfg, _dir, hashes) = setup(tmp.path());
+    start_trial(
+        &mut cfg,
+        &id(),
+        &Revision::new(&hashes[0]),
+        opts(TrialRevert::Manual, false),
+    )
+    .unwrap();
+    end_trial(
+        &mut cfg,
+        &id(),
+        TrialEnd::Revert,
+        RunningGuard::IgnoreRunning,
+        RemoteMode::LocalOnly,
+    )
+    .unwrap();
+    let lock = JobLock::try_acquire_at(&tmp.path().join("job.lock")).unwrap();
+
+    let report =
+        recover_interrupted(&mut cfg, &lock, RunningGames::Known(&BTreeSet::new()));
+
+    assert!(report.notices.is_empty(), "{report:?}");
+    assert!(cfg.games[0].trial.is_none());
+    assert!(!trials_root(&cfg).join("steam_trial_game").exists());
 }

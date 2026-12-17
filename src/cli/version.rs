@@ -1,6 +1,8 @@
 //! Per-game version tracking configuration and inspection: `--versions`, `--game-version`.
 
-use super::{CliError, CliResult, Exit, Output, arg, find_game_id, load, print_json};
+use super::{
+    CliError, CliResult, Exit, Output, arg, find_game_id, load_for_update, print_json,
+};
 use crate::context::AppContext;
 use crate::detect::version::detect_installed_version_with_meta;
 use crate::game_version::{
@@ -99,31 +101,33 @@ pub(super) fn print_versions(
         return Ok(Exit::Success);
     }
 
-    println!(
+    outln!(
         "{} - profile \"{}\"",
         game.name,
         game.profile_name(&profile_id)
     );
-    println!("Version tracking: {}", game.version_tracking.display_name());
+    outln!("Version tracking: {}", game.version_tracking.display_name());
     match installed {
         Some(v) => {
-            println!("Installed: {} ({})", v.name, v.source.display_name());
+            outln!("Installed: {} ({})", v.name, v.source.display_name());
         }
         None if game.version_tracking != VersionTracking::Off => {
-            println!("Installed: not reported by launcher");
+            outln!("Installed: not reported by launcher");
         }
         None => {}
     }
 
     if versions.is_empty() {
-        println!("No version-tagged snapshots recorded yet.");
+        outln!("No version-tagged snapshots recorded yet.");
         return Ok(Exit::Success);
     }
 
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  {:<28} {:>9}  {:<25}  CHECKPOINT",
-        "VERSION", "SNAPSHOTS", "NEWEST"
+        "VERSION",
+        "SNAPSHOTS",
+        "NEWEST"
     );
     for entry in versions {
         let ver_label = if entry.version.key.as_str() == entry.version.name {
@@ -136,9 +140,12 @@ pub(super) fn print_versions(
             .as_deref()
             .map(|h| &h[..h.len().min(7)])
             .unwrap_or("-");
-        println!(
+        outln!(
             "  {:<28} {:>9}  {:<25}  {}",
-            ver_label, entry.snapshot_count, entry.newest_timestamp, cp
+            ver_label,
+            entry.snapshot_count,
+            entry.newest_timestamp,
+            cp
         );
     }
     Ok(Exit::Success)
@@ -164,7 +171,7 @@ pub(super) fn run_game_version(
         ));
     }
 
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let id = find_game_id(&config, game_arg)?;
     let idx = config
         .games
@@ -193,7 +200,7 @@ pub(super) fn run_game_version(
         }
     }
 
-    ctx.config_store().save(&config_path, &config)?;
+    loaded.save(ctx, &config)?;
     let game = &config.games[idx];
     let installed = resolved_installed_version(&config, game);
 
@@ -210,21 +217,21 @@ pub(super) fn run_game_version(
 
     match game.version_tracking {
         VersionTracking::Off => {
-            println!("{}: version tracking turned off.", game.name);
+            outln!("{}: version tracking turned off.", game.name);
         }
         VersionTracking::Auto => match installed {
-            Some(v) => println!(
+            Some(v) => outln!(
                 "{}: automatic version tracking enabled (currently {} via {}).",
                 game.name,
                 v.name,
                 v.source.display_name()
             ),
-            None => println!(
+            None => outln!(
                 "{}: automatic version tracking enabled (launcher has not reported a version).",
                 game.name
             ),
         },
-        VersionTracking::Manual => println!(
+        VersionTracking::Manual => outln!(
             "{}: version set manually to '{}'.",
             game.name,
             game.manual_version.as_deref().unwrap_or("")

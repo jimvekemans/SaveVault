@@ -21,6 +21,11 @@ pub const BUILTIN_EXCLUDES: &[&str] = &[
     "**/.DS_Store",
     "*.sgm.bak",
     "**/*.sgm.bak",
+    // Half-written files SaveVault itself leaves behind when a crash interrupts a save or restore.
+    "*.sgm_tmp",
+    "**/*.sgm_tmp",
+    "*.sgm_restore_tmp",
+    "**/*.sgm_restore_tmp",
 ];
 
 /// Returns true when `s` contains glob metacharacters.
@@ -127,6 +132,11 @@ impl PathFilter {
             include: PatternSet::new(include),
             exclude: PatternSet::new(exclude),
         }
+    }
+
+    /// True when an exclude pattern names `rel` itself or one of its parent folders.
+    pub fn excludes(&self, rel: &str) -> bool {
+        self.exclude.matches(rel)
     }
 
     /// True when every file is included (no include patterns).

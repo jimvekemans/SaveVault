@@ -116,7 +116,10 @@ pub(crate) fn health_color(health: &GameHealth, pal: &JizihubPalette) -> egui::C
         | GameHealth::NeverBackedUp
         | GameHealth::Running
         | GameHealth::Trial => pal.accent_text,
-        GameHealth::Conflict | GameHealth::NeedsReview => pal.warn_fg,
+        GameHealth::Conflict
+        | GameHealth::NeedsReview
+        | GameHealth::Incomplete
+        | GameHealth::RestoreInterrupted => pal.warn_fg,
         GameHealth::NoSavesYet
         | GameHealth::NotInstalled
         | GameHealth::Unavailable
@@ -133,7 +136,13 @@ pub(crate) fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
 }
 
 pub(crate) fn needs_attention(health: &GameHealth) -> bool {
-    matches!(health, GameHealth::Conflict | GameHealth::NeedsReview)
+    matches!(
+        health,
+        GameHealth::Conflict
+            | GameHealth::NeedsReview
+            | GameHealth::Incomplete
+            | GameHealth::RestoreInterrupted
+    )
 }
 
 impl SaveVaultApp {

@@ -11,3 +11,7 @@ configuration state to <FILE> instead of writing live config.json/secrets.json:
 
 When `--detect` runs without `--preview-file`, the plan is written under:
   <log_dir>/preview/detect.plan.json
+
+--preview-file works with --scan and --detect only. Any other command refuses it
+(exit code 2) and changes nothing: a restore, delete or import cannot be
+previewed yet, and running it for real behind a "preview" would be worse.

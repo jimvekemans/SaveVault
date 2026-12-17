@@ -1,6 +1,8 @@
 //! Finding games: `--scan`, `--detect`, `--protect`, `--launch`, `--update-db`, `--import-db`.
 
-use super::{CliResult, Exit, arg, ensure_db, find_game_id, load, load_db};
+use super::{
+    CliResult, Exit, arg, ensure_db, find_game_id, load, load_db, load_for_update,
+};
 use crate::context::AppContext;
 use crate::detect::db::{
     Refresh, UpdateOutcome, import_manifest_file, update_database,
@@ -18,8 +20,7 @@ use anyhow::Context;
 use std::path::Path;
 
 pub(super) fn run_scan(ctx: &AppContext) -> CliResult<Exit> {
-    let config_path = &ctx.paths().config_path;
-    let mut config = ctx.config_store().load(config_path)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let db = ensure_db(ctx, &config);
     let scanned = scan_installed_games(
         &config.provider_libraries,
@@ -30,21 +31,21 @@ pub(super) fn run_scan(ctx: &AppContext) -> CliResult<Exit> {
 
     let summary = merge_scan_results(&mut config, scanned);
     print_scan_summary(&config, &summary);
-    ctx.config_store().save(config_path, &config)?;
-    println!("\n{}", ctx.config_store().describe_save(&config));
+    loaded.save(ctx, &config)?;
+    outln!("\n{}", ctx.config_store().describe_save(&config));
     Ok(Exit::Success)
 }
 
 fn print_scanned_games(config: &AppConfig, scanned: &[(GameEntry, Detection)]) {
     let discovered_accounts = gather_steam_accounts(&config.provider_libraries);
-    println!("Installed games found: {}\n", scanned.len());
+    outln!("Installed games found: {}\n", scanned.len());
     for (game, detection) in scanned {
         let mark = if detection.info.confidence >= AUTO_ENABLE_CONFIDENCE {
             "ok "
         } else {
             " ? "
         };
-        println!(
+        outln!(
             "[{mark}] [{:<10}] {:<44} {:>3}%  {}",
             game.provider.display_name(),
             game.name,
@@ -74,7 +75,7 @@ fn print_detected_locations(
                 format!("  <{}>", config.format_steam_account(account, persona))
             })
             .unwrap_or_default();
-        println!(
+        outln!(
             "        {} {}{include}{acct_tag}  ({} file(s), {:.1} MB)",
             if i == 0 { "saves:" } else { "  also:" },
             root.path.display(),
@@ -83,22 +84,22 @@ fn print_detected_locations(
         );
     }
     for root in &detection.configs {
-        println!(
+        outln!(
             "        settings: {} ({} file(s))",
             root.path.display(),
             root.stats.files
         );
     }
     for source in &detection.mod_sources {
-        println!("        mods: {} ({})", source.path.display(), source.label);
+        outln!("        mods: {} ({})", source.path.display(), source.label);
     }
     if detection.saves.is_empty() {
-        println!("        {}", detection.info.reason);
+        outln!("        {}", detection.info.reason);
     }
 }
 
 fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
-    println!(
+    outln!(
         "\n{} new game(s), {} located, {} with a better location available, {} need a look.",
         summary.added.len(),
         summary.located.len(),
@@ -108,7 +109,7 @@ fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
     for (id, detection) in &summary.suggestions {
         let game = config.games.iter().find(|g| g.id == id);
         if let (Some(game), Some(root)) = (game, detection.saves.first()) {
-            println!(
+            outln!(
                 "  suggestion for {}:\n      now:    {}\n      better: {}",
                 game.name,
                 game.save_dir.display(),
@@ -129,7 +130,7 @@ fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
                 LARGE_SECONDARY_ROOT_BYTES / 1_048_576
             ),
         };
-        println!(
+        outln!(
             "  new Steam account folder for {game}: {} at {}{note}",
             config.format_steam_account(&added.account, None),
             added.path.display()
@@ -139,7 +140,7 @@ fn print_scan_summary(config: &AppConfig, summary: &ScanSummary) {
 
 pub(super) fn run_protect(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
     let needle = arg(args, 1, "game or provider")?.to_lowercase();
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let db = load_db(ctx);
     let scanned = scan_installed_games(
         &config.provider_libraries,
@@ -158,8 +159,8 @@ pub(super) fn run_protect(ctx: &AppContext, args: &[String]) -> CliResult<Exit> 
             config.games.push(game);
         }
     }
-    ctx.config_store().save(&config_path, &config)?;
-    println!(
+    loaded.save(ctx, &config)?;
+    outln!(
         "Protected {} matching game(s): {}",
         added.len(),
         added.join(", ")
@@ -182,17 +183,17 @@ pub(super) fn run_launch(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
         game,
         BridgeLifetime::EndsWithRetroArch,
     )?;
-    println!("Launched {} in RetroArch (PID {pid}).", game.name);
+    outln!("Launched {} in RetroArch (PID {pid}).", game.name);
     Ok(Exit::Success)
 }
 
 pub(super) fn run_update_db(ctx: &AppContext) -> CliResult<Exit> {
     match update_database(&ctx.paths().db_dir, Refresh::Now)? {
         UpdateOutcome::Updated { games } => {
-            println!("Save location database updated: {games} games.")
+            outln!("Save location database updated: {games} games.")
         }
         UpdateOutcome::NotModified | UpdateOutcome::Fresh => {
-            println!("Save location database is already current.")
+            outln!("Save location database is already current.")
         }
     }
     Ok(Exit::Success)
@@ -201,6 +202,6 @@ pub(super) fn run_update_db(ctx: &AppContext) -> CliResult<Exit> {
 pub(super) fn run_import_db(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
     let manifest = Path::new(arg(args, 1, "manifest file")?);
     let games = import_manifest_file(manifest, &ctx.paths().db_dir)?;
-    println!("Save location database built from file: {games} games.");
+    outln!("Save location database built from file: {games} games.");
     Ok(Exit::Success)
 }

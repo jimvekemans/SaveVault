@@ -1,12 +1,14 @@
 //! Bringing saves in: `--import-ludusavi`, `--reinstate`.
 
 use super::{
-    CliResult, Exit, Output, arg, find_game_id, load, print_json, running_game_ids,
+    CliResult, Exit, Output, arg, find_game_id, load, load_for_update, print_json,
+    running_game_ids,
 };
 use crate::context::AppContext;
 use crate::detect::db::title_key_variants;
 use crate::ludusavi_import::{LudusaviGame, import_into_game, list_games, plan_import};
 use crate::models::{AppConfig, GameId};
+use crate::overwrite::RunningGames;
 use crate::portability::reinstate_full_structure;
 use crate::sync_engine::{SyncOptions, sync_games};
 use anyhow::{Context, Result, bail};
@@ -59,19 +61,19 @@ fn print_ludusavi_backups(
         return print_json(&serde_json::json!({ "games": rows }));
     }
     if backups.is_empty() {
-        println!(
+        outln!(
             "No Ludusavi backups found in {} (looked for folders with a mapping.yaml).",
             folder.display()
         );
         return Ok(());
     }
-    println!("{} game(s) in {}:", backups.len(), folder.display());
+    outln!("{} game(s) in {}:", backups.len(), folder.display());
     for backup in backups {
         let target = match tracked_game_for(&config, &backup.name) {
             Some(id) => format!("-> {id}"),
             None => "(no tracked game with this name)".to_string(),
         };
-        println!(
+        outln!(
             "  {:<40} {:>4} file(s) {:>10}  {}  {target}",
             backup.name,
             backup.files,
@@ -82,7 +84,7 @@ fn print_ludusavi_backups(
                 .unwrap_or_default(),
         );
     }
-    println!("\nImport one with: --import-ludusavi <FOLDER> <LUDUSAVI_GAME> [GAME]");
+    outln!("\nImport one with: --import-ludusavi <FOLDER> <LUDUSAVI_GAME> [GAME]");
     Ok(())
 }
 
@@ -94,7 +96,7 @@ fn import_ludusavi_backup(
     backup_name: &str,
     output: Output,
 ) -> Result<()> {
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let wanted = backup_name.to_lowercase();
     let source = backups
         .iter()
@@ -116,7 +118,8 @@ fn import_ludusavi_backup(
             format!("No tracked game is called '{}'. Name the target game as a third argument.", source.name)
         })?,
     };
-    if running_game_ids(&config).contains(&id) {
+    let running_ids = running_game_ids(&config);
+    if running_ids.contains(&id) {
         bail!(
             "That game is running. Close it first, or it will overwrite the imported saves."
         );
@@ -128,7 +131,7 @@ fn import_ludusavi_backup(
         .context("game vanished")?;
     let plan = plan_import(&source.dir, target)?;
     if output == Output::Text {
-        println!(
+        outln!(
             "Importing \"{}\" into {}: {} file(s) fit, {} do not.",
             source.name,
             target.name,
@@ -136,10 +139,11 @@ fn import_ludusavi_backup(
             plan.unmatched.len()
         );
         for path in plan.unmatched.iter().take(20) {
-            println!("  left out  {path}");
+            outln!("  left out  {path}");
         }
     }
-    let outcome = import_into_game(&config, &source.dir, &id)?;
+    let outcome =
+        import_into_game(&config, &source.dir, &id, RunningGames::Known(&running_ids))?;
     // Record the imported state as a snapshot so it shows up in the timeline.
     let options = SyncOptions {
         remote: config.remote_mode(),
@@ -147,7 +151,7 @@ fn import_ludusavi_backup(
         ..Default::default()
     };
     let snapshot = sync_games(&mut config, std::slice::from_ref(&id), options);
-    ctx.config_store().save(&config_path, &config)?;
+    loaded.save(ctx, &config)?;
     match output {
         Output::Json => print_json(
             &serde_json::json!({ "import": outcome, "snapshot": snapshot.as_ref().ok() }),
@@ -160,7 +164,7 @@ fn import_ludusavi_backup(
                 ),
                 None => String::new(),
             };
-            println!("Imported {} file(s).{previous}", outcome.restored);
+            outln!("Imported {} file(s).{previous}", outcome.restored);
         }
     }
     snapshot?;
@@ -168,13 +172,32 @@ fn import_ludusavi_backup(
 }
 
 pub(super) fn run_reinstate(ctx: &AppContext, source: Option<&str>) -> CliResult<Exit> {
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let fallback = ctx.paths().data_dir.join("restored_saves");
-    let outcome = reinstate_full_structure(&mut config, source, &fallback)?;
-    ctx.config_store().save(&config_path, &config)?;
-    println!(
+    let running_ids = running_game_ids(&config);
+    let outcome = reinstate_full_structure(
+        &mut config,
+        source,
+        &fallback,
+        RunningGames::Known(&running_ids),
+    )?;
+    loaded.save(ctx, &config)?;
+    outln!(
         "Re-instated {} game(s), restored {} file(s), and imported {} save state label(s).",
-        outcome.games_reinstated, outcome.files_restored, outcome.labels_restored
+        outcome.games_reinstated,
+        outcome.files_restored,
+        outcome.labels_restored
     );
-    Ok(Exit::Success)
+    for (game, reason) in &outcome.skipped {
+        outln!("  left alone  {game}: {reason}");
+    }
+    if outcome.skipped.is_empty() {
+        outln!("The files that were replaced are in the safety backups folder.");
+        Ok(Exit::Success)
+    } else {
+        outln!(
+            "Close those games (or finish what they wait for) and run --reinstate again."
+        );
+        Ok(Exit::NeedsAttention)
+    }
 }

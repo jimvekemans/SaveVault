@@ -58,7 +58,15 @@ format Ludusavi uses); that file then says where its saves are and wins over the
 **Registry saves.** Some Windows games keep progress in the registry instead of files. For
 those, SaveVault exports just the game's keys into a small folder of its own and tracks that
 like any save folder; after a restore the keys are written back. In a Wine / Proton prefix
-only the game's sections of `user.reg` / `system.reg` are touched.
+only the game's sections of `user.reg` / `system.reg` are touched, and a snapshot with no export for one of those files (one made on Windows has none) leaves it alone.
+
+**Files SaveVault cannot read.** A file or folder it may not read (a permission problem, a share
+that dropped off the network) is never backed up as a deletion: its last saved copy stays in the
+snapshot, everything readable is still backed up, a warning names the place, and the game shows
+**Incomplete** instead of Protected (`--status` lists the places). A restore or a safety zip that
+would have to skip such a place stops instead. Git settings in a save folder (`.gitignore`,
+`.gitattributes`) or in your global git configuration never change what is stored: the
+repository is told to keep every file, byte for byte.
 
 **Symbolic links** inside a save folder are followed, and a restore writes through them.
 A link whose target is gone is reported. When two games track the same whole folder, SaveVault
@@ -77,14 +85,28 @@ Steam account IDs in Settings > Steam accounts.
   Games that are running are left alone until they exit.
 - The **Timeline** shows every snapshot with time, PC, label and what changed. Restoring shows a
   preview first (files replaced / brought back / removed, and mod differences).
-- **Nothing overwrites live saves without a backup.** Restores, profile switches and incoming
-  cloud saves first zip the current files into `safety_backups/`, and "Put back" undoes them.
+- **Nothing overwrites live saves without a backup.** Restores, profile switches, imports,
+  "Restore All" (which asks first), copies between stores and incoming cloud saves first zip the
+  current files into `safety_backups/` (named in UTC), and "Put back" undoes them. The zip holds
+  every file that is about to be replaced, even one your exclude rules leave out of backups. If
+  the zip cannot be made, nothing changes. A game that is running, in a trial, or whose drive is
+  not there is left alone. A file is deleted only when the zip or the repository holds it: names
+  no zip can hold and files like `.gitkeep` stay and are listed in a warning (with safety backups
+  switched off, only files the repository holds are deleted). Files are written next to their
+  target and renamed, so a half-written save never exists. If SaveVault stops halfway, the next
+  job puts the files back from the zip, unless you changed them since (then they stay and the zip
+  is kept). It waits, and says so once, while the game is open or the drive is unplugged; until
+  then the game is not backed up and nothing else is put on it. A file that existed and has no
+  copy is never deleted by this: it is named instead. With no zip the game shows **Restore
+  interrupted** and waits until you restore a snapshot. A profile switch that finished but was
+  never recorded in the settings is undone the same way, so the files and the active profile
+  always agree.
   (Direct text edits in the Save Editor write atomically and can optionally keep an in-place
   `<file>.sgm.bak` copy, which is excluded from git sync.)
 - **Use a save temporarily**: pick **Use temporarily…** on any snapshot in the **Timeline** to
   try it for a while and return to the saves that were live before — either **when the game
   closes**, **when SaveVault closes**, or **only when you press Revert**. Unsaved live progress is
-  snapshotted first and archived under `trials/` (never pruned). While a trial is active, backups
+  snapshotted first and archived under `trials/` (never pruned until the trial is over and saved). Only the save folders that existed when the trial began are put back. If SaveVault stops before the trial is on record, it comes back at the next start. While a trial is active, backups
   and sync for that game pause until you **Revert now** or **Keep this state**. Optionally tick
   **Track the game's changes** to store local-only checkpoints and file-level diffs (`+`/`~`/`-`)
   on this PC that you can inspect, put back, or save as a new profile afterwards.
@@ -206,7 +228,7 @@ save_game_manager                       open the desktop app
   --profiles <GAME>                     list profiles
   --new-profile <GAME> <NAME>           create an empty profile
   --switch-profile <GAME> <PROFILE>     swap the live saves to another profile
-  --reinstate [REPO_OR_PATH]            rebuild games and saves from a repository
+  --reinstate [REPO_OR_PATH]            rebuild games and saves from a repository (running games are skipped)
   --wrap <GAME> -- <command...>         newest saves here, run the game, snapshot when it closes
   --import-ludusavi <FOLDER> [...]      list / import backups made by Ludusavi
   --compact-history <DAYS>              fold snapshots older than DAYS into one (labelled ones stay)
@@ -214,18 +236,46 @@ save_game_manager                       open the desktop app
                                         use a snapshot temporarily (with auto-revert + change log)
   --trial-status [GAME]                 show active trials and tracked changes
   --trial-end <GAME> [--keep] [--force] revert (default) or keep the trial's saves
+  --allow-public-repo                   with --sync*, --wrap: upload to a PUBLIC GitHub repository anyway
   --json                                JSON on stdout for --status, --sync*, --history, --versions,
                                         --game-version, --restore, --wrap, --compact-history,
-                                        --import-ludusavi, --trial-start, --trial-status, --trial-end
+                                        --import-ludusavi, --trial-start, --trial-status, --trial-end,
+                                        --doctor, --explain-config, --delete-snapshot, --delete-backup
+  --config <FILE>                       use another config.json (the file must exist)
+  --preview-file <FILE>                 only with --scan / --detect: write the plan, change nothing
 ```
+
+Every command checks its command line before it does anything: an unknown option, an option the
+command does not take (`--json` on `--pull`, `--preview-file` on `--restore`), a missing or extra
+argument, or a `--config` that names no file ends with exit code `2` and changes nothing. To start
+a new settings file, point `SAVEVAULT_CONFIG` at it.
 
 Environment: `SAVEVAULT_DATA_DIR` overrides SaveVault's own data directory (default `~/.local/share/save_game_manager`).
 
-Exit codes: `0` done, `1` error, `2` unknown option, `3` done but something needs you (a save
-conflict, a failed upload, or a game that could not be saved). `--wrap` returns the wrapped game's
-own exit code (or `3` if the game exited with `0` and pre/post sync failed or needs attention).
+Exit codes: `0` done, `1` error, `2` usage error, `3` done but something needs you (a save
+conflict, a failed upload, a game that could not be saved, cloud sync switched on without a usable
+sign-in, or a public GitHub repository that was not uploaded to), `130` stopped with Ctrl-C.
+`--wrap` returns the wrapped game's own exit code (or `3` if the game exited with `0` and pre/post
+sync failed or needs attention).
 Commands that change the config or the repository wait for a running SaveVault window or another
-command to finish first.
+command to finish first. They all meet at one lock file in SaveVault's data folder, next to the
+repository, so a cron job and the desktop session cannot work on it at once, even without
+`XDG_RUNTIME_DIR` (a release before this one kept the lock there; both are taken during an upgrade).
+Settings are saved as *edits*: a command, or a job in the window, changes only what it changed, so
+a game you add, a folder you move or a switch you flip while it runs is kept. Closing the window
+during a job waits for the job and closes by itself when it is done.
+
+`--sync*` and `--wrap` stop at the next game on Ctrl-C (what was done is kept, nothing is uploaded,
+exit `130`); a second Ctrl-C stops at once. With `--wrap`, a Ctrl-C that ended the game does not
+cancel the backup that follows. A closed output (`--sync-all | head`) is ignored: the job finishes
+and ends with its own exit code. A settings file written by a newer SaveVault is never changed or
+moved aside: every command, and the window, say so and leave it alone.
+
+**Public repositories.** Before saves are uploaded to GitHub, SaveVault asks GitHub whether the
+repository is private. A public one is not uploaded to: the backup is made on this PC, `--sync*`
+exits with `3`, and the window asks. Confirm in the window, or run once with `--allow-public-repo`;
+the answer is kept for that repository. When GitHub cannot be asked (offline, a token without the
+right scope) the upload goes ahead with a warning.
 
 ### Using it from a launcher
 
@@ -288,20 +338,23 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| `src/app/` | UI: `mod.rs` (state, job system, top bar, dialogs), `games.rs` (list, Overview / Timeline / Profiles / Folders & Mods / Controls & KBM / More), `trial_ui.rs` (temporary trial dialog, active banner, close guard, change log), `kbm_ui.rs`, `settings.rs`, `import.rs`, `editor.rs`, `logs.rs`. Every operation runs as a background job on a copy of the configuration. |
-| `src/cli/` | Command line: `mod.rs` (dispatch, `--help`, job locking), `scan.rs`, `status.rs`, `sync.rs` (`--sync*`, `--wrap`, `--pull`), `history.rs`, `import.rs` (`--reinstate`, `--import-ludusavi`), `trial.rs` (`--trial-*` and `--wrap` trial settlement). |
+| `src/app/` | UI: `mod.rs` (state, job system, top bar, dialogs), `games.rs` (list, Overview / Timeline / Profiles / Folders & Mods / Controls & KBM / More), `trial_ui.rs` (temporary trial dialog, active banner, close guard, change log), `job_rules.rs` (what a panicked job and a close request during a job mean), `kbm_ui.rs`, `settings.rs`, `import.rs`, `editor.rs`, `logs.rs`. Every operation runs as a background job on a copy of the configuration. |
+| `src/cli/` | Command line: `mod.rs` (`--help`, job locking), `commands.rs` (the table every command is read from: options, arguments, lock, preview, JSON), `console.rs` (printing that survives a closed pipe), `interrupt.rs` (Ctrl-C), `scan.rs`, `status.rs`, `sync.rs` (`--sync*`, `--wrap`, `--pull`), `history.rs`, `import.rs` (`--reinstate`, `--import-ludusavi`), `trial.rs` (`--trial-*` and `--wrap` trial settlement). |
 | `src/detect/` | Detection: `db.rs` (ETag download + compact gzip index), `title.rs` (fuzzy matching), `template.rs` (prefix-aware, case-insensitive templates), `heuristics.rs` (smart scan + session learning), `mods.rs` (mod fingerprints), `mod.rs` (orchestration). |
 | `src/providers.rs`, `src/launchers/` | Launcher scanning (Steam incl. binary `shortcuts.vdf`, Heroic stores, Legendary, Epic v1/v2, GOG, Lutris, Bottles, Faugus, EA app, Ubisoft Connect, Microsoft Store, Rockstar, Battle.net, Humble; delegates RetroArch to `src/retroarch/`). |
 | `src/retroarch/`, `src/kbm/`, `src/bin/retroarch_mkb_bridge.rs` | RetroArch playlist/ROM discovery, core/override resolution, reversible per-game `.cfg`/`.opt` fencing, KBM profile registry, and the Linux `evdev`/`uinput` mouse-look bridge. |
 | `src/sync_engine.rs` | Fingerprints, the sync decision table, mirroring, restore + preview, conflicts, cloud catalog, history compaction, health states. |
 | `src/git_ops.rs` | Non-interactive git: no hooks / signing / line-ending conversion, credentials via environment and scoped to `github.com`, per-game integration of remote history, history compaction, extraction without touching the working tree. |
+| `src/live_files.rs` | The files a save folder holds right now, plus every place that could not be read (kept apart from "no files"). |
+| `src/overwrite/` | `LiveOverwrite`, the one way saves are replaced or deleted: refusals, safety zip, atomic writes, deletion only of files a backup holds, the recovery note and its roll-back at the next job. |
 | `src/profiles.rs` | Create / switch / rename / delete profiles. |
 | `src/trial.rs` | Temporary snapshot trials, dedicated `origin.zip` rollback, local-only checkpoint diffs, startup settlement. |
-| `src/safety.rs` | Safety zips with retention; zip / tar extraction that cannot escape its destination. |
+| `src/safety.rs` | Safety zips with retention (UTC, collision-free names; refused when a place cannot be read); undo from a safety zip; zip / tar extraction that cannot escape its destination, bounded unless the archive lies in SaveVault's own folders. |
 | `src/registry.rs` | Per-game Wine/Proton (`user.reg`/`system.reg`) and native Windows registry export/restore. |
 | `src/ludusavi_import.rs` | Inspect and import Ludusavi backup folders/zips (full + differential) into tracked games. |
 | `src/watcher.rs` | Recognises running games from process command lines; session tracking; periodic save-change polling. |
-| `src/config.rs`, `src/models.rs`, `src/instance.rs` | Data models (`Provider`, `GameId`, `AppConfig`), atomic `0600` config writes, schema migration with secret-redacted backup, credentials in `secrets.json`, cross-process `flock` locks. |
+| `src/config.rs`, `src/config/edits.rs`, `src/models.rs`, `src/instance.rs` | Data models (`Provider`, `GameId`, `AppConfig`), atomic `0600` config writes, schema migration with secret-redacted backup (a newer schema is refused, never rewritten), credentials in `secrets.json`, `ConfigEdits` (what a job changed, put onto the current settings), cross-process `flock` locks (job lock beside the repository). |
+| `src/remote_guard.rs` | Reads whether the GitHub repository is private before saves are uploaded; refuses a public one unless confirmed. |
 | `src/steam_accounts.rs` | Steam3 AccountID / SteamID64 canonicalization, `loginusers.vdf` / `userdata` discovery, and multi-account save subfolder splitting. |
 | `src/pattern.rs` | Include / exclude matching (globs, case-insensitive, built-in excludes incl. `.sgm.bak`). |
 | `src/chunker.rs`, `src/portability.rs`, `src/save_editor.rs`, `src/auth.rs`, `src/autostart.rs`, `src/theme.rs`, `src/logo.rs` | Large-file splitting, imports and reinstatement, atomic save viewer/editor, GitHub auth, login autostart (AppImage-aware), visuals. |
@@ -332,7 +385,9 @@ Repositories written by earlier versions are read as-is: nothing is moved.
 | `~/.local/share/save_game_manager/registry/` | staged registry exports per game |
 | `~/.local/share/save_game_manager/restored_saves/` | default fallback directory when reinstating unmapped games |
 | `~/.local/share/save_game_manager/savevault.log` | activity log (rotated at 2 MB on startup) |
-| `$XDG_RUNTIME_DIR/savevault-*.lock` | cross-process background / job lock files |
+| `~/.local/share/save_game_manager/savevault-job.lock` | the job lock, beside the repository (older releases kept it in `$XDG_RUNTIME_DIR`, which is still taken) |
+| `$XDG_RUNTIME_DIR/savevault-background.lock` | which window runs automatic work |
+| `~/.config/save_game_manager/config.json.lock` | held for the moment the settings are read, changed and written back |
 
 ---
 
@@ -374,14 +429,20 @@ copy (`save_game_manager --check-git` shows which git it uses and tests it):
 | Windows zip | MinGit from Git for Windows, in `git\` next to the exe | `$MinGit*` in `scripts/build_windows.ps1` |
 | macOS app | git built from the kernel.org source for both processors, in `Contents/Resources/git` (kept in `target/macos-git`) | `GIT_VERSION` / `GIT_SHA256` in `scripts/build_macos.sh` |
 
-Bump the pins (version and SHA-256 together) for git security releases.
+Bump the pins (version and SHA-256 together) for git security releases. The AppImage build also
+downloads `appimagetool`, pinned to a release and checked against its SHA-256 before it is run
+(`APPIMAGETOOL_TAG` / `APPIMAGETOOL_SHA256` in `scripts/build_appimage.sh`; GitHub shows the digest
+of each release asset). All release builds use `cargo ... --locked`, so `Cargo.lock` decides which
+dependencies go in.
 
 Releases: pushing a tag such as `v1.0.0` (or `v1.0.0-rc.1` for a pre-release) runs
 `.github/workflows/release.yml`, which builds all three packages on GitHub Actions, smoke-tests
 them (the AppImage also offline under X11, as AppImageHub tests it; each package's bundled
-git with no system git reachable) and publishes them as a GitHub release. Run by hand from the
-Actions tab on a branch, it builds and smoke-tests without publishing. `.github/workflows/ci.yml` runs clippy and the tests on Linux, Windows and macOS
-for every push to `main`.
+git with no system git reachable) and publishes them as a GitHub release together with a
+`SHA256SUMS` file (`sha256sum --check --ignore-missing SHA256SUMS`). Nothing is published unless the
+tag matches the version in `Cargo.toml` and `.github/workflows/ci.yml` (format, clippy and the tests
+on Linux, Windows and macOS, also run for every push to `main`) passes for the tagged commit. Run by
+hand from the Actions tab on a branch, the release workflow builds and smoke-tests without publishing.
 
 ## Testing
 

@@ -2,8 +2,8 @@
 //! sync commands do about a trial.
 
 use super::{
-    CliError, CliResult, Exit, Output, arg, find_game_id, load, print_json,
-    running_game_ids,
+    CliError, CliResult, Exit, Loaded, Output, arg, find_game_id, load,
+    load_for_update, print_json, running_game_ids,
 };
 use crate::context::AppContext;
 use crate::detect::version::detect_installed_version_with_meta;
@@ -116,7 +116,7 @@ pub(super) fn run_trial_start(
     }
     let revert = parse_revert(revert_opt)?;
 
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let id = find_game_id(&config, game_arg)?;
     if running_game_ids(&config).contains(&id) {
         return Err(anyhow::anyhow!(
@@ -175,7 +175,7 @@ pub(super) fn run_trial_start(
     if output == Output::Text
         && let Some(m) = &mismatch
     {
-        println!("Warning: {}", m.summary());
+        outln!("Warning: {}", m.summary());
     }
     let opts = TrialOptions {
         revert,
@@ -184,7 +184,7 @@ pub(super) fn run_trial_start(
     };
     let result =
         trial::start_trial(&mut config, &id, &Revision::new(&commit.commit_hash), opts);
-    ctx.config_store().save(&config_path, &config)?;
+    loaded.save(ctx, &config)?;
     let files = result?;
     match output {
         Output::Json => print_json(&serde_json::json!({
@@ -192,7 +192,7 @@ pub(super) fn run_trial_start(
             "version_warning": mismatch.as_ref().map(|m| m.summary()),
             "trial": config.games.iter().find(|g| g.id == id).map(trial_json),
         }))?,
-        Output::Text => println!(
+        Output::Text => outln!(
             "Using {} temporarily ({files} file(s) put in place). It goes back {}. Your own saves were backed up first.",
             trial::describe_commit(&commit),
             revert.display_name()
@@ -224,13 +224,13 @@ pub(super) fn print_trial_status(
         return Ok(Exit::Success);
     }
     if games.iter().all(|g| g.trial.is_none()) {
-        println!("No game is using a save temporarily.");
+        outln!("No game is using a save temporarily.");
         return Ok(Exit::Success);
     }
     for game in games {
         let Some(t) = &game.trial else { continue };
-        println!("{} - using {}", game.name, t.source_label);
-        println!(
+        outln!("{} - using {}", game.name, t.source_label);
+        outln!(
             "  started {} · goes back {}{}{}",
             t.started_at.format("%Y-%m-%d %H:%M UTC"),
             t.revert.display_name(),
@@ -247,15 +247,19 @@ pub(super) fn print_trial_status(
         );
         if t.track_changes {
             for cp in &t.checkpoints {
-                println!(
+                outln!(
                     "  checkpoint {} ({}): {} added, {} changed, {} removed",
-                    cp.n, cp.reason, cp.added, cp.changed, cp.removed
+                    cp.n,
+                    cp.reason,
+                    cp.added,
+                    cp.changed,
+                    cp.removed
                 );
                 for change in trial::trial_changes(&config, game, &t.id, cp.n)
                     .iter()
                     .take(50)
                 {
-                    println!("    {:?} {}", change.kind, change.path);
+                    outln!("    {:?} {}", change.kind, change.path);
                 }
             }
         }
@@ -268,7 +272,7 @@ pub(super) fn run_trial_end(
     args: &[String],
     output: Output,
 ) -> CliResult<Exit> {
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let id = find_game_id(&config, arg(args, 1, "game")?)?;
     let keep = args.iter().any(|a| a == "--keep");
     let force = args.iter().any(|a| a == "--force");
@@ -286,7 +290,7 @@ pub(super) fn run_trial_end(
     };
     let result =
         trial::end_trial(&mut config, &id, end, RunningGuard::IgnoreRunning, remote);
-    ctx.config_store().save(&config_path, &config)?;
+    loaded.save(ctx, &config)?;
     let report = result?;
     match output {
         Output::Json => print_json(&serde_json::json!({
@@ -294,10 +298,10 @@ pub(super) fn run_trial_end(
             "files_put_back": report.files,
             "notes": report.notes,
         }))?,
-        Output::Text if keep => println!(
+        Output::Text if keep => outln!(
             "Kept the saves from the trial; they were backed up as a new snapshot."
         ),
-        Output::Text => println!(
+        Output::Text => outln!(
             "Reverted: {} file(s) from before the trial are back.",
             report.files
         ),
@@ -312,7 +316,7 @@ pub(super) fn run_trial_end(
 
 /// Finishes trials that should already be over (SaveVault was off while they ended).
 /// Used at the start of the sync commands.
-pub(super) fn settle(ctx: &AppContext, config: &mut AppConfig) {
+pub(super) fn settle(ctx: &AppContext, loaded: &Loaded, config: &mut AppConfig) {
     if config.games.iter().all(|g| g.trial.is_none()) {
         return;
     }
@@ -332,19 +336,19 @@ pub(super) fn settle(ctx: &AppContext, config: &mut AppConfig) {
         }
     }
     if !results.is_empty() {
-        let _ = ctx.config_store().save(&ctx.paths().config_path, config);
+        let _ = loaded.save(ctx, config);
     }
 }
 
 /// After a `--wrap`ped game exited: record what it changed and, if asked, revert.
 pub(super) fn after_wrapped_game(ctx: &AppContext, needle: &str) {
     let report = |err: anyhow::Error| eprintln!("SaveVault (trial): {err:#}");
-    let Ok(_lock) = super::job_lock().map_err(|e| report(anyhow::anyhow!("{e}")))
+    let Ok(_lock) = super::job_lock(ctx).map_err(|e| report(anyhow::anyhow!("{e}")))
     else {
         return;
     };
-    let Ok((config_path, mut config)) =
-        load(ctx).map_err(|e| report(anyhow::anyhow!("{e}")))
+    let Ok((loaded, mut config)) =
+        load_for_update(ctx).map_err(|e| report(anyhow::anyhow!("{e}")))
     else {
         return;
     };
@@ -386,5 +390,5 @@ pub(super) fn after_wrapped_game(ctx: &AppContext, needle: &str) {
             t.game_ran = true;
         }
     }
-    let _ = ctx.config_store().save(&config_path, &config);
+    let _ = loaded.save(ctx, &config);
 }

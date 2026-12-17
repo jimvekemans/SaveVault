@@ -1,18 +1,22 @@
 //! Snapshots and cloud sync: `--sync*`, `--wrap`, `--pull`.
 
+use super::commands::Invocation;
 use super::{
-    CliError, CliResult, Exit, Output, find_game_id, job_lock, load, print_json,
-    running_game_ids,
+    CliError, CliResult, Exit, Output, find_game_id, interrupt, job_lock,
+    load_for_update, print_json, running_game_ids,
 };
 use crate::context::AppContext;
 use crate::game_version::{
     mark_saves_written_by_installed, observe_installed_version_with_roots,
     provider_roots_for,
 };
-use crate::models::{AppConfig, GameId, StoreState};
+use crate::models::{AppConfig, GameId, RemoteMode, StoreState};
+use crate::remote_guard::{
+    GitHubApi, RemoteCheck, RepoVisibilityApi, check_remote, public_repository_refusal,
+};
 use crate::sync_engine::{
-    OnError, StorePause, SyncOptions, SyncOutcome, games_due_on_startup,
-    pull_cloud_catalog, sync_games,
+    StorePause, SyncOptions, SyncOutcome, games_due_on_startup, pull_cloud_catalog,
+    sync_games,
 };
 use crate::watcher::{ProcessLister, probes_for, running_games};
 use anyhow::{Context, Result};
@@ -79,15 +83,15 @@ fn needs_attention(outcome: &SyncOutcome) -> bool {
         || outcome.skipped.iter().any(|(_, why)| why.needs_attention())
 }
 
+/// `--sync-all` and `--sync-startup`.
 pub(super) fn run_sync(
-    ctx: &AppContext,
+    inv: &Invocation<'_>,
     selection: Selection<'_>,
-    output: Output,
-    on_error: OnError,
 ) -> CliResult<Exit> {
-    let _lock = job_lock()?;
-    let (config_path, mut config) = load(ctx)?;
-    super::trial::settle(ctx, &mut config);
+    let (ctx, output) = (inv.ctx, inv.flags.output);
+    let _lock = job_lock(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
+    super::trial::settle(ctx, &loaded, &mut config);
     let ids = gather_game_ids(&config, selection, output)?;
     if ids.is_empty() {
         match output {
@@ -95,7 +99,7 @@ pub(super) fn run_sync(
                 "needs_attention": false,
                 "outcome": SyncOutcome::default(),
             }))?,
-            Output::Text => println!("No games due for sync."),
+            Output::Text => outln!("No games due for sync."),
         }
         return Ok(Exit::Success);
     }
@@ -103,34 +107,132 @@ pub(super) fn run_sync(
     if selection.store_pause() == StorePause::Ignore {
         note_paused_store(&config, &ids);
     }
+    let cloud = plan_cloud(&mut config, public_repo_flag(inv));
+    let stop = interrupt::requested;
     let options = SyncOptions {
-        remote: config.remote_mode(),
+        remote: cloud.remote,
         progress: Some(&progress),
+        stop_requested: Some(&stop),
         running: running_game_ids(&config),
         store_pause: selection.store_pause(),
-        on_error,
+        on_error: inv.flags.on_error,
         ..Default::default()
     };
     let result = sync_games(&mut config, &ids, options);
     // State changed by the pass is kept even when a later step failed.
-    ctx.config_store().save(&config_path, &config)?;
+    loaded.save(ctx, &config)?;
     let outcome = result?;
-    print_outcome(&outcome, &config, output)?;
-    Ok(if needs_attention(&outcome) {
+    print_outcome(&outcome, &cloud, &config, output)?;
+    if outcome.interrupted {
+        return Err(CliError::Interrupted);
+    }
+    Ok(if needs_attention(&outcome) || cloud.needs_attention() {
         Exit::NeedsAttention
     } else {
         Exit::Success
     })
 }
 
+/// `--sync <GAME>`.
+pub(super) fn run_sync_one(inv: &Invocation<'_>) -> CliResult<Exit> {
+    let game = super::arg(inv.args, 1, "game")?;
+    run_sync(inv, Selection::Matching(game))
+}
+
+/// What a sync command does about the cloud, and what it has to say about that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CloudPlan {
+    /// Whether this run uploads and downloads: local only when the cloud cannot or must not
+    /// be used.
+    pub remote: RemoteMode,
+    /// Cloud sync is on but there is nothing usable to sign in with.
+    pub missing_sign_in: Option<String>,
+    /// The GitHub repository is public and the player did not confirm that.
+    pub refused_public: Option<String>,
+}
+
+impl CloudPlan {
+    /// Something the player has to act on, so the run ends with exit code 3.
+    fn needs_attention(&self) -> bool {
+        self.missing_sign_in.is_some() || self.refused_public.is_some()
+    }
+
+    fn problem(&self) -> Option<&str> {
+        self.missing_sign_in
+            .as_deref()
+            .or(self.refused_public.as_deref())
+    }
+}
+
+/// Decides, before a pass, whether it may use the cloud (see [`CloudPlan`]). Says what it
+/// finds on stderr. A public repository the command line confirms is remembered in `config`.
+fn plan_cloud(config: &mut AppConfig, confirmation: PublicRepoFlag) -> CloudPlan {
+    plan_cloud_with(config, confirmation, &GitHubApi::for_config(config))
+}
+
+/// Whether `--allow-public-repo` was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublicRepoFlag {
+    Given,
+    NotGiven,
+}
+
+fn public_repo_flag(inv: &Invocation<'_>) -> PublicRepoFlag {
+    if inv.has_option("--allow-public-repo") {
+        PublicRepoFlag::Given
+    } else {
+        PublicRepoFlag::NotGiven
+    }
+}
+
+pub(super) fn plan_cloud_with(
+    config: &mut AppConfig,
+    confirmation: PublicRepoFlag,
+    github: &dyn RepoVisibilityApi,
+) -> CloudPlan {
+    let mut plan = CloudPlan {
+        remote: config.remote_mode(),
+        missing_sign_in: config.missing_sign_in(),
+        refused_public: None,
+    };
+    if let Some(problem) = &plan.missing_sign_in {
+        eprintln!("SaveVault: {problem}");
+    }
+    if plan.remote != RemoteMode::PushAndPull {
+        return plan;
+    }
+    match check_remote(config, github) {
+        RemoteCheck::Allowed => {}
+        check @ RemoteCheck::Unverified { .. } => {
+            eprintln!("SaveVault: {}", check.warning().unwrap_or_default());
+        }
+        RemoteCheck::PublicNeedsConfirmation { repo } => {
+            if confirmation == PublicRepoFlag::Given {
+                eprintln!(
+                    "SaveVault: uploading to the public repository {repo} because --allow-public-repo was given. Anyone can read these saves. This is remembered; make the repository private on GitHub when you can."
+                );
+                config.public_remote_confirmed = Some(repo.to_string());
+            } else {
+                let refusal = public_repository_refusal(&repo);
+                eprintln!("SaveVault: {refusal}");
+                plan.remote = RemoteMode::LocalOnly;
+                plan.refused_public = Some(refusal);
+            }
+        }
+    }
+    plan
+}
+
 fn print_outcome(
     outcome: &SyncOutcome,
+    cloud: &CloudPlan,
     config: &AppConfig,
     output: Output,
 ) -> Result<()> {
     if output == Output::Json {
         return print_json(&serde_json::json!({
-            "needs_attention": needs_attention(outcome),
+            "needs_attention": needs_attention(outcome) || cloud.needs_attention(),
+            "cloud_problem": cloud.problem(),
             "outcome": outcome,
         }));
     }
@@ -142,7 +244,7 @@ fn print_outcome(
             .map(|g| g.name.clone())
             .unwrap_or_else(|| id.to_string())
     };
-    println!(
+    outln!(
         "Saved: {} | restored from cloud: {} | unchanged: {} | need your choice: {} | skipped: {}",
         outcome.uploaded.len(),
         outcome.downloaded.len(),
@@ -151,57 +253,62 @@ fn print_outcome(
         outcome.skipped.len()
     );
     for id in &outcome.uploaded {
-        println!("  saved      {}", name(id));
+        outln!("  saved      {}", name(id));
     }
     for id in &outcome.downloaded {
-        println!("  restored   {}", name(id));
+        outln!("  restored   {}", name(id));
     }
     for id in &outcome.conflicts {
-        println!(
+        outln!(
             "  CONFLICT   {} (open SaveVault to choose which saves to keep)",
             name(id)
         );
     }
     for (id, why) in &outcome.skipped {
-        println!("  skipped    {} ({why})", name(id));
+        outln!("  skipped    {} ({why})", name(id));
     }
+    let why_not_run = if outcome.interrupted {
+        "stopped by Ctrl-C"
+    } else {
+        "stopped early due to --on-error"
+    };
     for id in &outcome.not_attempted {
-        println!(
-            "  not run    {} (stopped early due to --on-error)",
-            name(id)
-        );
+        outln!("  not run    {} ({why_not_run})", name(id));
     }
     for id in &outcome.adopted_from_cloud {
-        println!("  new from cloud: {}", name(id));
+        outln!("  new from cloud: {}", name(id));
     }
     for warning in &outcome.warnings {
-        println!("WARNING: {}", warning.message);
+        outln!("WARNING: {}", warning.message);
     }
     match (
         &outcome.committed_sha,
         outcome.pushed_to_remote,
         &outcome.push_error,
     ) {
-        (_, _, Some(err)) => println!("Cloud: {err}"),
-        (_, true, None) => println!("Cloud copy is up to date."),
-        (Some(_), false, None) => println!("Snapshot kept on this PC."),
+        (_, _, Some(err)) => outln!("Cloud: {err}"),
+        (_, true, None) => outln!("Cloud copy is up to date."),
+        (Some(_), false, None) => outln!("Snapshot kept on this PC."),
         (None, false, None) => {}
+    }
+    if let Some(problem) = cloud.problem() {
+        outln!("Cloud: {problem}");
     }
     Ok(())
 }
 
 pub(super) fn run_pull(ctx: &AppContext) -> CliResult<Exit> {
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let added = pull_cloud_catalog(&mut config)?;
-    ctx.config_store().save(&config_path, &config)?;
-    println!(
+    loaded.save(ctx, &config)?;
+    outln!(
         "{} game(s) found in the cloud that are not set up on this PC:",
         added.len()
     );
     for id in added {
-        println!("  {id}");
+        outln!("  {id}");
     }
-    println!("Run --scan after installing them to restore their saves.");
+    outln!("Run --scan after installing them to restore their saves.");
     Ok(Exit::Success)
 }
 
@@ -227,7 +334,19 @@ impl WrapPhase {
 }
 
 /// The config after a `--wrap` sync, the wrapped game's id, and what the sync did.
-type WrapSync = (AppConfig, GameId, SyncOutcome);
+struct WrapSync {
+    config: AppConfig,
+    id: GameId,
+    outcome: SyncOutcome,
+    cloud: CloudPlan,
+}
+
+/// Whether a sync around play decides about the cloud itself or goes by the first one.
+enum CloudChoice {
+    Decide(PublicRepoFlag),
+    /// After play: the cloud was settled before the game started.
+    Reuse(CloudPlan),
+}
 
 /// `--wrap <GAME> -- <command...>`: bring the newest saves here, run the game, snapshot after.
 ///
@@ -235,45 +354,62 @@ type WrapSync = (AppConfig, GameId, SyncOutcome);
 /// %command%`), so saves are current before play and protected after, without the desktop app
 /// running. Nothing here may stop the game from starting: sync problems are reported and the
 /// game is launched anyway.
-pub(super) fn run_wrap(
-    ctx: &AppContext,
-    args: &[String],
-    output: Output,
-) -> CliResult<Exit> {
-    let (needle, command) = parse_wrap_args(args)?;
+pub(super) fn run_wrap(inv: &Invocation<'_>) -> CliResult<Exit> {
+    let (ctx, output) = (inv.ctx, inv.flags.output);
+    let (needle, command) = parse_wrap_args(inv.args)?;
 
-    let before = sync_for_wrap(ctx, needle, WrapPhase::BeforeLaunch);
-    if let Some((_, _, outcome)) = &before
-        && !outcome.conflicts.is_empty()
+    let before = sync_for_wrap(
+        ctx,
+        needle,
+        WrapPhase::BeforeLaunch,
+        CloudChoice::Decide(public_repo_flag(inv)),
+    );
+    if let Some(sync) = &before
+        && !sync.outcome.conflicts.is_empty()
     {
         eprintln!(
             "SaveVault: this PC and the cloud both have new saves for this game. Nothing was overwritten; open SaveVault to choose."
         );
     }
 
+    // A Ctrl-C during that first sync was meant for it; the game still starts.
+    interrupt::forget();
     let status = std::process::Command::new(&command[0])
         .args(&command[1..])
         .status()
         .with_context(|| format!("Failed to start '{}'", command[0]))?;
     // Some launchers hand over to the real game and return at once; wait for the game itself.
-    if let Some((config, id, _)) = &before {
-        wait_for_game_exit(config, id, Duration::from_secs(20));
+    if let Some(sync) = &before {
+        wait_for_game_exit(&sync.config, &sync.id, Duration::from_secs(20));
     }
+    // The terminal sends Ctrl-C to the game as well. If that is what ended it, the backup
+    // that follows is exactly what the player still wants.
+    interrupt::forget();
 
     super::trial::after_wrapped_game(ctx, needle);
-    let after = sync_for_wrap(ctx, needle, WrapPhase::AfterPlay);
+    let reuse = before.as_ref().map(|sync| sync.cloud.clone());
+    let after = sync_for_wrap(
+        ctx,
+        needle,
+        WrapPhase::AfterPlay,
+        match reuse {
+            Some(plan) => CloudChoice::Reuse(plan),
+            None => CloudChoice::Decide(public_repo_flag(inv)),
+        },
+    );
     let attention = before.is_none()
         || after.is_none()
         || [&before, &after]
             .into_iter()
             .flatten()
-            .any(|(_, _, outcome)| needs_attention(outcome));
+            .any(|sync| needs_attention(&sync.outcome) || sync.cloud.needs_attention());
     if output == Output::Json {
         print_json(&serde_json::json!({
             "game_exit_code": status.code(),
             "needs_attention": attention,
-            "before": before.as_ref().map(|(_, _, outcome)| outcome),
-            "after": after.as_ref().map(|(_, _, outcome)| outcome),
+            "cloud_problem": before.as_ref().and_then(|sync| sync.cloud.problem()),
+            "before": before.as_ref().map(|sync| &sync.outcome),
+            "after": after.as_ref().map(|sync| &sync.outcome),
         }))?;
     }
     Ok(match status.code() {
@@ -288,9 +424,12 @@ fn parse_wrap_args(args: &[String]) -> CliResult<(&str, &[String])> {
         .iter()
         .position(|a| a == "--")
         .ok_or_else(|| CliError::Usage(WRAP_USAGE.into()))?;
-    let needle = args
-        .get(1)
-        .filter(|_| separator == 2)
+    let mut game = args[1..separator]
+        .iter()
+        .filter(|word| *word != "--allow-public-repo");
+    let needle = game
+        .next()
+        .filter(|_| game.next().is_none())
         .ok_or_else(|| CliError::Usage(WRAP_USAGE.into()))?;
     let command = &args[separator + 1..];
     if command.is_empty() {
@@ -300,14 +439,20 @@ fn parse_wrap_args(args: &[String]) -> CliResult<(&str, &[String])> {
 }
 
 /// One sync around play. Problems are printed, never returned: the game starts regardless.
-fn sync_for_wrap(ctx: &AppContext, needle: &str, phase: WrapPhase) -> Option<WrapSync> {
+fn sync_for_wrap(
+    ctx: &AppContext,
+    needle: &str,
+    phase: WrapPhase,
+    cloud: CloudChoice,
+) -> Option<WrapSync> {
     let report =
         |err: anyhow::Error| eprintln!("SaveVault ({}): {err:#}", phase.label());
-    let lock = job_lock()
+    let lock = job_lock(ctx)
         .map_err(|e| report(anyhow::anyhow!("{e}")))
         .ok()?;
-    let (config_path, mut config) =
-        load(ctx).map_err(|e| report(anyhow::anyhow!("{e}"))).ok()?;
+    let (loaded, mut config) = load_for_update(ctx)
+        .map_err(|e| report(anyhow::anyhow!("{e}")))
+        .ok()?;
     let id = find_game_id(&config, needle).map_err(report).ok()?;
     if phase == WrapPhase::AfterPlay
         && let Some(idx) = config.games.iter().position(|g| g.id == id)
@@ -322,19 +467,28 @@ fn sync_for_wrap(ctx: &AppContext, needle: &str, phase: WrapPhase) -> Option<Wra
         WrapPhase::BeforeLaunch => running_game_ids(&config),
         WrapPhase::AfterPlay => BTreeSet::new(),
     };
+    let cloud = match cloud {
+        CloudChoice::Decide(confirmation) => plan_cloud(&mut config, confirmation),
+        CloudChoice::Reuse(plan) => plan,
+    };
     let progress = |_level, message: &str| eprintln!("SaveVault: {message}");
     let options = SyncOptions {
-        remote: config.remote_mode(),
+        remote: cloud.remote,
         progress: Some(&progress),
         running,
         store_pause: StorePause::Respect,
         ..Default::default()
     };
     let result = sync_games(&mut config, std::slice::from_ref(&id), options);
-    let _ = ctx.config_store().save(&config_path, &config);
+    let _ = loaded.save(ctx, &config);
     drop(lock);
     let outcome = result.map_err(report).ok()?;
-    Some((config, id, outcome))
+    Some(WrapSync {
+        config,
+        id,
+        outcome,
+        cloud,
+    })
 }
 
 /// Polls until `game_id` is no longer running (two misses in a row), for launchers that start
@@ -346,6 +500,9 @@ fn wait_for_game_exit(config: &AppConfig, game_id: &GameId, appear: Duration) {
     let mut seen = false;
     let mut misses = 0u8;
     loop {
+        if interrupt::requested() {
+            return; // the terminal sent Ctrl-C to the game too
+        }
         let running = running_games(&probes, &lister.cmdlines()).contains(game_id);
         if running {
             seen = true;
@@ -363,6 +520,125 @@ fn wait_for_game_exit(config: &AppConfig, game_id: &GameId, appear: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::config::default_config;
+    use crate::models::{AuthMethod, Secret};
+    use crate::remote_guard::{GitHubRepo, RepoVisibility};
+
+    struct FakeGitHub(Option<RepoVisibility>);
+
+    impl RepoVisibilityApi for FakeGitHub {
+        fn visibility_of(&self, _repo: &GitHubRepo) -> RepoVisibility {
+            self.0.clone().expect("GitHub must not be asked")
+        }
+    }
+
+    fn syncing_to_github() -> AppConfig {
+        let mut config = default_config();
+        config.repo_name = "saves".into();
+        config.sync_enabled = true;
+        config.auth = AuthMethod::PersonalAccessToken {
+            token: Secret::new("ghp_never_shown"),
+            github_username: "octocat".into(),
+        };
+        config
+    }
+
+    #[test]
+    fn a_public_repository_is_not_uploaded_to_unless_the_flag_says_so() {
+        let mut config = syncing_to_github();
+        let github = FakeGitHub(Some(RepoVisibility::Public));
+
+        let refused = plan_cloud_with(&mut config, PublicRepoFlag::NotGiven, &github);
+
+        assert_eq!(refused.remote, RemoteMode::LocalOnly);
+        assert!(refused.needs_attention());
+        let text = refused.problem().unwrap();
+        assert!(text.contains("octocat/saves") && text.contains("--allow-public-repo"));
+        assert!(!text.contains("ghp_never_shown"));
+        assert_eq!(config.public_remote_confirmed, None);
+
+        let allowed = plan_cloud_with(&mut config, PublicRepoFlag::Given, &github);
+
+        assert_eq!(allowed.remote, RemoteMode::PushAndPull);
+        assert!(!allowed.needs_attention());
+        assert_eq!(
+            config.public_remote_confirmed.as_deref(),
+            Some("octocat/saves")
+        );
+    }
+
+    #[test]
+    fn a_public_repository_that_was_confirmed_before_is_used_without_the_flag() {
+        let mut config = syncing_to_github();
+        config.public_remote_confirmed = Some("octocat/saves".into());
+
+        let plan = plan_cloud_with(
+            &mut config,
+            PublicRepoFlag::NotGiven,
+            &FakeGitHub(Some(RepoVisibility::Public)),
+        );
+
+        assert_eq!(plan.remote, RemoteMode::PushAndPull);
+        assert!(!plan.needs_attention());
+    }
+
+    #[test]
+    fn a_repository_that_cannot_be_checked_is_used_not_blocked() {
+        let mut config = syncing_to_github();
+
+        let plan = plan_cloud_with(
+            &mut config,
+            PublicRepoFlag::NotGiven,
+            &FakeGitHub(Some(RepoVisibility::Unknown("offline".into()))),
+        );
+
+        assert_eq!(plan.remote, RemoteMode::PushAndPull);
+        assert!(!plan.needs_attention());
+    }
+
+    #[test]
+    fn nothing_is_asked_of_github_when_sync_is_off_or_there_is_no_sign_in() {
+        let nobody_to_ask = FakeGitHub(None);
+        let mut off = syncing_to_github();
+        off.sync_enabled = false;
+        let mut signed_out = syncing_to_github();
+        signed_out.auth = AuthMethod::PersonalAccessToken {
+            token: Secret::default(),
+            github_username: "octocat".into(),
+        };
+
+        let off_plan =
+            plan_cloud_with(&mut off, PublicRepoFlag::NotGiven, &nobody_to_ask);
+        let signed_out_plan =
+            plan_cloud_with(&mut signed_out, PublicRepoFlag::NotGiven, &nobody_to_ask);
+
+        assert_eq!(off_plan.remote, RemoteMode::LocalOnly);
+        assert!(!off_plan.needs_attention());
+        assert_eq!(signed_out_plan.remote, RemoteMode::LocalOnly);
+        let problem = signed_out_plan.missing_sign_in.unwrap();
+        assert!(problem.contains("no personal access token"), "{problem}");
+    }
+
+    #[test]
+    fn wrap_finds_its_game_and_command_around_the_public_repo_option() {
+        let args = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|w| w.to_string()).collect()
+        };
+
+        let plain = args(&["--wrap", "hades", "--", "run", "--force"]);
+        let allowed = args(&["--wrap", "hades", "--allow-public-repo", "--", "run"]);
+        let none = args(&["--wrap", "--", "run"]);
+        let two = args(&["--wrap", "hades", "dota", "--", "run"]);
+        let no_command = args(&["--wrap", "hades", "--"]);
+
+        assert_eq!(parse_wrap_args(&plain).unwrap().0, "hades");
+        assert_eq!(parse_wrap_args(&plain).unwrap().1, ["run", "--force"]);
+        assert_eq!(parse_wrap_args(&allowed).unwrap().0, "hades");
+        for refused in [&none, &two, &no_command] {
+            assert!(parse_wrap_args(refused).is_err(), "{refused:?}");
+        }
+    }
 
     #[test]
     fn named_game_ignores_store_pause_and_bulk_runs_respect_it() {

@@ -12,9 +12,22 @@ const USER_AGENT: &str = concat!("savevault/", env!("CARGO_PKG_VERSION"));
 /// Result of verifying or creating the GitHub remote repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoEnsureResult {
-    AlreadyExists { remote_url: String },
-    CreatedPrivate { remote_url: String },
-    NeedsPatOrManual { remote_url: String, message: String },
+    AlreadyExists {
+        remote_url: String,
+    },
+    /// The repository exists and anyone can read it. Saves are not put there unless the
+    /// player confirms.
+    ExistsButPublic {
+        remote_url: String,
+        repo: String,
+    },
+    CreatedPrivate {
+        remote_url: String,
+    },
+    NeedsPatOrManual {
+        remote_url: String,
+        message: String,
+    },
 }
 
 /// Returns `<private_key_path>.pub` without stripping existing extensions on the private key filename.
@@ -236,8 +249,19 @@ pub fn ensure_remote_repo_exists(
             .header("Authorization", &format!("Bearer {tok}"))
             .call()
         {
-            Ok(_) => {
-                return Ok(RepoEnsureResult::AlreadyExists { remote_url });
+            Ok(mut response) => {
+                let body = response.body_mut().read_to_string().unwrap_or_default();
+                let visibility =
+                    crate::remote_guard::visibility_from_response(200, true, &body);
+                return Ok(match visibility {
+                    crate::remote_guard::RepoVisibility::Public => {
+                        RepoEnsureResult::ExistsButPublic {
+                            remote_url,
+                            repo: format!("{owner}/{repo_name}"),
+                        }
+                    }
+                    _ => RepoEnsureResult::AlreadyExists { remote_url },
+                });
             }
             Err(ureq::Error::StatusCode(404)) => {
                 let payload = CreateRepoReq {

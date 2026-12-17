@@ -13,11 +13,13 @@ use crate::models::GameId;
 use crate::models::{
     AppConfig, CommitInfo, GameEntry, GameSyncState, RemoteMode, SaveProfile,
 };
-use crate::safety::create_safety_backup;
+use crate::overwrite::{
+    ConfigExpectation, LiveOverwrite, OverwriteReason, RunningGames,
+};
 use crate::sync_engine::{
-    ConflictOverride, MissingRoots, SyncOptions, apply_mirror_to_live, list_snapshots,
-    live_state, mirror_digest, profile_base_dir, root_repo_dir, sync_games,
-    write_repo_metadata_manifest,
+    ConflictOverride, MissingRoots, SkipReason, SyncOptions, contents_of_profile,
+    list_snapshots, live_state, mirror_digest, profile_base_dir, root_repo_dir,
+    sync_games, write_repo_metadata_manifest,
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -142,6 +144,11 @@ pub fn create_profile(
         bail!("Give the profile a name.");
     }
     let game = find_game(config, game_id)?.clone();
+    if let (ProfileStart::CopyOfCurrent, Some(interrupted)) =
+        (&start, &game.sync_state.interrupted_restore)
+    {
+        bail!("{}", interrupted.message);
+    }
     if game
         .profile_ids()
         .iter()
@@ -225,80 +232,76 @@ pub fn create_profile(
     Ok(id)
 }
 
+/// Saves the live files of the profile that is about to be switched away from. A game that
+/// could not be saved (or is running) stops the switch: its progress would be left behind.
+fn capture_outgoing_profile(
+    config: &mut AppConfig,
+    game: &GameEntry,
+    running: RunningGames<'_>,
+) -> Result<()> {
+    let running_ids = match running {
+        RunningGames::Known(ids) => ids.clone(),
+        RunningGames::CheckedByCaller => Default::default(),
+    };
+    let outcome = sync_games(
+        config,
+        std::slice::from_ref(&game.id),
+        SyncOptions {
+            on_conflict: ConflictOverride::KeepLocal,
+            running: running_ids,
+            ..Default::default()
+        },
+    )?;
+    let blocking = outcome.skipped.iter().find(|(id, reason)| {
+        *id == game.id
+            && (reason.needs_attention() || *reason == SkipReason::GameRunning)
+    });
+    if let Some((_, reason)) = blocking {
+        bail!(
+            "The saves of \"{}\" could not be saved first, so nothing was switched: {reason}.",
+            game.profile_name(&game.active_profile)
+        );
+    }
+    Ok(())
+}
+
 /// Makes `target_profile` the live one: saves the outgoing profile, zips a safety copy, then
 /// swaps the files in the game's folders. Returns the number of files put in place.
+///
+/// Nothing is swapped unless the outgoing profile is safely in the repository first, and a
+/// swap that fails halfway puts the outgoing files back.
 pub fn switch_profile(
     config: &mut AppConfig,
     game_id: &GameId,
     target_profile: &str,
     remote: RemoteMode,
+    running: RunningGames<'_>,
 ) -> Result<usize> {
     let game = find_game(config, game_id)?.clone();
-    crate::trial::ensure_not_in_trial(&game)?;
-    if game.is_placeholder() {
-        bail!("{} has no save folder on this PC yet.", game.name);
-    }
-    if !game.profile_ids().iter().any(|p| p == target_profile) {
-        bail!("Profile not found.");
-    }
-    if game.active_profile == target_profile {
+    if ensure_can_switch(&game, target_profile)? == Switch::AlreadyActive {
         return Ok(0);
     }
-    if game.sync_state.conflict.is_some() {
-        bail!(
-            "Resolve the pending save conflict for {} before switching profiles.",
-            game.name
-        );
-    }
-
-    // 1. Capture the outgoing profile.
-    sync_games(
-        config,
-        std::slice::from_ref(game_id),
-        SyncOptions {
-            on_conflict: ConflictOverride::KeepLocal,
-            ..Default::default()
-        },
-    )?;
+    capture_outgoing_profile(config, &game, running)?;
     let game = find_game(config, game_id)?.clone();
-    create_safety_backup(config, &game, "before switching profile")?;
-
-    // 2. Swap.
-    let from_name = game.profile_name(&game.active_profile);
-    let to_name = game.profile_name(target_profile);
     let mut switched = game.clone();
     switched.active_profile = target_profile.to_string();
     switched.sync_state = GameSyncState {
         last_played_at: game.sync_state.last_played_at,
         ..Default::default()
     };
-    let restored =
-        apply_mirror_to_live(config, &switched, target_profile, MissingRoots::Clear)?;
-
-    // 3. Record the new baseline so the next sync sees "nothing changed".
-    let tree: BTreeMap<String, String> =
-        crate::git_ops::list_tree(&config.local_repo_path, "HEAD")
-            .into_iter()
-            .collect();
-    let live = live_state(config, &switched);
-    let (digest, _) = mirror_digest(&tree, config, &switched, target_profile);
-    switched.sync_state.live_fingerprint = Some(live.fingerprint);
-    switched.sync_state.mirror_digest = Some(digest);
-    switched.active_save_label = None;
-    switched.last_sync_status = Some(format!(
-        "Switched to profile \"{to_name}\" ({restored} file(s))"
-    ));
-    switched.last_synced_at = Some(Utc::now());
-
-    let slug = format!("{}/{}", switched.provider.slug(), switched.game_slug);
-    if let Some(slot) = config.games.iter_mut().find(|g| g.id == game_id) {
-        *slot = switched;
-    }
-    commit(
-        config,
-        &format!("Switch {slug} from \"{from_name}\" to \"{to_name}\""),
-    )?;
-
+    let contents =
+        contents_of_profile(config, &switched, target_profile, MissingRoots::Clear)?;
+    // The files and the settings must agree on the active profile: if the settings are never
+    // saved, the next job puts the old profile's files back.
+    let expectation = ConfigExpectation::ActiveProfile {
+        profile_id: target_profile.to_string(),
+    };
+    let restored = LiveOverwrite::of(&game)
+        .because(OverwriteReason::ProfileSwitch)
+        .while_running(running)
+        .put_in_place_until_config_saved(config, &contents, expectation)?
+        .files_in_place;
+    record_switch(config, &game, switched, restored)?;
     if remote.uses_remote() {
         // Push the captured outgoing profile; failures only delay the upload.
         let _ = sync_games(
@@ -311,6 +314,70 @@ pub fn switch_profile(
         );
     }
     Ok(restored)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    Needed,
+    AlreadyActive,
+}
+
+fn ensure_can_switch(game: &GameEntry, target_profile: &str) -> Result<Switch> {
+    crate::trial::ensure_not_in_trial(game)?;
+    if let Some(interrupted) = &game.sync_state.interrupted_restore {
+        // Its files may be half old, half new: they must not be saved as a profile.
+        bail!("{}", interrupted.message);
+    }
+    if game.is_placeholder() {
+        bail!("{} has no save folder on this PC yet.", game.name);
+    }
+    if !game.profile_ids().iter().any(|p| p == target_profile) {
+        bail!("Profile not found.");
+    }
+    if game.active_profile == target_profile {
+        return Ok(Switch::AlreadyActive);
+    }
+    if game.sync_state.conflict.is_some() {
+        bail!(
+            "Resolve the pending save conflict for {} before switching profiles.",
+            game.name
+        );
+    }
+    Ok(Switch::Needed)
+}
+
+/// Records the new baseline so the next sync sees "nothing changed", and the switch itself as
+/// a commit.
+fn record_switch(
+    config: &mut AppConfig,
+    outgoing: &GameEntry,
+    mut switched: GameEntry,
+    restored: usize,
+) -> Result<()> {
+    let from_name = outgoing.profile_name(&outgoing.active_profile);
+    let to_name = switched.profile_name(&switched.active_profile);
+    let tree: BTreeMap<String, String> =
+        crate::git_ops::list_tree(&config.local_repo_path, "HEAD")
+            .into_iter()
+            .collect();
+    let live = live_state(config, &switched);
+    let (digest, _) = mirror_digest(&tree, config, &switched, &switched.active_profile);
+    switched.sync_state.live_fingerprint = Some(live.fingerprint);
+    switched.sync_state.mirror_digest = Some(digest);
+    switched.active_save_label = None;
+    switched.last_sync_status = Some(format!(
+        "Switched to profile \"{to_name}\" ({restored} file(s))"
+    ));
+    switched.last_synced_at = Some(Utc::now());
+    let slug = format!("{}/{}", switched.provider.slug(), switched.game_slug);
+    if let Some(slot) = config.games.iter_mut().find(|g| g.id == outgoing.id) {
+        *slot = switched;
+    }
+    commit(
+        config,
+        &format!("Switch {slug} from \"{from_name}\" to \"{to_name}\""),
+    )?;
+    Ok(())
 }
 
 /// Renames a profile ("" = the main profile).

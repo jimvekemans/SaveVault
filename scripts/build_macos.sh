@@ -83,7 +83,7 @@ if [[ "${SKIP_CARGO_BUILD}" -eq 0 ]]; then
     for target in "${TARGETS[@]}"; do
         echo "==> Building release binary for ${target}..."
         rustup target add "${target}" >/dev/null
-        cargo build --release --bin save_game_manager --target "${target}" --manifest-path "${PROJECT_DIR}/Cargo.toml"
+        cargo build --release --locked --bin save_game_manager --target "${target}" --manifest-path "${PROJECT_DIR}/Cargo.toml"
     done
 fi
 

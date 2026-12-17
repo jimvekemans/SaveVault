@@ -140,7 +140,10 @@ pub fn write_file_atomically(
 
 /// Renames the finished temporary file over `path`.
 #[cfg(not(windows))]
-fn persist_over(tmp: tempfile::NamedTempFile, path: &Path) -> Result<(), FileError> {
+pub(crate) fn persist_over(
+    tmp: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<(), FileError> {
     tmp.persist(path)
         .map(drop)
         .map_err(|err| FileError::Persist {
@@ -154,7 +157,7 @@ fn persist_over(tmp: tempfile::NamedTempFile, path: &Path) -> Result<(), FileErr
 /// open. So renames from this process take turns, and a refused one is retried for about half
 /// a second before the error is returned.
 #[cfg(windows)]
-fn persist_over(
+pub(crate) fn persist_over(
     mut tmp: tempfile::NamedTempFile,
     path: &Path,
 ) -> Result<(), FileError> {
@@ -194,7 +197,7 @@ fn persist_over(
     }
 }
 
-fn apply_permissions(
+pub(crate) fn apply_permissions(
     temp_path: &Path,
     replaced: &Path,
     access: FileAccess,

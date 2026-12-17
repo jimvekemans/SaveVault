@@ -1,3 +1,7 @@
+mod edits;
+
+pub use edits::{ConfigEdits, Owner};
+
 use crate::models::{
     AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform,
     Provider, RemoteUrl, Secret, SyncRate, default_retroarch_binary,
@@ -60,6 +64,7 @@ pub fn default_config() -> AppConfig {
         ui_scale: crate::models::DEFAULT_UI_SCALE,
         categories: Vec::new(),
         version_checkpoints: Vec::new(),
+        public_remote_confirmed: None,
     }
 }
 
@@ -105,6 +110,18 @@ pub enum ConfigError {
         path: PathBuf,
         archived: Option<PathBuf>,
     },
+    #[error(
+        "The settings file {path} was written by a newer SaveVault (settings format {found}; this version reads up to {supported}). It was left exactly as it is and nothing will be saved over it. Install the newer SaveVault to use it."
+    )]
+    NewerSchema {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+    #[error(
+        "The settings file {path} is in use by another SaveVault window or command. Try again in a moment."
+    )]
+    InUse { path: PathBuf },
 }
 
 fn format_corrupt_secrets_message(path: &Path, archived: Option<&Path>) -> String {
@@ -465,7 +482,7 @@ fn repair_loaded_config(cfg: &mut AppConfig) -> bool {
     }
 
     // Narrow any Rocket League folder pointing at root wrapper down to TAGame/SaveData if present.
-    for g in &mut cfg.games {
+    for g in cfg.games.iter_mut().filter(|g| !g.is_placeholder()) {
         let rl_savedata = g.save_dir.join("TAGame").join("SaveData");
         if rl_savedata.is_dir() {
             g.save_dir = rl_savedata;
@@ -524,11 +541,25 @@ fn load_config_inner(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut cfg: AppConfig =
-        serde_json::from_str(&raw).map_err(|source| ConfigError::ParseConfig {
+    let mut cfg: AppConfig = match serde_json::from_str(&raw) {
+        Ok(cfg) => cfg,
+        // A newer version may have changed a field this one cannot read.
+        Err(source) => {
+            return Err(newer_schema_of(path, &raw).unwrap_or(
+                ConfigError::ParseConfig {
+                    path: path.to_path_buf(),
+                    source,
+                },
+            ));
+        }
+    };
+    if cfg.schema_version > CONFIG_SCHEMA_VERSION {
+        return Err(ConfigError::NewerSchema {
             path: path.to_path_buf(),
-            source,
-        })?;
+            found: cfg.schema_version,
+            supported: CONFIG_SCHEMA_VERSION,
+        });
+    }
     if cfg.repo_name.trim().is_empty() {
         tracing::info!(
             key = "repo_name",
@@ -649,6 +680,18 @@ fn load_config_inner(
     Ok((cfg, secrets_err))
 }
 
+/// The error for a file whose `schema_version` is newer than this version understands, even
+/// when the rest of it does not parse.
+fn newer_schema_of(path: &Path, raw: &str) -> Option<ConfigError> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let found = u32::try_from(value.get("schema_version")?.as_u64()?).ok()?;
+    (found > CONFIG_SCHEMA_VERSION).then(|| ConfigError::NewerSchema {
+        path: path.to_path_buf(),
+        found,
+        supported: CONFIG_SCHEMA_VERSION,
+    })
+}
+
 /// Loads `AppConfig` from `path`, returning `default_config()` if the file does not exist yet.
 ///
 /// Older configurations are migrated in place; the pre-migration file is kept once as
@@ -674,27 +717,114 @@ pub fn load_config_read_only(path: &Path) -> Result<AppConfig> {
     Ok(cfg)
 }
 
+/// What the desktop app starts with.
+#[derive(Debug)]
+pub enum WindowConfig {
+    /// The settings, or defaults after a problem the `notice` explains.
+    Ready {
+        config: AppConfig,
+        notice: Option<String>,
+    },
+    /// The file was written by a newer SaveVault. The window opens on defaults and says so,
+    /// but saves nothing and runs no job: the file stays exactly as it is.
+    Locked { config: AppConfig, notice: String },
+}
+
 /// Loads the configuration for the desktop app, which must start even when the file is broken.
 ///
 /// A broken `config.json` is moved aside (never overwritten) and defaults are used; if only
 /// `secrets.json` is broken, the valid settings and games list are preserved and the user is
-/// warned. The second value is a message for the user when that happened.
-pub fn load_config_or_archive(path: &Path) -> (AppConfig, Option<String>) {
+/// warned. A file from a newer version is neither moved nor read as broken: see
+/// [`WindowConfig::Locked`].
+pub fn load_config_for_window(path: &Path) -> WindowConfig {
     match load_config_inner(path, PersistMigrations::Yes) {
-        Ok((cfg, None)) => (cfg, None),
-        Ok((cfg, Some(secrets_err))) => (cfg, Some(secrets_err.to_string())),
+        Ok((config, None)) => WindowConfig::Ready {
+            config,
+            notice: None,
+        },
+        Ok((config, Some(secrets_err))) => WindowConfig::Ready {
+            config,
+            notice: Some(secrets_err.to_string()),
+        },
+        Err(err @ ConfigError::NewerSchema { .. }) => WindowConfig::Locked {
+            config: default_config(),
+            notice: err.to_string(),
+        },
         Err(err) => {
-            let kept = archive_unreadable(path);
-            let note = match kept {
+            let note = match archive_unreadable(path) {
                 Some(kept) => format!(
                     "Could not read your settings ({err}). The file was kept as {} and SaveVault started with defaults.",
                     kept.display()
                 ),
                 None => format!("Could not read your settings, using defaults: {err}"),
             };
-            (default_config(), Some(note))
+            WindowConfig::Ready {
+                config: default_config(),
+                notice: Some(note),
+            }
         }
     }
+}
+
+/// Like [`load_config_for_window`], for a caller that only wants the settings and a message.
+pub fn load_config_or_archive(path: &Path) -> (AppConfig, Option<String>) {
+    match load_config_for_window(path) {
+        WindowConfig::Ready { config, notice } => (config, notice),
+        WindowConfig::Locked { config, notice } => (config, Some(notice)),
+    }
+}
+
+/// How long [`update_config`] waits for another writer of the settings file.
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Held while the settings file is read, changed and written back.
+#[derive(Debug)]
+pub struct ConfigFileLock {
+    _file: Option<fs::File>,
+}
+
+/// Takes the lock that keeps two writers of `path` from reading the same file and each
+/// writing back their own version. The lock file sits beside the settings; a folder that
+/// cannot hold it is no reason to refuse (the write itself will say what is wrong).
+pub fn lock_config_file(
+    path: &Path,
+) -> std::result::Result<ConfigFileLock, ConfigError> {
+    use crate::instance::{LockError, lock_at};
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let lock_path = path.with_file_name(format!("{name}.lock"));
+    let deadline = std::time::Instant::now() + CONFIG_LOCK_WAIT;
+    loop {
+        match lock_at(&lock_path) {
+            Ok(file) => return Ok(ConfigFileLock { _file: Some(file) }),
+            Err(LockError::Unavailable { .. }) => {
+                return Ok(ConfigFileLock { _file: None });
+            }
+            Err(LockError::Held { .. }) if std::time::Instant::now() >= deadline => {
+                return Err(ConfigError::InUse {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(LockError::Held { .. }) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// Reads the settings as they are now, lets `change` edit them and saves the result, all
+/// while no other SaveVault process writes the file. Returns what was saved.
+pub fn update_config(
+    path: &Path,
+    change: &mut dyn FnMut(&mut AppConfig),
+) -> Result<AppConfig> {
+    let _lock = lock_config_file(path)?;
+    let mut current = load_config(path)?;
+    change(&mut current);
+    save_config(path, &current)?;
+    Ok(current)
 }
 
 /// Persists `AppConfig` as pretty-printed JSON (atomically, user-readable only). Credentials
@@ -862,6 +992,97 @@ mod tests {
         let msg = note.expect("user should be warned about corrupt secrets");
         assert!(msg.contains("secrets.json"), "{msg}");
         assert!(msg.contains("secrets.json.unreadable-"), "{msg}");
+    }
+
+    fn newer_config(path: &Path, extra: serde_json::Value) -> Vec<u8> {
+        let mut value = serde_json::to_value(default_config()).unwrap();
+        value["schema_version"] = serde_json::json!(CONFIG_SCHEMA_VERSION + 1);
+        value["setting_from_the_future"] = serde_json::json!({"keep": "me"});
+        if let (Some(target), Some(more)) = (value.as_object_mut(), extra.as_object()) {
+            target.extend(more.clone());
+        }
+        let raw = serde_json::to_vec_pretty(&value).unwrap();
+        fs::write(path, &raw).unwrap();
+        raw
+    }
+
+    #[test]
+    fn a_config_from_a_newer_version_is_refused_and_left_exactly_as_it_is() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let raw = newer_config(&path, serde_json::json!({}));
+
+        for result in [load_config(&path), load_config_read_only(&path)] {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<ConfigError>(),
+                    Some(ConfigError::NewerSchema { .. })
+                ),
+                "{err:#}"
+            );
+            assert!(format!("{err:#}").contains("newer SaveVault"), "{err:#}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        let names: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["config.json"],
+            "nothing archived, no backup written"
+        );
+    }
+
+    #[test]
+    fn a_newer_config_that_no_longer_parses_is_still_called_newer_not_broken() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let raw = newer_config(&path, serde_json::json!({"games": {"now": "a map"}}));
+
+        let err = load_config(&path).unwrap_err();
+
+        assert!(matches!(
+            err.downcast_ref::<ConfigError>(),
+            Some(ConfigError::NewerSchema { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn the_window_opens_on_defaults_for_a_newer_config_without_moving_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let raw = newer_config(&path, serde_json::json!({}));
+
+        let window = load_config_for_window(&path);
+        let (config, note) = load_config_or_archive(&path);
+
+        let WindowConfig::Locked { notice, .. } = window else {
+            panic!("expected a locked window, got {window:?}");
+        };
+        assert!(notice.contains("newer SaveVault"), "{notice}");
+        assert!(config.games.is_empty());
+        assert!(note.is_some());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            raw,
+            "never archived, never rewritten"
+        );
+    }
+
+    #[test]
+    fn an_older_config_still_migrates_and_a_current_one_is_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut old = default_config();
+        old.schema_version = 1;
+        fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+        let loaded = load_config(&path).unwrap();
+
+        assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
     }
 
     #[test]

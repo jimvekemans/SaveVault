@@ -12,6 +12,7 @@
 //! byte for byte as it was. On Windows itself the system `reg` tool does the export and import.
 
 use crate::config::{default_data_dir, write_private_atomic};
+use crate::files::{FileAccess, write_file_atomically};
 use crate::models::{GameEntry, Platform, RootKind, SaveRoot};
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -196,7 +197,9 @@ fn wine_targets(key: &str) -> Option<(&'static str, Vec<String>)> {
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    (text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix))
+    // `get` is None when the cut would fall inside a letter outside ASCII.
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
         .then(|| &text[prefix.len()..])
 }
 
@@ -220,6 +223,18 @@ fn wanted_in_hive(game: &GameEntry, hive: &str) -> Vec<String> {
 
 const WINE_HIVES: [&str; 2] = ["user.reg", "system.reg"];
 
+/// Reads a registry file. One that is not there is `None`; one that cannot be read is an
+/// error, because it must never pass for "no keys".
+fn read_registry_text(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to read {}", path.display()))
+        }
+    }
+}
+
 fn export_from_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<bool> {
     let mut changed = false;
     for hive in WINE_HIVES {
@@ -228,17 +243,15 @@ fn export_from_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<b
         let text = if wanted.is_empty() {
             String::new()
         } else {
-            match fs::read_to_string(prefix.join(hive)) {
-                Ok(raw) => {
-                    let found: Vec<Section> = parse_wine_reg(&raw)
-                        .sections
-                        .into_iter()
-                        .filter(|s| wanted.iter().any(|w| under_key(&s.key, w)))
-                        .collect();
-                    render_sections(&found)
-                }
-                Err(_) => String::new(),
-            }
+            let Some(raw) = read_registry_text(&prefix.join(hive))? else {
+                continue; // that file is not there: what was exported earlier stays
+            };
+            let found: Vec<Section> = parse_wine_reg(&raw)
+                .sections
+                .into_iter()
+                .filter(|s| wanted.iter().any(|w| under_key(&s.key, w)))
+                .collect();
+            render_sections(&found)
         };
         let existing = fs::read_to_string(&target).ok();
         if text.is_empty() {
@@ -255,6 +268,8 @@ fn export_from_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<b
     Ok(changed)
 }
 
+/// Puts the game's keys of a snapshot back into the prefix's registry files. A file the
+/// snapshot has no export of (a snapshot made on Windows has none) is left exactly as it is.
 fn import_into_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<usize> {
     let mut written = 0usize;
     for hive in WINE_HIVES {
@@ -263,12 +278,14 @@ fn import_into_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<u
             continue;
         }
         let hive_path = prefix.join(hive);
-        let Ok(raw) = fs::read_to_string(&hive_path) else {
+        let Some(raw) = read_registry_text(&hive_path)? else {
             continue;
         };
-        let exported = fs::read_to_string(staging.join(format!("{hive}.sections")))
-            .map(|text| parse_wine_reg(&text).sections)
-            .unwrap_or_default();
+        let exported_path = staging.join(format!("{hive}.sections"));
+        let Some(exported) = read_registry_text(&exported_path)? else {
+            continue;
+        };
+        let exported = parse_wine_reg(&exported).sections;
         let mut file = parse_wine_reg(&raw);
         let before = file.sections.clone();
         // Replace the game's keys as a whole so values removed in the snapshot go away too,
@@ -284,11 +301,12 @@ fn import_into_wine(game: &GameEntry, prefix: &Path, staging: &Path) -> Result<u
             continue;
         }
         let rendered = render_wine_reg(&file);
-        let tmp = hive_path.with_extension("reg.sgm_tmp");
-        fs::write(&tmp, rendered)
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &hive_path)
-            .with_context(|| format!("Failed to update {}", hive_path.display()))?;
+        write_file_atomically(
+            &hive_path,
+            rendered.as_bytes(),
+            FileAccess::KeepExisting,
+        )
+        .with_context(|| format!("Failed to update {}", hive_path.display()))?;
         written += 1;
     }
     Ok(written)
@@ -333,7 +351,8 @@ fn export_from_windows(game: &GameEntry, staging: &Path) -> Result<bool> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
+            .context("Failed to run the Windows `reg` tool")?
+            .success();
         if exported {
             let fresh = fs::read(&tmp)?;
             if fs::read(&target).ok().as_deref() != Some(fresh.as_slice()) {
@@ -343,12 +362,10 @@ fn export_from_windows(game: &GameEntry, staging: &Path) -> Result<bool> {
                 let _ = fs::remove_file(&tmp);
             }
         } else {
-            // The key does not exist (any more).
+            // `reg` says nothing about why: the key may not exist (yet), or it could not be
+            // read. Either way what was exported before stays.
             let _ = fs::remove_file(&tmp);
-            if target.exists() {
-                fs::remove_file(&target)?;
-                changed = true;
-            }
+            tracing::warn!(key = %key, "`reg export` did not export the key; its earlier export was kept");
         }
     }
     Ok(changed)
@@ -626,5 +643,113 @@ mod tests {
             ensure_registry_root(&mut native);
             assert!(native.save_dir.as_os_str().is_empty());
         }
+    }
+
+    /// A prefix with the standard test registry, and a staging folder beside it.
+    fn prefix_and_staging(tmp: &Path) -> (GameEntry, PathBuf) {
+        let prefix = tmp.join("pfx");
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(prefix.join("user.reg"), USER_REG).unwrap();
+        (game_in_prefix(&prefix), tmp.join("staging"))
+    }
+
+    #[test]
+    fn a_snapshot_made_on_windows_leaves_the_keys_of_a_wine_prefix_alone() {
+        let tmp = TempDir::new().unwrap();
+        let (game, staging) = prefix_and_staging(tmp.path());
+        // Windows exports one `.reg` per key; there is no `user.reg.sections` in it.
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            staging.join("HKEY_CURRENT_USER_Software_Vendor_Game.reg"),
+            "Windows Registry Editor Version 5.00\r\n",
+        )
+        .unwrap();
+
+        let written = apply_to_registry_from(&game, &staging).unwrap();
+
+        assert_eq!(written, 0);
+        let hive =
+            fs::read_to_string(game.prefix_dir.unwrap().join("user.reg")).unwrap();
+        assert_eq!(hive, USER_REG, "not a byte of the prefix changed");
+    }
+
+    #[test]
+    fn the_wine_registry_is_replaced_whole_and_keeps_its_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let (game, staging) = prefix_and_staging(tmp.path());
+        assert!(refresh_export_in(&game, &staging, ExportEffort::Full).unwrap());
+        let hive = game.prefix_dir.clone().unwrap().join("user.reg");
+        fs::write(&hive, USER_REG.replace("dword:00000007", "dword:00000063")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hive, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        assert_eq!(apply_to_registry_from(&game, &staging).unwrap(), 1);
+
+        assert!(
+            fs::read_to_string(&hive)
+                .unwrap()
+                .contains("dword:00000007")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&hive).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+        let leftovers: Vec<_> = fs::read_dir(hive.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with("sgm_tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_registry_file_that_cannot_be_read_is_an_error_not_an_absence_of_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let (game, staging) = prefix_and_staging(tmp.path());
+        assert!(refresh_export_in(&game, &staging, ExportEffort::Full).unwrap());
+        let exported = staging.join("user.reg.sections");
+        let before = fs::read_to_string(&exported).unwrap();
+        let hive = game.prefix_dir.clone().unwrap().join("user.reg");
+        fs::set_permissions(&hive, fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = fs::read(&hive).is_err();
+
+        let export =
+            export_from_wine(&game, game.prefix_dir.as_deref().unwrap(), &staging);
+        let import = apply_to_registry_from(&game, &staging);
+        fs::set_permissions(&hive, fs::Permissions::from_mode(0o644)).unwrap();
+
+        if enforced {
+            assert!(export.is_err(), "{export:?}");
+            assert!(import.is_err(), "{import:?}");
+            assert_eq!(fs::read_to_string(&exported).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_key_with_letters_outside_ascii_does_not_panic() {
+        assert_eq!(
+            strip_prefix_ci(
+                "\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}",
+                "Software\\"
+            ),
+            None
+        );
+        assert!(!under_key(
+            "\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}",
+            "Software\\Game"
+        ));
+        assert_eq!(
+            wine_targets("HKEY_CURRENT_USER/\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}\u{c0}/Game")
+                .map(|(file, _)| file),
+            Some("user.reg")
+        );
     }
 }

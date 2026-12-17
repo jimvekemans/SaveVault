@@ -12,6 +12,7 @@ use save_game_manager::models::{
     SyncRate, SyncSelectionMode, ThemeMode,
 };
 use save_game_manager::models::{GameId, RemoteMode, RepoLayout, Secret};
+use save_game_manager::overwrite::RunningGames;
 use save_game_manager::portability::{
     ExternalImportRequest, OnlineSaveImportRequest, import_game_from_external_repo,
     import_online_save, inspect_repository, reinstate_full_structure,
@@ -26,6 +27,7 @@ use save_game_manager::sync_engine::{
     set_save_state_label, sync_game_in_config, sync_game_with_label,
 };
 use save_game_manager::theme::palette;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, SystemTime};
@@ -371,6 +373,7 @@ fn test_large_file_warning_split_and_reassembly() {
         &GameId::new("gog:huge_rpg"),
         &Revision::new(&split_commit),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(sha256_file(&big_file).unwrap(), original_sha);
@@ -559,6 +562,7 @@ fn test_entire_folder_vs_selected_files_sync_and_rollback() {
         &GameId::new("steam:indie_quest"),
         &Revision::new(&v1_hash),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(fs::read(save_dir.join("slot1.sav")).unwrap(), b"v1-slot1");
@@ -664,6 +668,7 @@ fn test_git_commit_history_and_rollback_workflow() {
         &GameId::new("steam:action_hero"),
         &Revision::new(&v1_commit),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(restored, 2);
@@ -754,6 +759,7 @@ fn test_cross_provider_rollback_and_legendary_discovery() {
         &GameId::new("steam:metro_exodus"),
         &Revision::new(&v1_hash),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(
@@ -922,6 +928,7 @@ fn test_reinstate_full_structure_after_system_reset() {
         &mut reset_cfg,
         Some(user_a.local_repo_path.to_str().unwrap()),
         &fallback_root,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
 
@@ -1004,6 +1011,7 @@ fn test_import_from_shared_external_repository() {
             custom_label: Some("Friend Tartarus State".to_string()),
         },
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
 
@@ -1046,6 +1054,7 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
             backup_existing_before_import: true,
         },
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
 
@@ -1087,6 +1096,7 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
             backup_existing_before_import: false,
         },
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(
@@ -1100,6 +1110,7 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
         &GameId::new("gog:witcher_3"),
         &Revision::new(&pre_backup_commit),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(
@@ -1538,6 +1549,7 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
         &GameId::new("retroarch:black_europe"),
         &Revision::new(&v1),
         RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
     )
     .unwrap();
     assert_eq!(fs::read(&black_ps2).unwrap(), b"black-save-v1");

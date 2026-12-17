@@ -1,17 +1,24 @@
-use crate::chunker::{normalize_rel_path, reassemble_or_copy_dir};
+use crate::chunker::normalize_rel_path;
+use crate::detect::{AUTO_ENABLE_CONFIDENCE, ConfigRoots, scan_installed_games};
 use crate::git_ops::{
-    checkout_path_at_commit, git_command, init_or_open_local_repo,
-    list_commits_for_path, pull_from_remote_with_url,
+    check_out_head, checkout_path_at_commit, clone_without_checkout,
+    init_or_open_local_repo, list_commits_for_path, pull_from_remote_with_url,
 };
 use crate::models::GameId;
 use crate::models::{
-    AppConfig, AuthMethod, GameEntry, Provider, RemoteMode, RepoGameCatalogEntry,
-    RepoMetadataManifest, SaveStateLabel, SyncSelectionMode, VersionCheckpoint,
+    AppConfig, AuthMethod, DetectionInfo, DetectionSource, GameEntry, Provider,
+    RemoteMode, RepoGameCatalogEntry, RepoMetadataManifest, SaveStateLabel,
+    SyncSelectionMode, VersionCheckpoint,
 };
-use crate::providers::{scan_provider_libraries, slugify_game_name};
-use crate::safety::{create_safety_backup, extract_archive, is_supported_archive};
+use crate::overwrite::{
+    Leftovers, LiveOverwrite, OverwriteError, OverwriteReason, RootContent,
+    RunningGames, StoredFile, StoredSource, gather_loose_files,
+};
+use crate::pattern::PathFilter;
+use crate::providers::slugify_game_name;
+use crate::safety::{extract_archive, is_supported_archive};
 use crate::sync_engine::{
-    SyncOutcome, read_repo_metadata_manifest, sync_game_with_label,
+    SkipReason, SyncOutcome, read_repo_metadata_manifest, sync_game_with_label,
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -39,6 +46,9 @@ pub struct ReinstateOutcome {
     pub files_restored: usize,
     pub labels_restored: usize,
     pub game_ids: Vec<GameId>,
+    /// Games that were left as they are, each with the reason: running, in a trial, on a
+    /// drive that is not there, or a restore that failed (and was undone).
+    pub skipped: Vec<(GameId, SkipReason)>,
 }
 
 /// Request to import a game's latest or historical save state from another accessible repository.
@@ -291,19 +301,10 @@ fn clone_or_sync_source_into_local(
                 if let Some(parent) = local_repo_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let out = git_command()
-                    .arg("clone")
-                    .arg(src_path)
-                    .arg(local_repo_path)
-                    .output()
-                    .context("Failed to clone local source repository")?;
-                if !out.status.success() {
-                    bail!(
-                        "git clone from {} failed: {}",
-                        src_path.display(),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
+                clone_without_checkout(src_path, local_repo_path).with_context(
+                    || format!("Failed to clone {}", src_path.display()),
+                )?;
+                check_out_head(local_repo_path)?;
             } else {
                 init_or_open_local_repo(local_repo_path, Some(src))?;
                 pull_from_remote_with_url(local_repo_path, auth, Some(src))?;
@@ -321,110 +322,278 @@ fn clone_or_sync_source_into_local(
     Ok(())
 }
 
+/// Where a re-instated game's saves go, and how that was decided.
+struct ReinstateTarget {
+    save_dir: PathBuf,
+    how: TargetChoice,
+}
+
+enum TargetChoice {
+    /// The game already has a save folder on this PC.
+    AsTracked,
+    /// Found next to the installed game, with enough certainty.
+    Discovered(DetectionInfo),
+    /// Nothing certain: SaveVault's own folder for restored saves.
+    Fallback,
+}
+
+/// Save folders found for installed games, kept only where the scan was sure enough to write
+/// into: a restore must not land in a folder that is a guess.
+fn gather_confident_locations(
+    config: &AppConfig,
+) -> HashMap<(Provider, String), (PathBuf, DetectionInfo)> {
+    scan_installed_games(&config.provider_libraries, None, ConfigRoots::Skip)
+        .into_iter()
+        .filter_map(|(game, _)| {
+            let info = game.detection.clone()?;
+            let sure = info.confidence >= AUTO_ENABLE_CONFIDENCE;
+            (sure && !game.is_placeholder()).then(|| {
+                (
+                    (game.provider, game.game_slug.clone()),
+                    (game.save_dir, info),
+                )
+            })
+        })
+        .collect()
+}
+
+fn choose_target(
+    config: &AppConfig,
+    entry: &RepoGameCatalogEntry,
+    places: &ReinstatePlaces<'_>,
+) -> ReinstateTarget {
+    let tracked = config
+        .games
+        .iter()
+        .find(|g| g.id == entry.id)
+        .filter(|g| !g.is_placeholder());
+    if let Some(game) = tracked {
+        return ReinstateTarget {
+            save_dir: game.save_dir.clone(),
+            how: TargetChoice::AsTracked,
+        };
+    }
+    match places
+        .discovered
+        .get(&(entry.provider, entry.game_slug.clone()))
+    {
+        Some((save_dir, info)) => ReinstateTarget {
+            save_dir: save_dir.clone(),
+            how: TargetChoice::Discovered(info.clone()),
+        },
+        None => ReinstateTarget {
+            save_dir: places
+                .fallback_saves_root
+                .join(entry.provider.slug())
+                .join(&entry.game_slug),
+            how: TargetChoice::Fallback,
+        },
+    }
+}
+
+/// The game as it will be once re-instated: the tracked entry, or a new one.
+fn game_for_reinstate(
+    config: &AppConfig,
+    entry: &RepoGameCatalogEntry,
+    target: &ReinstateTarget,
+) -> GameEntry {
+    let mut game = match config.games.iter().find(|g| g.id == entry.id) {
+        Some(existing) => existing.clone(),
+        None => GameEntry {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            game_slug: entry.game_slug.clone(),
+            provider: entry.provider,
+            app_id: entry.app_id.clone(),
+            enabled: true,
+            sync_across_providers: entry.sync_across_providers,
+            active_save_label: entry.active_save_label.clone(),
+            favorite: entry.favorite,
+            version_tracking: entry.version_tracking,
+            ..Default::default()
+        },
+    };
+    let was_waiting = game.is_placeholder();
+    game.save_dir = target.save_dir.clone();
+    game.sync_selection = entry.sync_selection.clone();
+    game.sync_across_providers = entry.sync_across_providers;
+    if was_waiting {
+        // A game known only from the cloud is a usable, protected game once located.
+        game.enabled = true;
+        game.detection = Some(match &target.how {
+            TargetChoice::Discovered(info) => info.clone(),
+            _ => DetectionInfo {
+                source: DetectionSource::Manual,
+                confidence: 100,
+                reason: "Restored here from the repository.".to_string(),
+                database_title: None,
+            },
+        });
+    }
+    game
+}
+
+/// Puts the repository copy of one game into its save folder, behind the safety rules. The
+/// saves that are there are zipped first; nothing there is deleted.
+fn restore_reinstated_game(
+    config: &AppConfig,
+    game: &GameEntry,
+    repo_game_dir: &Path,
+    running: RunningGames<'_>,
+) -> Result<usize, OverwriteError> {
+    let selection = match &game.sync_selection {
+        SyncSelectionMode::EntireFolder => Vec::new(),
+        SyncSelectionMode::SelectedFiles(list) => list.clone(),
+    };
+    let filter = PathFilter::new(&selection, &[] as &[&str]);
+    let contents = [RootContent::from_repository(
+        &game.primary_root(),
+        repo_game_dir,
+        &filter,
+        Leftovers::Keep,
+    )?];
+    let report = LiveOverwrite::of(game)
+        .because(OverwriteReason::RestoreAll)
+        .while_running(running)
+        .put_in_place(config, &contents)?;
+    Ok(report.files_in_place)
+}
+
+/// What deciding where a restored game goes, and whether it may be written to, needs.
+struct ReinstatePlaces<'a> {
+    discovered: HashMap<(Provider, String), (PathBuf, DetectionInfo)>,
+    fallback_saves_root: &'a Path,
+    running: RunningGames<'a>,
+}
+
+/// What became of one game of the repository.
+enum Reinstated {
+    Restored { files: usize },
+    Left(SkipReason),
+    NotInRepository,
+}
+
 /// Re-instates the full game configuration, save state labels, and local save directories
 /// from a repository after a system reset (or onto a fresh machine).
+///
+/// A game that is running, in a trial or not reachable is skipped and reported; the files a
+/// restore replaces are zipped into the safety backups first. A game known only from the
+/// cloud, or one whose location is only a guess, is restored into `fallback_saves_root`.
 pub fn reinstate_full_structure(
     config: &mut AppConfig,
     source_repo_url_or_path: Option<&str>,
     fallback_saves_root: &Path,
+    running: RunningGames<'_>,
 ) -> Result<ReinstateOutcome> {
     if let Some(src) = source_repo_url_or_path {
         clone_or_sync_source_into_local(src, &config.local_repo_path, &config.auth)?;
     }
-
     let inspection = inspect_repository(&config.local_repo_path)?;
     config.separate_folder_per_provider = inspection.separate_folder_per_provider;
     for cat in &inspection.categories {
         config.add_category(cat);
     }
-
-    // Discover locally installed games on the newly reset system to map save paths automatically when present.
-    let discovered = scan_provider_libraries(&config.provider_libraries);
-    let mut discovered_save_map: HashMap<(Provider, String), PathBuf> = HashMap::new();
-    for d in discovered {
-        discovered_save_map.insert((d.provider, d.game_slug), d.save_dir);
-    }
-
+    let places = ReinstatePlaces {
+        discovered: gather_confident_locations(config),
+        fallback_saves_root,
+        running,
+    };
     let mut outcome = ReinstateOutcome::default();
-
     for entry in &inspection.games {
-        let repo_game_dir = config.local_repo_path.join(&entry.repo_subpath);
-        if !repo_game_dir.is_dir() {
-            continue;
+        match reinstate_game(config, entry, &places)? {
+            Reinstated::Restored { files } => {
+                outcome.files_restored += files;
+                outcome.games_reinstated += 1;
+                outcome.game_ids.push(entry.id.clone());
+            }
+            Reinstated::Left(reason) => {
+                outcome.skipped.push((entry.id.clone(), reason))
+            }
+            Reinstated::NotInRepository => {}
         }
+    }
+    let (labels, checkpoints) = (inspection.labels, inspection.version_checkpoints);
+    merge_reinstated_catalog(config, labels, checkpoints, &mut outcome);
+    Ok(outcome)
+}
 
-        let target_save_dir =
-            if let Some(existing) = config.games.iter().find(|g| g.id == entry.id) {
-                existing.save_dir.clone()
-            } else if let Some(found) =
-                discovered_save_map.get(&(entry.provider, entry.game_slug.clone()))
-            {
-                found.clone()
-            } else {
-                fallback_saves_root
-                    .join(entry.provider.slug())
-                    .join(&entry.game_slug)
-            };
-
-        let restored = reassemble_or_copy_dir(
-            &repo_game_dir,
-            &target_save_dir,
-            &entry.sync_selection,
-        )?;
-        outcome.files_restored += restored;
-
-        let mut entry_categories = entry.categories.clone();
-        crate::models::deduplicate_and_sort_categories(&mut entry_categories);
-        for cat in &entry_categories {
-            config.add_category(cat);
+fn reinstate_game(
+    config: &mut AppConfig,
+    entry: &RepoGameCatalogEntry,
+    places: &ReinstatePlaces<'_>,
+) -> Result<Reinstated> {
+    let repo_game_dir = config.local_repo_path.join(&entry.repo_subpath);
+    if !repo_game_dir.is_dir() {
+        return Ok(Reinstated::NotInRepository);
+    }
+    let target = choose_target(config, entry, places);
+    if matches!(target.how, TargetChoice::Fallback) {
+        // A folder SaveVault chose itself: making it is part of the job.
+        fs::create_dir_all(&target.save_dir).with_context(|| {
+            format!("Failed to create {}", target.save_dir.display())
+        })?;
+    }
+    let game = game_for_reinstate(config, entry, &target);
+    match restore_reinstated_game(config, &game, &repo_game_dir, places.running) {
+        Ok(files) => {
+            record_reinstated_game(config, entry, game, files);
+            Ok(Reinstated::Restored { files })
         }
+        Err(err) => Ok(Reinstated::Left(SkipReason::from_overwrite_error(&err))),
+    }
+}
 
-        if let Some(existing) = config.games.iter_mut().find(|g| g.id == entry.id) {
-            existing.save_dir = target_save_dir;
-            existing.sync_selection = entry.sync_selection.clone();
-            existing.sync_across_providers = entry.sync_across_providers;
+/// Stores a re-instated game in the configuration: the entry that was restored into.
+fn record_reinstated_game(
+    config: &mut AppConfig,
+    entry: &RepoGameCatalogEntry,
+    mut game: GameEntry,
+    restored: usize,
+) {
+    let mut entry_categories = entry.categories.clone();
+    crate::models::deduplicate_and_sort_categories(&mut entry_categories);
+    for cat in &entry_categories {
+        config.add_category(cat);
+    }
+    game.last_synced_at = Some(Utc::now());
+    game.last_sync_status = Some(format!("Re-instated {restored} file(s)"));
+    match config.games.iter_mut().find(|g| g.id == entry.id) {
+        Some(existing) => {
+            let categories_unset =
+                existing.categories.is_empty() && !entry_categories.is_empty();
+            existing.save_dir = game.save_dir;
+            existing.enabled = game.enabled;
+            existing.detection = game.detection;
+            existing.sync_selection = game.sync_selection;
+            existing.sync_across_providers = game.sync_across_providers;
             if entry.active_save_label.is_some() {
                 existing.active_save_label = entry.active_save_label.clone();
             }
-            if existing.categories.is_empty() && !entry_categories.is_empty() {
+            if categories_unset {
                 existing.categories = entry_categories;
             }
-            existing.last_synced_at = Some(Utc::now());
-            existing.last_sync_status = Some(format!("Re-instated {restored} file(s)"));
-        } else {
-            config.games.push(GameEntry {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                game_slug: entry.game_slug.clone(),
-                provider: entry.provider,
-                app_id: entry.app_id.clone(),
-                install_dir: None,
-                save_dir: target_save_dir,
-                enabled: true,
-                sync_selection: entry.sync_selection.clone(),
-                sync_rate_override: None,
-                sync_across_providers: entry.sync_across_providers,
-                last_synced_at: Some(Utc::now()),
-                last_sync_status: Some(format!("Re-instated {restored} file(s)")),
-                active_save_label: entry.active_save_label.clone(),
-                favorite: entry.favorite,
-                categories: entry_categories,
-                version_tracking: entry.version_tracking,
-
-                ..Default::default()
-            });
+            existing.last_synced_at = game.last_synced_at;
+            existing.last_sync_status = game.last_sync_status;
         }
-
-        outcome.games_reinstated += 1;
-        outcome.game_ids.push(entry.id.clone());
+        None => {
+            game.categories = entry_categories;
+            config.games.push(game);
+        }
     }
+}
 
+fn merge_reinstated_catalog(
+    config: &mut AppConfig,
+    labels: Vec<SaveStateLabel>,
+    checkpoints: Vec<VersionCheckpoint>,
+    outcome: &mut ReinstateOutcome,
+) {
     let mut existing_label_keys: BTreeSet<(GameId, String)> = config
         .save_state_labels
         .iter()
         .map(|l| (l.game_id.clone(), l.commit_hash.clone()))
         .collect();
-    for lbl in inspection.labels {
+    for lbl in labels {
         if existing_label_keys.insert((lbl.game_id.clone(), lbl.commit_hash.clone())) {
             config.save_state_labels.push(lbl);
             outcome.labels_restored += 1;
@@ -443,7 +612,7 @@ pub fn reinstate_full_structure(
             )
         })
         .collect();
-    for cp in inspection.version_checkpoints {
+    for cp in checkpoints {
         let key = (
             cp.game_id.clone(),
             cp.profile_id.clone(),
@@ -454,8 +623,6 @@ pub fn reinstate_full_structure(
             config.version_checkpoints.push(cp);
         }
     }
-
-    Ok(outcome)
 }
 
 /// Ensures an accessible external repository (local path or remote URL) is ready to inspect on disk.
@@ -477,6 +644,84 @@ pub fn prepare_external_repo(
     Ok(cache_dir.to_path_buf())
 }
 
+/// The game a shared save is imported into: the tracked one pointed at the chosen folder, or
+/// a new one.
+fn game_to_import_into(
+    config: &AppConfig,
+    req: &ExternalImportRequest,
+    target_id: &GameId,
+) -> GameEntry {
+    match config.games.iter().find(|g| g.id == *target_id) {
+        Some(existing) => GameEntry {
+            save_dir: req.target_save_dir.clone(),
+            enabled: true,
+            ..existing.clone()
+        },
+        None => GameEntry {
+            id: target_id.clone(),
+            name: req.source_game.name.clone(),
+            game_slug: req.source_game.game_slug.clone(),
+            provider: req.target_provider,
+            app_id: req.source_game.app_id.clone(),
+            save_dir: req.target_save_dir.clone(),
+            enabled: true,
+            ..Default::default()
+        },
+    }
+}
+
+/// Lays a shared repository's save folder over the game's save folder, behind the safety rules.
+fn put_shared_saves_in_place(
+    config: &AppConfig,
+    game: &GameEntry,
+    source_game_dir: &Path,
+    running: RunningGames<'_>,
+) -> Result<()> {
+    fs::create_dir_all(&game.save_dir).with_context(|| {
+        format!(
+            "Failed to create target save directory {}",
+            game.save_dir.display()
+        )
+    })?;
+    let everything = PathFilter::new(&[] as &[&str], &[] as &[&str]);
+    let contents = [RootContent::from_repository(
+        &game.primary_root(),
+        source_game_dir,
+        &everything,
+        Leftovers::Keep,
+    )?];
+    LiveOverwrite::of(game)
+        .because(OverwriteReason::Import)
+        .while_running(running)
+        .put_in_place(config, &contents)?;
+    Ok(())
+}
+
+/// The folder of the shared repository that holds the game's saves: as they are now, or checked
+/// out from the commit asked for into a folder that is removed when it is dropped.
+fn stage_shared_game_folder(
+    external_repo_path: &Path,
+    req: &ExternalImportRequest,
+) -> Result<(Option<TempDir>, PathBuf)> {
+    let Some(commit_hash) = req.commit_hash.as_deref() else {
+        return Ok((None, external_repo_path.join(&req.source_game.repo_subpath)));
+    };
+    let tmp = TempDir::new()?;
+    if external_repo_path.join(".git").exists() {
+        clone_without_checkout(external_repo_path, tmp.path())
+            .context("Failed to stage external repository")?;
+        checkout_path_at_commit(
+            tmp.path(),
+            commit_hash,
+            Path::new(&req.source_game.repo_subpath),
+        )?;
+    } else {
+        copy_dir_all(external_repo_path, tmp.path())?;
+    }
+    let dir = tmp.path().join(&req.source_game.repo_subpath);
+    Ok((Some(tmp), dir))
+}
+
 /// Imports a game's latest or historical commit save state from an external/shared repository
 /// into the current user's save directory and own sync repository.
 pub fn import_game_from_external_repo(
@@ -484,42 +729,10 @@ pub fn import_game_from_external_repo(
     external_repo_path: &Path,
     req: &ExternalImportRequest,
     remote: RemoteMode,
+    running: RunningGames<'_>,
 ) -> Result<SyncOutcome> {
-    let temp_holder: Option<TempDir>;
-    let source_game_dir = if let Some(commit_hash) = req.commit_hash.as_deref() {
-        let tmp = TempDir::new()?;
-        if external_repo_path.join(".git").exists() {
-            let clone_out = git_command()
-                .arg("clone")
-                .arg("--quiet")
-                .arg(external_repo_path)
-                .arg(tmp.path())
-                .output()
-                .context(
-                    "Failed to clone external repository for historical checkout",
-                )?;
-            if !clone_out.status.success() {
-                bail!(
-                    "Failed to stage external repository: {}",
-                    String::from_utf8_lossy(&clone_out.stderr).trim()
-                );
-            }
-            checkout_path_at_commit(
-                tmp.path(),
-                commit_hash,
-                Path::new(&req.source_game.repo_subpath),
-            )?;
-        } else {
-            copy_dir_all(external_repo_path, tmp.path())?;
-        }
-        let dir = tmp.path().join(&req.source_game.repo_subpath);
-        temp_holder = Some(tmp);
-        dir
-    } else {
-        temp_holder = None;
-        external_repo_path.join(&req.source_game.repo_subpath)
-    };
-
+    let (temp_holder, source_game_dir) =
+        stage_shared_game_folder(external_repo_path, req)?;
     if !source_game_dir.is_dir() {
         bail!(
             "Game save directory '{}' not found in external repository",
@@ -527,36 +740,16 @@ pub fn import_game_from_external_repo(
         );
     }
 
-    reassemble_or_copy_dir(
-        &source_game_dir,
-        &req.target_save_dir,
-        &SyncSelectionMode::EntireFolder,
-    )?;
+    let target_id = GameId::for_slug(req.target_provider, &req.source_game.game_slug);
+    let game = game_to_import_into(config, req, &target_id);
+    put_shared_saves_in_place(config, &game, &source_game_dir, running)?;
     drop(temp_holder);
 
-    let target_id = GameId::for_slug(req.target_provider, &req.source_game.game_slug);
     if let Some(existing) = config.games.iter_mut().find(|g| g.id == target_id) {
         existing.save_dir = req.target_save_dir.clone();
         existing.enabled = true;
     } else {
-        config.games.push(GameEntry {
-            id: target_id.clone(),
-            name: req.source_game.name.clone(),
-            game_slug: req.source_game.game_slug.clone(),
-            provider: req.target_provider,
-            app_id: req.source_game.app_id.clone(),
-            install_dir: None,
-            save_dir: req.target_save_dir.clone(),
-            enabled: true,
-            sync_selection: SyncSelectionMode::EntireFolder,
-            sync_rate_override: None,
-            sync_across_providers: false,
-            last_synced_at: None,
-            last_sync_status: None,
-            active_save_label: None,
-
-            ..Default::default()
-        });
+        config.games.push(game);
     }
 
     let resolved_label = req
@@ -571,12 +764,87 @@ pub fn import_game_from_external_repo(
     sync_game_with_label(config, &target_id, Some(&resolved_label), remote)
 }
 
+/// Lays an online save (a file, a folder or an archive) over the game's save folder, behind
+/// the safety rules. An archive is unpacked next to the data folder first, bounded like any
+/// archive from elsewhere.
+fn put_online_save_in_place(
+    config: &AppConfig,
+    game: &GameEntry,
+    req: &OnlineSaveImportRequest,
+    running: RunningGames<'_>,
+) -> Result<()> {
+    fs::create_dir_all(&req.target_save_dir).with_context(|| {
+        format!(
+            "Failed to create target save directory {}",
+            req.target_save_dir.display()
+        )
+    })?;
+    let unpacked = TempDir::new()?;
+    let root = game.primary_root();
+    let files = if req.source_path.is_dir() {
+        let everything = PathFilter::new(&[] as &[&str], &[] as &[&str]);
+        let content = RootContent::from_repository(
+            &root,
+            &req.source_path,
+            &everything,
+            Leftovers::Keep,
+        )?;
+        content.files
+    } else if is_supported_archive(&req.source_path) {
+        extract_archive(&req.source_path, unpacked.path())?;
+        gather_loose_files(unpacked.path())?
+    } else {
+        let file_name = req
+            .source_path
+            .file_name()
+            .context("Invalid online save filename")?;
+        vec![StoredFile {
+            rel: PathBuf::from(file_name),
+            source: StoredSource::Copy(req.source_path.clone()),
+        }]
+    };
+    let contents = [RootContent {
+        root,
+        files,
+        leftovers: Leftovers::Keep,
+    }];
+    LiveOverwrite::of(game)
+        .because(OverwriteReason::Import)
+        .while_running(running)
+        .put_in_place(config, &contents)?;
+    Ok(())
+}
+
+/// Points the game at the folder the save is imported into, adding it when it is new.
+fn register_online_game(
+    config: &mut AppConfig,
+    req: &OnlineSaveImportRequest,
+    game_id: &GameId,
+    (name, slug): (&str, String),
+) {
+    if let Some(existing) = config.games.iter_mut().find(|g| g.id == *game_id) {
+        existing.save_dir = req.target_save_dir.clone();
+        existing.enabled = true;
+        return;
+    }
+    config.games.push(GameEntry {
+        id: game_id.clone(),
+        name: name.to_string(),
+        game_slug: slug,
+        provider: req.provider,
+        save_dir: req.target_save_dir.clone(),
+        enabled: true,
+        ..Default::default()
+    });
+}
+
 /// Imports a save file, folder, or archive from an online source into a game's local save
 /// directory, optionally committing a pre-import backup first, then syncing with a label.
 pub fn import_online_save(
     config: &mut AppConfig,
     req: &OnlineSaveImportRequest,
     remote: RemoteMode,
+    running: RunningGames<'_>,
 ) -> Result<SyncOutcome> {
     if !req.source_path.exists() {
         bail!(
@@ -591,32 +859,9 @@ pub fn import_online_save(
 
     let slug = slugify_game_name(clean_name);
     let game_id = GameId::for_slug(req.provider, &slug);
+    register_online_game(config, req, &game_id, (clean_name, slug));
 
-    if let Some(existing) = config.games.iter_mut().find(|g| g.id == game_id) {
-        existing.save_dir = req.target_save_dir.clone();
-        existing.enabled = true;
-    } else {
-        config.games.push(GameEntry {
-            id: game_id.clone(),
-            name: clean_name.to_string(),
-            game_slug: slug,
-            provider: req.provider,
-            app_id: None,
-            install_dir: None,
-            save_dir: req.target_save_dir.clone(),
-            enabled: true,
-            sync_selection: SyncSelectionMode::EntireFolder,
-            sync_rate_override: None,
-            sync_across_providers: false,
-            last_synced_at: None,
-            last_sync_status: None,
-            active_save_label: None,
-
-            ..Default::default()
-        });
-    }
-
-    // Create a safety backup commit of any existing local saves before overwriting.
+    // Create a snapshot of any existing local saves before overwriting.
     if req.backup_existing_before_import && dir_has_any_file(&req.target_save_dir) {
         sync_game_with_label(
             config,
@@ -625,42 +870,13 @@ pub fn import_online_save(
             RemoteMode::LocalOnly,
         )?;
     }
-    if let Some(game) = config.games.iter().find(|g| g.id == game_id) {
-        create_safety_backup(config, game, "before import")?;
-    }
-
-    fs::create_dir_all(&req.target_save_dir).with_context(|| {
-        format!(
-            "Failed to create target save directory {}",
-            req.target_save_dir.display()
-        )
-    })?;
-
-    if req.source_path.is_dir() {
-        reassemble_or_copy_dir(
-            &req.source_path,
-            &req.target_save_dir,
-            &SyncSelectionMode::EntireFolder,
-        )?;
-    } else if req.source_path.is_file() {
-        let lower_name = req
-            .source_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let _ = &lower_name;
-        if is_supported_archive(&req.source_path) {
-            extract_archive(&req.source_path, &req.target_save_dir)?;
-        } else {
-            let file_name = req
-                .source_path
-                .file_name()
-                .context("Invalid online save filename")?;
-            fs::copy(&req.source_path, req.target_save_dir.join(file_name))?;
-        }
-    }
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == game_id)
+        .cloned()
+        .context("game vanished")?;
+    put_online_save_in_place(config, &game, req, running)?;
 
     let label = req
         .label

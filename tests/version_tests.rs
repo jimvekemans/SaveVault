@@ -9,6 +9,7 @@ use save_game_manager::models::{
     AppConfig, AuthMethod, GameEntry, GameId, GameVersion, Provider, RemoteMode,
     RemoteUrl, Secret, VersionKey, VersionSource, VersionTracking,
 };
+use save_game_manager::overwrite::RunningGames;
 use save_game_manager::profiles::{ProfileStart, create_profile, switch_profile};
 use save_game_manager::sync_engine::{
     SnapshotMeta, SyncOptions, compact_snapshot_history_before, delete_snapshot,
@@ -16,6 +17,7 @@ use save_game_manager::sync_engine::{
     rollback_game_to_commit, sync_games,
 };
 use save_game_manager::trial::{self, TrialOptions};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -253,11 +255,25 @@ fn checkpoints_are_pinned_in_every_profile() {
 
     let p2 =
         create_profile(&mut cfg, &id, "Hardcore", "", ProfileStart::Empty).unwrap();
-    switch_profile(&mut cfg, &id, &p2, RemoteMode::LocalOnly).unwrap();
+    switch_profile(
+        &mut cfg,
+        &id,
+        &p2,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
     write(&saves.join("world.sav"), "hardcore-101");
     let p2_sha = sync_local(&mut cfg, &id).committed_sha.unwrap();
 
-    switch_profile(&mut cfg, &id, "", RemoteMode::LocalOnly).unwrap();
+    switch_profile(
+        &mut cfg,
+        &id,
+        "",
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
 
     // Update to build 102 while Main is active; both profiles' last 101 saves are pinned.
     write_steam_acf(&steam, "100", "Alpha", "102", 1_700_001_000, None);
@@ -448,7 +464,14 @@ fn last_save_of_a_version_can_be_restored_by_name() {
     sync_local(&mut cfg, &id);
 
     let rev = resolve_last_snapshot_on(&cfg, &id, "", "Alpha 0.7").unwrap();
-    rollback_game_to_commit(&mut cfg, &id, &rev, RemoteMode::LocalOnly).unwrap();
+    rollback_game_to_commit(
+        &mut cfg,
+        &id,
+        &rev,
+        RemoteMode::LocalOnly,
+        RunningGames::Known(&BTreeSet::new()),
+    )
+    .unwrap();
     assert_eq!(
         fs::read_to_string(saves.join("world.sav")).unwrap(),
         "v0.7-save"

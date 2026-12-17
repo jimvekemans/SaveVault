@@ -9,7 +9,8 @@ On Linux, <config_dir> defaults to:
   ~/.config/save_game_manager/config.json
 
 Override the config file location via:
-  --config <FILE>           (highest priority, CLI flag)
+  --config <FILE>           (highest priority, CLI flag; the file must exist, else exit 2.
+                             To start a new settings file, use SAVEVAULT_CONFIG.)
   SAVEVAULT_CONFIG=<FILE>   (environment variable)
 
 Inspect the active configuration safely (with secrets redacted):
@@ -23,6 +24,13 @@ Check system prerequisites, config readability, and file permissions:
 Corrupt file protection:
   If config.json or secrets.json cannot be parsed, SaveVault archives the corrupt
   file alongside a timestamped .unreadable-* backup and refuses to overwrite it.
+  A config.json written by a NEWER SaveVault is neither archived nor changed: every
+  command stops with exit code 1 and says so, and the window opens without saving.
+
+Saving settings:
+  A command or a background job saves only what it changed, onto the file as it is
+  by then (config.json.lock is held for that moment), so settings changed in the
+  window while a command runs are not lost.
 
 Per-game version tracking fields (inside each game entry in config.json):
   - version_tracking: "Off" (default), "Auto" (read Steam/Heroic/Legendary/Nile build),

@@ -1,8 +1,9 @@
 //! Composition root (`AppContext`), startup path resolution, and `ConfigStore` port.
 
 use crate::config::{
-    default_config, default_config_path, default_data_dir, load_config,
-    load_config_or_archive, load_config_read_only, redact_url_credentials, save_config,
+    ConfigEdits, WindowConfig, default_config, default_config_path, default_data_dir,
+    load_config, load_config_for_window, load_config_read_only, redact_url_credentials,
+    save_config, update_config,
 };
 use crate::files::{FileAccess, write_file_atomically};
 use crate::models::AppConfig;
@@ -100,7 +101,37 @@ pub trait ConfigStore: Send + Sync {
             ),
         }
     }
+    /// What the desktop app opens with. A store that can tell a file from a newer SaveVault
+    /// from a broken one answers [`WindowConfig::Locked`] for it.
+    fn load_for_window(&self, path: &Path) -> WindowConfig {
+        let (config, notice) = self.load_or_archive(path);
+        WindowConfig::Ready { config, notice }
+    }
     fn save(&self, path: &Path, config: &AppConfig) -> Result<()>;
+    /// Reads the settings as they are now, lets `change` edit them and saves the result. A
+    /// store on a real file keeps other writers out meanwhile, so nobody's save is lost.
+    fn update(
+        &self,
+        path: &Path,
+        change: &mut dyn FnMut(&mut AppConfig),
+    ) -> Result<AppConfig> {
+        let mut current = self.load(path)?;
+        change(&mut current);
+        self.save(path, &current)?;
+        Ok(current)
+    }
+    /// Saves what `edited` changed since `base`, onto the settings as they are now: what
+    /// anyone saved in the meantime stays (see [`ConfigEdits`] for who wins when both
+    /// changed a field).
+    fn save_edits(
+        &self,
+        path: &Path,
+        base: &AppConfig,
+        edited: &AppConfig,
+    ) -> Result<AppConfig> {
+        let edits = ConfigEdits::between(base, edited);
+        self.update(path, &mut |current| edits.apply_to(current))
+    }
     fn describe_save(&self, config: &AppConfig) -> String;
     fn preview_artifact(&self) -> Option<&Path> {
         None
@@ -124,11 +155,23 @@ impl ConfigStore for LiveConfigStore {
     }
 
     fn load_or_archive(&self, path: &Path) -> (AppConfig, Option<String>) {
-        load_config_or_archive(path)
+        crate::config::load_config_or_archive(path)
+    }
+
+    fn load_for_window(&self, path: &Path) -> WindowConfig {
+        load_config_for_window(path)
     }
 
     fn save(&self, path: &Path, config: &AppConfig) -> Result<()> {
         save_config(path, config)
+    }
+
+    fn update(
+        &self,
+        path: &Path,
+        change: &mut dyn FnMut(&mut AppConfig),
+    ) -> Result<AppConfig> {
+        update_config(path, change)
     }
 
     fn describe_save(&self, config: &AppConfig) -> String {
@@ -412,6 +455,94 @@ mod tests {
         assert_eq!(plan["mode"], "preview");
         assert_eq!(plan["tracked_games"], 1);
         assert_eq!(plan["game_ids"][0], "steam:elden_ring");
+    }
+
+    #[test]
+    fn saving_what_a_command_changed_keeps_what_another_window_saved_meanwhile() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut on_disk = default_config();
+        on_disk.games.push(GameEntry {
+            id: GameId::new("steam:alpha"),
+            name: "Alpha".into(),
+            game_slug: "alpha".into(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("alpha"),
+            ..Default::default()
+        });
+        save_config(&path, &on_disk).unwrap();
+        let store = LiveConfigStore;
+        let base = store.load(&path).unwrap();
+        let mut command = base.clone();
+        command.games[0].last_sync_status = Some("Synced".into());
+        // The desktop app saves while the command runs.
+        let mut window = base.clone();
+        window.sync_enabled = true;
+        window.games[0].save_dir = tmp.path().join("moved");
+        window.games.push(GameEntry {
+            id: GameId::new("steam:beta"),
+            name: "Beta".into(),
+            game_slug: "beta".into(),
+            provider: Provider::Steam,
+            save_dir: tmp.path().join("beta"),
+            ..Default::default()
+        });
+        save_config(&path, &window).unwrap();
+
+        store.save_edits(&path, &base, &command).unwrap();
+
+        let saved = store.load(&path).unwrap();
+        assert!(saved.sync_enabled);
+        assert_eq!(saved.games.len(), 2);
+        assert_eq!(saved.games[0].save_dir, tmp.path().join("moved"));
+        assert_eq!(saved.games[0].last_sync_status.as_deref(), Some("Synced"));
+    }
+
+    #[test]
+    fn updates_from_several_writers_at_once_all_land() {
+        let tmp = TempDir::new().unwrap();
+        let path = std::sync::Arc::new(tmp.path().join("config.json"));
+        save_config(&path, &default_config()).unwrap();
+
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let path = std::sync::Arc::clone(&path);
+                std::thread::spawn(move || {
+                    LiveConfigStore
+                        .update(&path, &mut |config| {
+                            config.categories.push(format!("category {n}"))
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let saved = LiveConfigStore.load(&path).unwrap();
+        assert_eq!(saved.categories.len(), 8, "{:?}", saved.categories);
+    }
+
+    #[test]
+    fn a_preview_store_saves_the_edits_as_a_plan_and_leaves_the_file_alone() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        save_config(&path, &default_config()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let store = PreviewConfigStore::new(tmp.path().join("plan.json"));
+        let base = store.load(&path).unwrap();
+        let mut edited = base.clone();
+        edited.sync_enabled = true;
+
+        store.save_edits(&path, &base, &edited).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let plan: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("plan.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan["sync_enabled"], true);
     }
 
     #[test]

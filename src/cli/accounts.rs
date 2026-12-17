@@ -1,6 +1,6 @@
 //! Steam accounts of multi-account games: `--label-steam-account`, `--steam-accounts`.
 
-use super::{CliError, CliResult, Exit, arg, find_game_id, load};
+use super::{CliError, CliResult, Exit, arg, find_game_id, load_for_update};
 use crate::context::AppContext;
 use crate::models::{AccountSync, AppConfig, SteamAccountRoot};
 use crate::steam_accounts::{
@@ -20,12 +20,12 @@ pub(super) fn run_label_steam_account(
             "'{raw_id}' is not a valid Steam3 Account ID or 17-digit SteamID64."
         )));
     };
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     config.set_steam_account_label(&account, label);
-    ctx.config_store().save(&config_path, &config)?;
+    loaded.save(ctx, &config)?;
     match label.trim() {
-        "" => println!("Cleared the label of Steam account {account}."),
-        label => println!("Labeled Steam account {account} as '{label}'."),
+        "" => outln!("Cleared the label of Steam account {account}."),
+        label => outln!("Labeled Steam account {account} as '{label}'."),
     }
     Ok(Exit::Success)
 }
@@ -38,7 +38,7 @@ pub(super) fn run_steam_accounts(ctx: &AppContext, args: &[String]) -> CliResult
         2,
         "comma-separated Steam account IDs/labels, or 'all'",
     )?;
-    let (config_path, mut config) = load(ctx)?;
+    let (loaded, mut config) = load_for_update(ctx)?;
     let game_id = find_game_id(&config, needle)?;
     let game = config
         .games
@@ -66,8 +66,8 @@ pub(super) fn run_steam_accounts(ctx: &AppContext, args: &[String]) -> CliResult
     for root in &choice.roots {
         game.set_steam_account_sync(&root.account, sync_of(&root.account, &chosen));
     }
-    ctx.config_store().save(&config_path, &config)?;
-    println!(
+    loaded.save(ctx, &config)?;
+    outln!(
         "{} Steam accounts: {}",
         choice.game_name,
         choice.describe(&config, &chosen)

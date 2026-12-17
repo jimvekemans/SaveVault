@@ -10,10 +10,12 @@
 //! Importing never deletes anything: files from the backup are laid over the game's current
 //! save folders after a safety zip of what is there now.
 
-use crate::files::{FileAccess, resolve_symlink_target, write_file_atomically};
 use crate::models::GameId;
 use crate::models::{AppConfig, GameEntry, SaveRoot};
-use crate::safety::create_safety_backup;
+use crate::overwrite::{
+    Leftovers, LiveOverwrite, OverwriteReason, RootContent, RunningGames, StoredFile,
+    StoredSource,
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -353,6 +355,7 @@ pub fn import_into_game(
     config: &AppConfig,
     game_dir: &Path,
     game_id: &GameId,
+    running: RunningGames<'_>,
 ) -> Result<ImportOutcome> {
     let target = config
         .games
@@ -373,41 +376,79 @@ pub fn import_into_game(
             target.name
         );
     }
-    let roots = target.active_roots();
 
     // Read and check everything before the first write, so a damaged backup changes nothing.
-    let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let backup = BackupFiles {
+        dir: game_dir,
+        mapping: &mapping,
+        files: &files,
+    };
+    let contents = stage_planned_files(&backup, &plan, target)?;
+    let report = LiveOverwrite::of(target)
+        .because(OverwriteReason::LudusaviImport)
+        .while_running(running)
+        .put_in_place(config, &contents)?;
+    Ok(ImportOutcome {
+        restored: plan.matched.len(),
+        unmatched: plan.unmatched,
+        safety_backup: report.safety_zip,
+    })
+}
+
+/// A backup of one game: where it lies, what its mapping says and its newest files.
+struct BackupFiles<'a> {
+    dir: &'a Path,
+    mapping: &'a Mapping,
+    files: &'a [LatestFile],
+}
+
+/// The files of the plan, read from the backup, grouped by the save folder they go to.
+fn stage_planned_files(
+    backup: &BackupFiles<'_>,
+    plan: &ImportPlan,
+    target: &GameEntry,
+) -> Result<Vec<RootContent>> {
+    let roots = target.active_roots();
+    let mut by_root: BTreeMap<String, Vec<StoredFile>> = BTreeMap::new();
     for planned in &plan.matched {
-        let file = files
+        let file = backup
+            .files
             .iter()
             .find(|f| f.original == planned.original)
             .context("backup changed while it was being read")?;
-        let root = roots
-            .iter()
-            .find(|r| r.id == planned.root_id)
-            .context("save folder vanished")?;
-        staged.push((
-            root.path.join(&planned.relative),
-            read_backed_up_file(game_dir, &mapping, file)?,
-        ));
+        by_root
+            .entry(planned.root_id.clone())
+            .or_default()
+            .push(StoredFile {
+                rel: planned.relative.clone(),
+                source: StoredSource::Bytes(read_backed_up_file(
+                    backup.dir,
+                    backup.mapping,
+                    file,
+                )?),
+            });
     }
-
-    let safety_backup = create_safety_backup(config, target, "before Ludusavi import")?;
-    for (dest, bytes) in &staged {
-        let target = resolve_symlink_target(dest);
-        write_file_atomically(&target, bytes, FileAccess::KeepExisting)?;
-    }
-    Ok(ImportOutcome {
-        restored: staged.len(),
-        unmatched: plan.unmatched,
-        safety_backup,
-    })
+    by_root
+        .into_iter()
+        .map(|(root_id, files)| {
+            let root = roots
+                .iter()
+                .find(|r| r.id == root_id)
+                .context("save folder vanished")?;
+            Ok(RootContent {
+                root: root.clone(),
+                files,
+                leftovers: Leftovers::Keep,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::Provider;
+    use std::collections::BTreeSet;
     use tempfile::TempDir;
 
     fn fixtures() -> PathBuf {
@@ -463,6 +504,7 @@ mod tests {
                 &cfg,
                 &fixtures().join(fixture),
                 &GameId::new("other:game1"),
+                RunningGames::Known(&BTreeSet::new()),
             );
             assert!(
                 none.is_err(),
@@ -561,8 +603,13 @@ backups:
             ["C:/Users/alice/Documents/Elsewhere/notes.txt"]
         );
 
-        let outcome =
-            import_into_game(&cfg, &backup, &GameId::new("other:game1")).unwrap();
+        let outcome = import_into_game(
+            &cfg,
+            &backup,
+            &GameId::new("other:game1"),
+            RunningGames::Known(&BTreeSet::new()),
+        )
+        .unwrap();
         assert_eq!(outcome.restored, 3);
         assert_eq!(
             fs::read(saves.join("slot1.sav")).unwrap(),
@@ -604,7 +651,15 @@ backups:
             b"x",
         )
         .unwrap();
-        assert!(import_into_game(&cfg, &backup, &GameId::new("other:game1")).is_err());
+        assert!(
+            import_into_game(
+                &cfg,
+                &backup,
+                &GameId::new("other:game1"),
+                RunningGames::Known(&BTreeSet::new())
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(saves.join("slot1.sav")).unwrap(), b"local");
         assert!(!saves.join("slot2.sav").exists());
 

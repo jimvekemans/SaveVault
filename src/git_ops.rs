@@ -48,6 +48,11 @@ pub const SNAPSHOT_META_FILE: &str = "@sgm_snapshot.json";
 const GITATTRIBUTES_LEGACY: &str = "*.sgm_part.* binary\n*.sav binary\n*.bin binary\n";
 /// Save files are opaque: never convert line endings, never diff, never merge.
 const GITATTRIBUTES: &str = "* -text -diff -merge\n";
+/// Same rules, but in `.git/info/attributes`, which outranks every `.gitattributes` in the
+/// tree, including the ones that belong to a game's save folder. Also switches off filters
+/// (LFS, smudge), keyword expansion, re-encoding and `archive` exclusions that such a file
+/// could ask for, so every byte stored is every byte restored.
+const SAVE_ATTRIBUTES: &str = "* -text -diff -merge -filter -ident -working-tree-encoding -eol -export-ignore -export-subst\n";
 const DEFAULT_HISTORY_LIMIT: usize = 200;
 
 /// Repository-level file recording how many times the history has been compacted.
@@ -280,6 +285,7 @@ pub fn init_or_open_local_repo(
             crate::files::FileAccess::KeepExisting,
         )?;
     }
+    ensure_save_attributes(repo_path)?;
 
     if let Some(url) = remote_url {
         let (stored_url, _) = crate::config::strip_http_url_credentials(url);
@@ -313,17 +319,56 @@ pub fn init_or_open_local_repo(
     Ok(())
 }
 
+/// Makes git treat every file in `repo_path` as opaque bytes, for repositories SaveVault
+/// created long ago as well as new ones (see [`SAVE_ATTRIBUTES`]). Every function here that
+/// reads or writes file content through git calls this first, because a repository is not
+/// always opened through [`init_or_open_local_repo`] before it is used.
+pub fn ensure_save_attributes(repo_path: &Path) -> Result<()> {
+    let git_dir = repo_path.join(".git");
+    if !git_dir.is_dir() {
+        return Ok(());
+    }
+    let attributes = git_dir.join("info").join("attributes");
+    if fs::read_to_string(&attributes).ok().as_deref() == Some(SAVE_ATTRIBUTES) {
+        return Ok(());
+    }
+    crate::files::write_file_atomically(
+        &attributes,
+        SAVE_ATTRIBUTES.as_bytes(),
+        crate::files::FileAccess::KeepExisting,
+    )?;
+    Ok(())
+}
+
+/// Pathspecs for files that are never save data (launcher bookkeeping, OS thumbnails,
+/// SaveVault's own temporary files). Adding with `-f` would otherwise commit them from the
+/// repository folder, where a leftover can sit after a crash or a visit with a file browser.
+fn never_commit_pathspecs() -> Vec<String> {
+    crate::pattern::BUILTIN_EXCLUDES
+        .iter()
+        .filter(|pattern| pattern.starts_with("**/"))
+        .map(|pattern| format!(":(exclude,glob,icase){pattern}"))
+        .collect()
+}
+
 /// Stages all changes in `repo_path` and creates a commit if anything changed.
+///
+/// Ignore rules (`.gitignore` in a save folder, a global ignore file, `.git/info/exclude`)
+/// are meant for source code: a save file they match must still be backed up, so files are
+/// added with `-f`.
 pub fn commit_all_if_changed(
     repo_path: &Path,
     message: &str,
 ) -> Result<Option<String>> {
+    ensure_save_attributes(repo_path)?;
     let mut add = git_base(repo_path);
-    add.args(["add", "-A"]);
-    run_git_checked(add, "add -A")?;
+    add.args(["add", "-A", "-f", "--", "."]);
+    add.args(never_commit_pathspecs());
+    run_git_checked(add, "add -A -f")?;
 
     let mut status = git_base(repo_path);
-    status.args(["status", "--porcelain"]);
+    status.args(["status", "--porcelain", "--", "."]);
+    status.args(never_commit_pathspecs());
     let status_out = run_git_checked(status, "status --porcelain")?;
     if status_out.trim().is_empty() {
         return Ok(None);
@@ -336,17 +381,130 @@ pub fn commit_all_if_changed(
     Ok(head_commit(repo_path))
 }
 
-/// Name of the checked-out branch (`main` when the repository has no commits yet).
+/// True for a pathspec that only removes paths from a selection (`:(exclude)folder`).
+fn is_exclude_pathspec(spec: &str) -> bool {
+    spec.starts_with(":(exclude") || spec.starts_with(":!") || spec.starts_with(":^")
+}
+
 /// Puts `paths` back to how they are in the last commit, removing anything new under them.
 /// Used when copying a game's saves into the repository failed part-way, so the half-written
 /// folder is not swept into the next snapshot.
-pub fn discard_uncommitted_under(repo_path: &Path, paths: &[PathBuf]) {
-    for path in paths {
-        let rel = path.to_string_lossy();
-        if has_head_commit(repo_path) && path_exists_at(repo_path, "HEAD", path) {
-            let _ = git_ok(repo_path, &["checkout", "HEAD", "--", rel.as_ref()]);
+///
+/// `paths` holds the folders to reset, optionally followed by `:(exclude)` pathspecs that
+/// carve parts out of them. Each git command runs once over the whole list: an exclude-only
+/// pathspec on its own selects everything else in the repository, so it must never be given
+/// to git by itself. When there is no folder in `paths`, nothing is touched.
+pub fn discard_uncommitted_under(repo_path: &Path, paths: &[PathBuf]) -> Result<()> {
+    ensure_save_attributes(repo_path)?;
+    let specs: Vec<String> = paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let (carve_outs, folders): (Vec<&String>, Vec<&String>) =
+        specs.iter().partition(|spec| is_exclude_pathspec(spec));
+    if folders.is_empty() {
+        return Ok(());
+    }
+
+    let tracked: Vec<&String> = if has_head_commit(repo_path) {
+        folders
+            .iter()
+            .copied()
+            .filter(|folder| path_exists_at(repo_path, "HEAD", Path::new(folder)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !tracked.is_empty() {
+        let mut restore = git_base(repo_path);
+        restore.args(["checkout", "-q", "HEAD", "--"]);
+        restore.args(tracked.iter().chain(carve_outs.iter()));
+        run_git_checked(restore, "checkout HEAD (discard partial copy)")?;
+    }
+    let mut clean = git_base(repo_path);
+    clean.args(["clean", "-fdqx", "--"]);
+    clean.args(folders.iter().chain(carve_outs.iter()));
+    run_git_checked(clean, "clean (discard partial copy)")?;
+    Ok(())
+}
+
+/// Clones `source` into `destination` without checking anything out, so the save
+/// attributes are in place before the first file is written.
+pub fn clone_without_checkout(source: &Path, destination: &Path) -> Result<()> {
+    let mut clone = git_command();
+    clone
+        .args(["clone", "--quiet", "--no-checkout"])
+        .arg(source)
+        .arg(destination);
+    run_git_checked(clone, "clone")?;
+    ensure_save_attributes(destination)
+}
+
+/// Writes the files of `HEAD` into the working folder of a repository made by
+/// [`clone_without_checkout`]. A repository without any commit has nothing to write.
+pub fn check_out_head(repo_path: &Path) -> Result<()> {
+    ensure_save_attributes(repo_path)?;
+    if !has_head_commit(repo_path) {
+        return Ok(());
+    }
+    let mut checkout = git_base(repo_path);
+    checkout.args(["reset", "-q", "--hard", "HEAD"]);
+    run_git_checked(checkout, "checkout HEAD")?;
+    Ok(())
+}
+
+/// A `.git/index.lock` younger than this may belong to a git command that is still running
+/// (git holds it from the start of `add` until the index is written, which takes seconds for a
+/// big save folder and minutes at the very most), so it is never removed.
+pub const STALE_INDEX_LOCK_AGE: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
+
+/// What [`clear_stale_index_lock`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexLockCleanup {
+    NoLock,
+    /// A lock file exists but is recent, so it was left alone.
+    LeftAlone,
+    /// An old lock file was removed.
+    Removed {
+        age: std::time::Duration,
+    },
+}
+
+/// Removes a `.git/index.lock` that a crashed or killed git left behind, which would otherwise
+/// make every later backup fail.
+///
+/// Only the holder of the job lock may do this: every SaveVault window and command that uses
+/// the repository takes that lock first, so none of them can own the lock file. Another
+/// program's git (an editor, a terminal) could, which is why a file younger than
+/// [`STALE_INDEX_LOCK_AGE`] is never touched.
+pub fn clear_stale_index_lock(
+    repo_path: &Path,
+    _job_lock: &crate::instance::JobLock,
+) -> Result<IndexLockCleanup> {
+    remove_index_lock_older_than(repo_path, STALE_INDEX_LOCK_AGE)
+}
+
+fn remove_index_lock_older_than(
+    repo_path: &Path,
+    min_age: std::time::Duration,
+) -> Result<IndexLockCleanup> {
+    let lock = repo_path.join(".git").join("index.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock) else {
+        return Ok(IndexLockCleanup::NoLock);
+    };
+    // A modification time in the future (clock changes) says nothing about age: keep the file.
+    let age = meta.modified().ok().and_then(|modified| {
+        std::time::SystemTime::now().duration_since(modified).ok()
+    });
+    match age {
+        Some(age) if meta.is_file() && age >= min_age => {
+            fs::remove_file(&lock).with_context(|| {
+                format!("Failed to remove the stale lock file {}", lock.display())
+            })?;
+            Ok(IndexLockCleanup::Removed { age })
         }
-        let _ = git_ok(repo_path, &["clean", "-fdq", "--", rel.as_ref()]);
+        _ => Ok(IndexLockCleanup::LeftAlone),
     }
 }
 
@@ -574,6 +732,7 @@ fn diff_name_status(
 /// one changed only locally stays, and one changed by both is reported as a conflict with the
 /// local version kept (the remote version stays reachable in history).
 pub fn integrate_remote(repo_path: &Path, machine: &str) -> Result<IntegrationOutcome> {
+    ensure_save_attributes(repo_path)?;
     let branch = current_branch(repo_path)?;
     let remote_ref = format!("origin/{branch}");
     let Some(theirs) = rev_parse(repo_path, &remote_ref) else {
@@ -703,6 +862,7 @@ struct TheirChangePlan {
 }
 
 fn reset_working_tree(repo_path: &Path) -> Result<()> {
+    ensure_save_attributes(repo_path)?;
     let mut reset = git_base(repo_path);
     reset.args(["reset", "-q", "--hard", "HEAD"]);
     run_git_checked(reset, "reset --hard")?;
@@ -1393,6 +1553,7 @@ pub fn checkout_path_at_commit(
     commit_hash: &str,
     relative_subpath: &Path,
 ) -> Result<()> {
+    ensure_save_attributes(repo_path)?;
     let subpath_str = normalize_rel_path(relative_subpath);
 
     if rev_parse(repo_path, commit_hash).is_none() {
@@ -1538,6 +1699,8 @@ pub fn extract_path_at(
     if !path_exists_at(repo_path, rev, relative_path) {
         return Ok(false);
     }
+    // `git archive` honours `export-ignore` from the snapshot's own .gitattributes files.
+    ensure_save_attributes(repo_path)?;
     fs::create_dir_all(dst_dir)?;
     let rel = normalize_rel_path(relative_path);
     let mut child = git_base(repo_path)
@@ -2090,6 +2253,276 @@ mod tests {
             vec![Some(b"first".to_vec()), None, Some(b"second".to_vec()),]
         );
     }
+
+    fn committed_paths(repo: &Path) -> Vec<String> {
+        list_tree(repo, "HEAD")
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    fn write_in(repo: &Path, rel: &str, content: &[u8]) {
+        let path = repo.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn files_that_an_ignore_rule_matches_are_still_committed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "game/.gitignore", b"*.sav\n");
+        write_in(&repo, "game/hero.sav", b"hero");
+        write_in(&repo, "game/notes.dat", b"notes");
+        write_in(&repo, ".git/info/exclude", b"*.dat\n");
+
+        commit_all_if_changed(&repo, "save").unwrap();
+
+        let paths = committed_paths(&repo);
+        assert!(paths.contains(&"game/hero.sav".to_string()), "{paths:?}");
+        assert!(paths.contains(&"game/notes.dat".to_string()), "{paths:?}");
+    }
+
+    #[test]
+    fn files_that_are_never_save_data_are_not_committed_from_the_repository_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "game/slot.sav", b"slot");
+        write_in(&repo, ".sgm_repo_metadata.json.Ab12.sgm_tmp", b"half");
+        write_in(&repo, "game/.slot.sav.sgm_restore_tmp", b"half");
+        write_in(&repo, "game/Thumbs.db", b"thumbs");
+        write_in(&repo, "game/sub/.DS_Store", b"finder");
+
+        commit_all_if_changed(&repo, "save").unwrap();
+        assert_eq!(
+            committed_paths(&repo),
+            vec![".gitattributes", "game/slot.sav"]
+        );
+
+        // Cleaning the leftovers up afterwards is not a change worth a snapshot either.
+        fs::remove_file(repo.join("game/Thumbs.db")).unwrap();
+        assert_eq!(commit_all_if_changed(&repo, "again").unwrap(), None);
+    }
+
+    #[test]
+    fn a_repository_made_before_the_attributes_file_existed_gets_it_when_used() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let mut init = git_command();
+        init.arg("init").arg("-q").arg("-b").arg("main").arg(&repo);
+        run_git_checked(init, "init").unwrap();
+        run_git_checked(
+            {
+                let mut cmd = git_base(&repo);
+                cmd.args(["config", "user.name", "SaveVault"]);
+                cmd
+            },
+            "name",
+        )
+        .unwrap();
+        run_git_checked(
+            {
+                let mut cmd = git_base(&repo);
+                cmd.args(["config", "user.email", "sv@localhost"]);
+                cmd
+            },
+            "email",
+        )
+        .unwrap();
+        assert!(!repo.join(".git/info/attributes").exists());
+        write_in(&repo, "game/.gitattributes", b"* text eol=lf\n");
+        write_in(&repo, "game/save.ini", b"a=1\r\nb=2\r\n");
+
+        commit_all_if_changed(&repo, "save").unwrap();
+
+        assert_eq!(
+            read_file_at(&repo, "HEAD", Path::new("game/save.ini")).unwrap(),
+            b"a=1\r\nb=2\r\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".git/info/attributes")).unwrap(),
+            SAVE_ATTRIBUTES
+        );
+    }
+
+    #[test]
+    fn an_archive_of_a_snapshot_ignores_export_rules_in_the_save_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "game/.gitattributes", b"hero.sav export-ignore\n");
+        write_in(&repo, "game/hero.sav", b"hero");
+        commit_all_if_changed(&repo, "save").unwrap();
+        // A repository from an older version has no attributes file yet.
+        fs::remove_file(repo.join(".git/info/attributes")).unwrap();
+
+        let out = tmp.path().join("out");
+        extract_path_at(&repo, "HEAD", Path::new("game"), &out).unwrap();
+
+        assert_eq!(fs::read(out.join("hero.sav")).unwrap(), b"hero");
+    }
+
+    #[test]
+    fn a_clone_keeps_line_endings_as_stored() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = tmp.path().join("source");
+        init_or_open_local_repo(&source, None).unwrap();
+        write_in(&source, "game/.gitattributes", b"* text eol=crlf\n");
+        write_in(&source, "game/save.ini", b"a=1\nb=2\n");
+        commit_all_if_changed(&source, "save").unwrap();
+
+        let copy = tmp.path().join("copy");
+        clone_without_checkout(&source, &copy).unwrap();
+        check_out_head(&copy).unwrap();
+
+        assert_eq!(fs::read(copy.join("game/save.ini")).unwrap(), b"a=1\nb=2\n");
+    }
+
+    #[test]
+    fn discarding_a_folder_leaves_every_other_folder_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "steam/aaa/slot1.sav", b"1");
+        write_in(&repo, "steam/zzz/z.sav", b"z");
+        write_in(&repo, "steam/zzz/@sgm_profiles/alt/z.sav", b"alt");
+        commit_all_if_changed(&repo, "first").unwrap();
+        write_in(
+            &repo,
+            "steam/aaa/slot2.sav",
+            b"another game, not mine to touch",
+        );
+        write_in(&repo, "steam/zzz/z.sav", b"half written");
+        write_in(&repo, "steam/zzz/new.sav", b"half written");
+        write_in(
+            &repo,
+            "steam/zzz/@sgm_profiles/alt/new.sav",
+            b"another profile",
+        );
+
+        discard_uncommitted_under(
+            &repo,
+            &[
+                PathBuf::from("steam/zzz"),
+                PathBuf::from(":(exclude)steam/zzz/@sgm_profiles"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(repo.join("steam/zzz/z.sav")).unwrap(), b"z");
+        assert!(!repo.join("steam/zzz/new.sav").exists());
+        assert!(repo.join("steam/aaa/slot2.sav").exists());
+        assert!(repo.join("steam/zzz/@sgm_profiles/alt/new.sav").exists());
+    }
+
+    #[test]
+    fn discarding_with_only_an_exclusion_touches_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "steam/aaa/slot1.sav", b"1");
+        commit_all_if_changed(&repo, "first").unwrap();
+        write_in(&repo, "steam/aaa/slot2.sav", b"new");
+
+        discard_uncommitted_under(&repo, &[PathBuf::from(":(exclude)steam/zzz")])
+            .unwrap();
+
+        assert!(repo.join("steam/aaa/slot2.sav").exists());
+    }
+
+    fn set_age(path: &Path, age: std::time::Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_old_index_lock_is_removed_and_a_fresh_one_never_is() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        let lock = repo.join(".git/index.lock");
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(
+            remove_index_lock_older_than(&repo, STALE_INDEX_LOCK_AGE).unwrap(),
+            IndexLockCleanup::NoLock
+        );
+
+        write_in(&repo, ".git/index.lock", b"");
+        assert_eq!(
+            remove_index_lock_older_than(&repo, STALE_INDEX_LOCK_AGE).unwrap(),
+            IndexLockCleanup::LeftAlone
+        );
+        assert!(lock.exists(), "a fresh lock may belong to a running git");
+
+        set_age(&lock, hour);
+        assert!(matches!(
+            remove_index_lock_older_than(&repo, STALE_INDEX_LOCK_AGE).unwrap(),
+            IndexLockCleanup::Removed { age } if age >= hour
+        ));
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn a_lock_dated_in_the_future_is_not_taken_for_old() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, ".git/index.lock", b"");
+        fs::File::options()
+            .write(true)
+            .open(repo.join(".git/index.lock"))
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+
+        assert_eq!(
+            remove_index_lock_older_than(&repo, STALE_INDEX_LOCK_AGE).unwrap(),
+            IndexLockCleanup::LeftAlone
+        );
+    }
+
+    #[test]
+    fn an_old_index_lock_is_cleared_for_the_holder_of_the_job_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "game/slot.sav", b"1");
+        write_in(&repo, ".git/index.lock", b"");
+        set_age(&repo.join(".git/index.lock"), STALE_INDEX_LOCK_AGE * 2);
+        assert!(commit_all_if_changed(&repo, "blocked").is_err());
+        let job_lock =
+            crate::instance::JobLock::try_acquire_at(&tmp.path().join("job.lock"))
+                .unwrap();
+
+        let cleanup = clear_stale_index_lock(&repo, &job_lock).unwrap();
+
+        assert!(matches!(cleanup, IndexLockCleanup::Removed { .. }));
+        assert!(commit_all_if_changed(&repo, "saved").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_discard_that_git_refuses_is_reported() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_or_open_local_repo(&repo, None).unwrap();
+        write_in(&repo, "steam/zzz/z.sav", b"z");
+        commit_all_if_changed(&repo, "first").unwrap();
+        write_in(&repo, "steam/zzz/z.sav", b"half written");
+        write_in(&repo, ".git/index.lock", b"");
+
+        let err = discard_uncommitted_under(&repo, &[PathBuf::from("steam/zzz")])
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("index.lock"), "{err:#}");
+    }
 }
 
 // ---- History compaction ----------------------------------------------------------------
@@ -2239,6 +2672,7 @@ pub fn compact_history(
     let Some(head) = head_commit(repo_path) else {
         return Ok(None);
     };
+    ensure_save_attributes(repo_path)?;
     let mut reset = git_base(repo_path);
     reset.args(["reset", "-q", "--hard", "HEAD"]);
     run_git_checked(reset, "reset --hard")?;

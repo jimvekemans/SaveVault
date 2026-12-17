@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
+use std::path::Path;
 
 pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 45 * 1024 * 1024;
 pub const GITHUB_LFS_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -160,9 +159,8 @@ pub fn copy_or_split_file(
                 0 => DEFAULT_CHUNK_SIZE_BYTES,
                 size => size,
             };
-            let chunk_count = split_into_chunks(
-                src_file, dst_dir, file_name, total_size, chunk_size,
-            )?;
+            let chunk_count =
+                split_into_chunks(src_file, dst_dir, file_name, chunk_size)?;
             let message = format!(
                 "Save file '{file_name}' ({size_mb:.2} MB) exceeded the {threshold_mb:.2} MB GitHub/LFS warning threshold{lfs_note} and was split into {chunk_count} chunks."
             );
@@ -201,7 +199,6 @@ fn split_into_chunks(
     src_file: &Path,
     dst_dir: &Path,
     file_name: &str,
-    total_size: u64,
     chunk_size: u64,
 ) -> Result<usize> {
     let raw_dst = dst_dir.join(file_name);
@@ -233,6 +230,9 @@ fn split_into_chunks(
         });
     }
 
+    // What was read, not what the file measured before the split began: a save the game is still
+    // writing to can differ, and a manifest that disagrees with its chunks never restores.
+    let total_size = chunks.iter().map(|chunk| chunk.size).sum();
     let manifest = ChunkManifest {
         original_file_name: file_name.to_string(),
         total_size,
@@ -299,109 +299,17 @@ pub fn normalize_rel_path(rel: &Path) -> String {
         .join("/")
 }
 
-/// Restores files from `repo_dir` into `target_save_dir`, reassembling any `.sgm_manifest.json`
-/// split saves with SHA-256 verification.
-pub fn reassemble_or_copy_dir(
-    repo_dir: &Path,
-    target_save_dir: &Path,
-    selection: &SyncSelectionMode,
-) -> Result<usize> {
-    if !repo_dir.exists() {
-        bail!(
-            "Repository save folder does not exist: {}",
-            repo_dir.display()
-        );
-    }
-    fs::create_dir_all(target_save_dir).with_context(|| {
-        format!(
-            "Failed to create target save directory {}",
-            target_save_dir.display()
-        )
-    })?;
-
-    let mut restored_count = 0usize;
-
-    for entry in WalkDir::new(repo_dir)
-        .into_iter()
-        .filter_entry(|e| e.file_name().to_str() != Some(".git"))
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let rel = path.strip_prefix(repo_dir)?;
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-        if fname == ".gitattributes"
-            || fname == ".gitkeep"
-            || fname == "sgm_repo_metadata.json"
-        {
-            continue;
-        }
-        // SaveVault's own bookkeeping folders (other profiles, extra roots) are never save data.
-        if rel
-            .components()
-            .next()
-            .and_then(|c| c.as_os_str().to_str())
-            .is_some_and(|c| c.starts_with("@sgm_"))
-        {
-            continue;
-        }
-
-        if is_chunk_part_file_name(fname) {
-            continue;
-        }
-
-        if is_manifest_file_name(fname) {
-            let manifest_raw = fs::read_to_string(path).with_context(|| {
-                format!("Failed to read manifest {}", path.display())
-            })?;
-            let manifest: ChunkManifest = serde_json::from_str(&manifest_raw)
-                .with_context(|| {
-                    format!("Failed to parse manifest {}", path.display())
-                })?;
-            validate_manifest_file_name(&manifest.original_file_name)?;
-
-            let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
-            let original_rel = if rel_parent.as_os_str().is_empty() {
-                PathBuf::from(&manifest.original_file_name)
-            } else {
-                rel_parent.join(&manifest.original_file_name)
-            };
-
-            if !path_matches_selection(&original_rel, selection) {
-                continue;
-            }
-
-            let dst_file = target_save_dir.join(&original_rel);
-            if let Some(parent) = dst_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
-            let src_dir = path.parent().unwrap_or(repo_dir);
-            reassemble_from_manifest(&manifest, src_dir, &dst_file)?;
-            restored_count += 1;
-        } else {
-            if !path_matches_selection(rel, selection) {
-                continue;
-            }
-            let dst_file = target_save_dir.join(rel);
-            if let Some(parent) = dst_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(path, &dst_file).with_context(|| {
-                format!(
-                    "Failed to copy {} to {}",
-                    path.display(),
-                    dst_file.display()
-                )
-            })?;
-            restored_count += 1;
-        }
-    }
-
-    Ok(restored_count)
+/// Rebuilds one split file into `out_path` (created or truncated), verifying every chunk and
+/// the whole file. The caller decides where `out_path` lies and how it replaces the real file.
+pub fn reassemble_into_file(
+    manifest: &ChunkManifest,
+    parts_dir: &Path,
+    out_path: &Path,
+) -> Result<()> {
+    validate_manifest_file_name(&manifest.original_file_name)?;
+    let mut parts = manifest.chunks.clone();
+    parts.sort_by_key(|p| p.index);
+    reassemble_into(&parts, manifest, parts_dir, out_path)
 }
 
 /// Rebuilds one split file from its parts, verifying every chunk and the whole file.
@@ -568,6 +476,32 @@ mod tests {
         );
     }
 
+    /// The manifest states the size that was read, which is what the parts add up to. (Before,
+    /// it stated the size measured when the copy began: a file that changed in between left a
+    /// manifest that could never be restored.)
+    #[test]
+    fn a_split_file_is_described_by_the_bytes_that_were_read() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("big.sav");
+        let stored = tmp.path().join("repo");
+        fs::create_dir_all(&stored).unwrap();
+        let bytes: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &bytes).unwrap();
+
+        split_into_chunks(&src, &stored, "big.sav", 1024).unwrap();
+
+        let manifest: ChunkManifest = serde_json::from_str(
+            &fs::read_to_string(stored.join(manifest_file_name("big.sav"))).unwrap(),
+        )
+        .unwrap();
+        let parts_total: u64 = manifest.chunks.iter().map(|c| c.size).sum();
+        assert_eq!(manifest.total_size, parts_total);
+        assert_eq!(manifest.total_size, bytes.len() as u64);
+        let restored = tmp.path().join("restored.sav");
+        reassemble_from_manifest(&manifest, &stored, &restored).unwrap();
+        assert_eq!(fs::read(&restored).unwrap(), bytes);
+    }
+
     #[test]
     fn manifest_path_traversal_is_rejected() {
         let tmp = TempDir::new().unwrap();
@@ -612,10 +546,9 @@ mod tests {
             )
             .unwrap();
             assert!(
-                reassemble_or_copy_dir(
+                crate::overwrite::gather_stored_files(
                     &repo,
-                    &save_dir,
-                    &SyncSelectionMode::EntireFolder
+                    &crate::pattern::PathFilter::new(&[] as &[&str], &[] as &[&str])
                 )
                 .is_err(),
                 "original_file_name '{bad_name}' must be rejected"

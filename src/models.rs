@@ -436,6 +436,32 @@ impl AuthMethod {
         }
     }
 
+    /// Why this sign-in cannot reach GitHub, in a sentence; `None` when it can.
+    pub fn unusable_reason(&self) -> Option<String> {
+        if self.github_username().trim().is_empty() {
+            return Some("no GitHub username is set".to_string());
+        }
+        match self {
+            AuthMethod::ExistingSshKey {
+                private_key_path, ..
+            } if !private_key_path.exists() => Some(format!(
+                "the SSH key {} does not exist",
+                private_key_path.display()
+            )),
+            AuthMethod::NewSshKey {
+                private_key_path,
+                key_generated,
+                ..
+            } if !*key_generated || !private_key_path.exists() => {
+                Some("the SSH key has not been created yet".to_string())
+            }
+            AuthMethod::PersonalAccessToken { token, .. } if token.is_blank() => {
+                Some("no personal access token is saved".to_string())
+            }
+            _ => None,
+        }
+    }
+
     /// Returns true if enough credentials are provided to target a GitHub remote.
     pub fn has_remote_credentials(&self) -> bool {
         if self.github_username().trim().is_empty() {
@@ -1027,6 +1053,11 @@ pub struct TrialSession {
     /// Files in the zip of the saves that were live before the trial (0 = there were none).
     #[serde(default)]
     pub origin_files: usize,
+    /// Ids of the save folders that existed when the trial began, and so were captured (empty
+    /// ones too). Ending the trial puts back only these. `None`: a trial from before this was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_roots: Option<Vec<String>>,
     #[serde(default)]
     pub checkpoints: Vec<TrialCheckpoint>,
 }
@@ -1225,6 +1256,15 @@ pub struct ConflictInfo {
     pub cloud_time: Option<String>,
 }
 
+/// A restore of this game's saves was interrupted and could not be undone, so its files may be
+/// a mix of old and new. Backups of the game wait until the user restores a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterruptedRestore {
+    pub noticed_at: DateTime<Utc>,
+    /// What happened and what to do, in plain words.
+    pub message: String,
+}
+
 /// Per-machine sync bookkeeping for the active profile of a game.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct GameSyncState {
@@ -1239,6 +1279,8 @@ pub struct GameSyncState {
     /// Last time SaveVault saw the game process exit.
     #[serde(default)]
     pub last_played_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_restore: Option<InterruptedRestore>,
 }
 
 /// What to do when both this machine and the cloud changed a game's saves.
@@ -1543,6 +1585,10 @@ pub struct AppConfig {
     /// Protected "last save on version X" checkpoints shared across synced machines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub version_checkpoints: Vec<VersionCheckpoint>,
+    /// The public GitHub repository (`owner/name`) the player chose to keep saves in anyway.
+    /// Without it, saves are not uploaded to a repository anyone can read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_remote_confirmed: Option<String>,
 }
 
 fn default_safety_keep() -> u32 {
@@ -1635,6 +1681,20 @@ impl AppConfig {
     /// True when a cloud / remote copy can be used (custom remote or GitHub credentials).
     pub fn remote_configured(&self) -> bool {
         self.custom_remote().is_some() || self.auth.has_remote_credentials()
+    }
+
+    /// Cloud sync is switched on but nothing to sign in with is usable: why. Backups still
+    /// happen on this PC, and nothing reaches the cloud.
+    pub fn missing_sign_in(&self) -> Option<String> {
+        if !self.sync_enabled || self.remote_configured() {
+            return None;
+        }
+        Some(format!(
+            "Cloud sync is switched on, but there is no usable sign-in: {}. Open Settings > Cloud to sign in, or switch cloud sync off. Backups are still made on this PC; nothing is uploaded.",
+            self.auth
+                .unusable_reason()
+                .unwrap_or_else(|| "the sign-in is incomplete".to_string())
+        ))
     }
 
     /// The label the user gave this Steam account, if any.
@@ -1864,6 +1924,7 @@ mod tests {
             ui_scale: DEFAULT_UI_SCALE,
             categories: Vec::new(),
             version_checkpoints: Vec::new(),
+            public_remote_confirmed: None,
         };
 
         assert_eq!(cfg.add_category("   "), None);
@@ -1930,6 +1991,7 @@ mod tests {
             ui_scale: DEFAULT_UI_SCALE,
             categories: Vec::new(),
             version_checkpoints: Vec::new(),
+            public_remote_confirmed: None,
         };
 
         let er = GameId::new("steam:elden_ring");
@@ -1995,6 +2057,7 @@ mod tests {
             ui_scale: DEFAULT_UI_SCALE,
             categories: Vec::new(),
             version_checkpoints: Vec::new(),
+            public_remote_confirmed: None,
         };
 
         let er = GameId::new("steam:elden_ring");

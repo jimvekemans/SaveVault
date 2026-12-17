@@ -1,9 +1,13 @@
 //! The command line: `save_game_manager --<command> ...`. Without a command the desktop app opens.
 
+#[macro_use]
+mod console;
 mod accounts;
+mod commands;
 mod git_check;
 mod history;
 mod import;
+mod interrupt;
 mod scan;
 mod status;
 mod sync;
@@ -16,14 +20,16 @@ use crate::context::{
     AppContext, ConfigStore, LiveConfigStore, PreviewConfigStore, ResolvedAppPaths,
 };
 use crate::detect::db::{Refresh, SaveDb, update_database};
+use crate::git_ops::{IndexLockCleanup, clear_stale_index_lock};
 use crate::git_program::git_program;
+use crate::instance::{JobLock, JobLockError, JobLockSpec};
 use crate::log::{ColorChoice, LogFormat, LogSettings};
 use crate::models::{AppConfig, AuthMethod, GameId};
 use crate::sync_engine::OnError;
 use crate::watcher::{ProcessLister, probes_for, running_games};
 use anyhow::{Context, Result, bail};
+use commands::{Invocation, Lock, find_command};
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::IsTerminal;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -59,38 +65,6 @@ impl CliError {
             Self::Interrupted => 130,
         }
     }
-}
-
-#[cfg(unix)]
-static INTERRUPTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(unix)]
-extern "C" fn handle_sigint(_sig: libc::c_int) {
-    INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(unix)]
-fn install_sigint_handler() {
-    #[allow(unsafe_code)]
-    // SAFETY: `handle_sigint` only performs an atomic store, which is async-signal-safe.
-    unsafe {
-        libc::signal(
-            libc::SIGINT,
-            handle_sigint as *const () as libc::sighandler_t,
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn install_sigint_handler() {}
-
-fn check_interrupted() -> CliResult<()> {
-    #[cfg(unix)]
-    if INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(CliError::Interrupted);
-    }
-    Ok(())
 }
 
 /// What `main` does after the command line was handled.
@@ -149,7 +123,7 @@ pub enum Output {
 impl Output {
     fn progress(self, message: &str) {
         match self {
-            Output::Text => println!("{message}"),
+            Output::Text => outln!("{message}"),
             Output::Json => eprintln!("{message}"),
         }
     }
@@ -164,6 +138,8 @@ struct GlobalFlags {
     verbosity: u8,
     log_format: LogFormat,
     on_error: OnError,
+    /// `--on-error` was on the command line, whatever its value.
+    on_error_given: bool,
 }
 
 impl Default for GlobalFlags {
@@ -176,6 +152,7 @@ impl Default for GlobalFlags {
             verbosity: 0,
             log_format: LogFormat::Pretty,
             on_error: OnError::Continue,
+            on_error_given: false,
         }
     }
 }
@@ -213,13 +190,16 @@ GENERAL:
     help [TOPIC]                      List detailed help topics or print one topic
 
 GLOBAL OPTIONS (must appear before `--` when using `--wrap`):
-        --config <FILE>               Use an alternate config.json (overrides SAVEVAULT_CONFIG)
+        --config <FILE>               Use an alternate config.json (overrides SAVEVAULT_CONFIG);
+                                      the file must exist (exit 2 otherwise)
         --preview-file <FILE>         Write planned config changes to FILE without mutating config.json
+                                      (only --scan and --detect; any other command exits 2)
         --on-error <POLICY>           Sync failure policy: continue (default), abort, or stop-after=N
     -v, --verbose                     Emit diagnostic tracing logs to stderr (repeatable)
         --log-format <pretty|json>    Console tracing format when verbose (default: pretty)
         --no-color                    Disable ANSI colors in diagnostics and logs
-        --json                        Print machine-readable JSON on stdout (progress goes to stderr)
+        --json                        Print machine-readable JSON on stdout (progress goes to stderr);
+                                      only for commands that list --json
 
 DETECTION:
         --scan                        Find installed games and their save locations, and track them
@@ -238,10 +218,13 @@ RETROARCH & CONTROLS:
 
 BACKUP & SYNC:
         --sync-all                    Snapshot (and cloud-sync) every tracked game, then exit
+                                      (Ctrl-C stops after the game in progress; exit 130)
         --sync-startup                Run only the games scheduled for 'On Startup'
         --sync <GAME>                 Snapshot one game (id or part of its name)
+        --allow-public-repo           With --sync*, --wrap: upload to a PUBLIC GitHub repository
+                                      anyway (anyone can read the saves; remembered per repository)
         --pull                        Fetch the cloud catalog and list games saved on other PCs
-        --reinstate [REPO_OR_PATH]    Rebuild games and saves from a repository after a reset
+        --reinstate [REPO_OR_PATH]    Rebuild games and saves from a repository after a reset (skips running games)
 
 HISTORY SIZE:
         --compact-history <DAYS>      Fold snapshots older than DAYS into one starting snapshot
@@ -316,10 +299,12 @@ EXAMPLES:
 EXIT CODES:
     0   Success
     1   Runtime error (config parse error, path, git, or network failure)
-    2   Usage error (unknown option, invalid flag value, or missing argument)
+    2   Usage error (unknown option, an option the command does not take, invalid value,
+        missing or extra argument, a --config that names no file); nothing was changed
     3   Needs attention: a save conflict, failed upload, skipped game, `--doctor` warning,
-        or stopped early under `--on-error`
-    130 Interrupted by SIGINT
+        stopped early under `--on-error`, cloud sync switched on without a usable
+        sign-in, or a public GitHub repository that was not uploaded to
+    130 Interrupted by SIGINT (Ctrl-C): stops after the game in progress, keeps what was done
     --wrap ends with the wrapped game's own exit code (3 if the game exited with 0 but a sync
     needs your attention)";
 
@@ -338,7 +323,7 @@ pub fn should_use_plain_diagnostics(args: &[String]) -> bool {
 /// Handles the command line. `args` excludes the program name.
 pub fn run(args: Vec<String>) -> CliResult<Next> {
     if !args.is_empty() && args.first().map(String::as_str) != Some("--minimized") {
-        install_sigint_handler();
+        interrupt::install();
     }
     run_with_paths(args, ResolvedAppPaths::resolve_from_env())
 }
@@ -359,6 +344,12 @@ fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<
     if let Some(help_exit) = maybe_handle_help(&args)? {
         return Ok(Next::Exit(help_exit));
     }
+
+    // Before anything is created, not even the log: a usage error changes nothing.
+    let spec = find_command(command)
+        .ok_or_else(|| CliError::Usage(format!("Unknown option: {command}")))?;
+    spec.check(&args, &flags)?;
+    check_config_override(&flags)?;
 
     let _ = crate::log::init(LogSettings::for_cli(
         resolved.paths.log_dir.clone(),
@@ -387,27 +378,8 @@ fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<
 
     // Held for the whole command by everything that writes the config or the repository.
     // (`--sync*` and `--wrap` take it themselves, the latter only around its two syncs.)
-    let _lock = match command {
-        "--scan"
-        | "--protect"
-        | "--label-steam-account"
-        | "--steam-accounts"
-        | "--restore"
-        | "--delete-snapshot"
-        | "--delete-backup"
-        | "--new-profile"
-        | "--switch-profile"
-        | "--reinstate"
-        | "--pull"
-        | "--import-ludusavi"
-        | "--compact-history"
-        | "--game-version"
-        | "--trial-start"
-        | "--trial-end"
-            if flags.preview_file.is_none() =>
-        {
-            Some(job_lock()?)
-        }
+    let _lock = match (spec.lock, flags.preview_file.is_some()) {
+        (Lock::WholeCommand, false) => Some(job_lock(&ctx)?),
         _ => None,
     };
 
@@ -415,63 +387,11 @@ fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<
         tracing::debug!(command, "Executing SaveVault CLI command");
     }
 
-    let result: CliResult<Exit> = match command {
-        "--minimized" => Err(CliError::Usage(
-            "--minimized does not accept extra arguments.".into(),
-        )),
-        "-V" | "--version" => Ok(print_version()),
-        "--doctor" => run_doctor(&ctx, flags.output),
-        "--explain-config" => run_explain_config(&ctx, flags.output),
-        "--print-udev-rule" => Ok(print_udev_rule()),
-        "--status" => status::print_status(&ctx, flags.output),
-        "--check-git" => git_check::run_check_git(&args),
-        "--scan" | "--detect" => scan::run_scan(&ctx),
-        "--protect" => scan::run_protect(&ctx, &args),
-        "--label-steam-account" => accounts::run_label_steam_account(&ctx, &args),
-        "--steam-accounts" => accounts::run_steam_accounts(&ctx, &args),
-        "--launch" => scan::run_launch(&ctx, &args),
-        "--update-db" => scan::run_update_db(&ctx),
-        "--import-db" => scan::run_import_db(&ctx, &args),
-        "--sync-startup" => sync::run_sync(
-            &ctx,
-            sync::Selection::DueOnStartup,
-            flags.output,
-            flags.on_error,
-        ),
-        "--sync-all" => sync::run_sync(
-            &ctx,
-            sync::Selection::AllEnabled,
-            flags.output,
-            flags.on_error,
-        ),
-        "--sync" => match arg(&args, 1, "game") {
-            Ok(game) => sync::run_sync(
-                &ctx,
-                sync::Selection::Matching(game),
-                flags.output,
-                flags.on_error,
-            ),
-            Err(err) => Err(err),
-        },
-        "--wrap" => sync::run_wrap(&ctx, &args, flags.output),
-        "--pull" => sync::run_pull(&ctx),
-        "--reinstate" => import::run_reinstate(&ctx, args.get(1).map(String::as_str)),
-        "--import-ludusavi" => import::run_import_ludusavi(&ctx, &args, flags.output),
-        "--compact-history" => history::run_compact_history(&ctx, &args, flags.output),
-        "--history" => history::print_history(&ctx, &args, flags.output),
-        "--versions" => version::print_versions(&ctx, &args, flags.output),
-        "--game-version" => version::run_game_version(&ctx, &args, flags.output),
-        "--restore" => history::run_restore(&ctx, &args, flags.output),
-        "--delete-snapshot" => history::run_delete_snapshot(&ctx, &args, flags.output),
-        "--delete-backup" => history::run_delete_backup(&ctx, &args, flags.output),
-        "--profiles" => history::print_profiles(&ctx, &args),
-        "--new-profile" => history::run_new_profile(&ctx, &args),
-        "--switch-profile" => history::run_switch_profile(&ctx, &args),
-        "--trial-start" => trial::run_trial_start(&ctx, &args, flags.output),
-        "--trial-status" => trial::print_trial_status(&ctx, &args, flags.output),
-        "--trial-end" => trial::run_trial_end(&ctx, &args, flags.output),
-        unknown => Err(CliError::Usage(format!("Unknown option: {unknown}"))),
-    };
+    let result = (spec.run)(&Invocation {
+        ctx: &ctx,
+        args: &args,
+        flags: &flags,
+    });
     match result {
         Ok(exit) => Ok(Next::Exit(exit)),
         Err(err) => {
@@ -480,6 +400,18 @@ fn run_with_paths(args: Vec<String>, base_paths: ResolvedAppPaths) -> CliResult<
             }
             Err(err)
         }
+    }
+}
+
+/// A `--config` that names no file is a typo, not a request for a new settings file (which
+/// `SAVEVAULT_CONFIG` is for): running on defaults instead would look like it worked.
+fn check_config_override(flags: &GlobalFlags) -> CliResult<()> {
+    match &flags.config_override {
+        Some(path) if !path.is_file() => Err(CliError::Usage(format!(
+            "--config {}: there is no settings file there. Check the path (to start a new settings file, set SAVEVAULT_CONFIG instead).",
+            path.display()
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -584,10 +516,12 @@ fn take_global_flags(args: Vec<String>) -> CliResult<(Vec<String>, GlobalFlags)>
                             )
                         })?;
                 flags.on_error = parse_on_error(val)?;
+                flags.on_error_given = true;
                 i += 2;
             }
             s if s.starts_with("--on-error=") => {
                 flags.on_error = parse_on_error(&s["--on-error=".len()..])?;
+                flags.on_error_given = true;
                 i += 1;
             }
             _ => {
@@ -648,12 +582,12 @@ fn maybe_handle_help(args: &[String]) -> CliResult<Option<Exit>> {
         }
         match head.get(1).map(String::as_str) {
             None => {
-                print!("{}", render_help_topics_index());
+                out!("{}", render_help_topics_index());
                 return Ok(Some(Exit::Success));
             }
             Some("-h" | "--help") => {
                 if let Some(doc) = command_help("help") {
-                    println!("{doc}");
+                    outln!("{doc}");
                 }
                 return Ok(Some(Exit::Success));
             }
@@ -663,7 +597,7 @@ fn maybe_handle_help(args: &[String]) -> CliResult<Option<Exit>> {
                         "Unknown help topic '{topic}'. Run `save_game_manager help` to list topics."
                     ))
                 })?;
-                print!("{text}");
+                out!("{text}");
                 return Ok(Some(Exit::Success));
             }
         }
@@ -681,7 +615,7 @@ fn maybe_handle_help(args: &[String]) -> CliResult<Option<Exit>> {
             Some(cmd) => {
                 let doc = command_help(cmd)
                     .ok_or_else(|| CliError::Usage(format!("Unknown option: {cmd}")))?;
-                println!("{doc}");
+                outln!("{doc}");
                 return Ok(Some(Exit::Success));
             }
         }
@@ -710,115 +644,10 @@ fn help_topic(name: &str) -> Option<&'static str> {
 fn command_help(cmd: &str) -> Option<&'static str> {
     match cmd {
         "-h" | "--help" => Some(HELP),
-        "-V" | "--version" => Some(
-            "Usage: save_game_manager --version\n\nPrint the SaveVault version string.",
-        ),
-        "--minimized" => Some(
-            "Usage: save_game_manager --minimized\n\nLaunch the desktop app minimized (autostart).",
-        ),
-        "--doctor" => Some(
-            "Usage: save_game_manager --doctor [--json]\n\nCheck git runtime, config & secrets readability, POSIX 0600 permissions, data directory, local repository, and detection database.\nReturns exit code 0 when healthy, 3 on actionable warnings, or 1 if config fails to load.",
-        ),
-        "--explain-config" => Some(
-            "Usage: save_game_manager --explain-config [--json]\n\nPrint resolved config/data/log/db paths with source provenance, settings, and redacted remote configuration. Never prints PATs or passwords.",
-        ),
-        "--status" => Some(
-            "Usage: save_game_manager --status [--json]\n\nPrint current settings, store libraries, and tracked games with live health.",
-        ),
-        "--check-git" => Some(
-            "Usage: save_game_manager --check-git [URL]\n\nVerify bundled/system git commit+push+fetch round-trip in a temporary repo; with URL, test `git ls-remote` using redacted output.",
-        ),
-        "--scan" => Some(
-            "Usage: save_game_manager --scan [--preview-file <FILE>]\n\nScan installed games across configured libraries and save updates (or write a dry-run plan if --preview-file is given).",
-        ),
-        "--detect" => Some(
-            "Usage: save_game_manager --detect [--preview-file <FILE>]\n\nDry-run game detection: prints detected games and writes a JSON plan without mutating config.json or secrets.json.",
-        ),
-        "--protect" => Some(
-            "Usage: save_game_manager --protect <GAME_OR_PROVIDER>\n\nTrack matching scanned game(s) (e.g. 'retroarch' or 'hades').",
-        ),
-        "--label-steam-account" => Some(
-            "Usage: save_game_manager --label-steam-account <STEAM_ID> <LABEL>\n\nAssign a friendly label (or \"\" to clear) to a Steam3 ID or SteamID64.",
-        ),
-        "--steam-accounts" => Some(
-            "Usage: save_game_manager --steam-accounts <GAME> <ID_OR_LABEL,...|all>\n\nChoose which Steam accounts are synced for a multi-account game.",
-        ),
-        "--launch" => Some(
-            "Usage: save_game_manager --launch <GAME>\n\nLaunch a RetroArch game directly with its configured KBM bridge profile.",
-        ),
-        "--update-db" => Some(
-            "Usage: save_game_manager --update-db\n\nDownload or refresh the save-location database.",
-        ),
-        "--import-db" => Some(
-            "Usage: save_game_manager --import-db <manifest.yaml>\n\nBuild the local save-location database from a manifest file.",
-        ),
-        "--print-udev-rule" => Some(
-            "Usage: save_game_manager --print-udev-rule\n\nPrint the udev rule required on Linux for /dev/uinput mouse-look access.",
-        ),
-        "--sync-all" => Some(
-            "Usage: save_game_manager --sync-all [--json] [--on-error continue|abort|stop-after=N]\n\nSnapshot and sync all enabled games, respecting store pause settings.",
-        ),
-        "--sync-startup" => Some(
-            "Usage: save_game_manager --sync-startup [--json] [--on-error continue|abort|stop-after=N]\n\nSync only games whose schedule is 'On Startup'.",
-        ),
-        "--sync" => Some(
-            "Usage: save_game_manager --sync <GAME> [--json]\n\nSnapshot and sync one tracked game by ID or unique name match (ignores store pause).",
-        ),
-        "--wrap" => Some(
-            "Usage: save_game_manager --wrap <GAME> [--json] -- <command...>\n\nSync before starting <command...>, wait for exit, settle active trials, and snapshot afterward. Forwards child exit code (or 3 if 0 with sync attention).",
-        ),
-        "--pull" => Some(
-            "Usage: save_game_manager --pull\n\nFetch the cloud catalog and list games backed up from other machines.",
-        ),
-        "--reinstate" => Some(
-            "Usage: save_game_manager --reinstate [REPO_OR_PATH]\n\nRebuild tracked games and restore saves from an existing SaveVault git repository.",
-        ),
-        "--import-ludusavi" => Some(
-            "Usage: save_game_manager --import-ludusavi <FOLDER> [<LUDUSAVI_GAME> [GAME]] [--json]\n\nList or import backups from a Ludusavi backup directory.",
-        ),
-        "--compact-history" => Some(
-            "Usage: save_game_manager --compact-history <DAYS> [--json]\n\nFold unlabelled snapshots older than DAYS into a starting commit (safety copy created first).",
-        ),
-        "--history" => Some(
-            "Usage: save_game_manager --history <GAME> [--json]\n\nList recorded snapshots for a game's active profile.",
-        ),
-        "--versions" => Some(
-            "Usage: save_game_manager --versions <GAME> [--profile <PROFILE>] [--json]\n\nShow installed version, version tracking mode, and saved checkpoints per version.",
-        ),
-        "--game-version" => Some(
-            "Usage: save_game_manager --game-version <GAME> <auto|off|VERSION> [--json]\n\nSet per-game version tracking: auto (from launcher), off, or a manual version string.",
-        ),
-        "--restore" => Some(
-            "Usage: save_game_manager --restore <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--force] [--json]\n\nRestore a snapshot (or the last save recorded on VERSION) after taking a safety zip of current live files.",
-        ),
-        "--delete-snapshot" => Some(
-            "Usage: save_game_manager --delete-snapshot <GAME> <SNAPSHOT> [--profile <PROFILE>] [--json]\n\nPermanently delete a snapshot commit from history without touching live save files.",
-        ),
-        "--delete-backup" => Some(
-            "Usage: save_game_manager --delete-backup <GAME> [--remove] [--json]\n\nErase snapshots, safety zips, and trial records for a game (with --remove, also stop tracking it).",
-        ),
-        "--profiles" => Some(
-            "Usage: save_game_manager --profiles <GAME>\n\nList save profiles for a game.",
-        ),
-        "--new-profile" => Some(
-            "Usage: save_game_manager --new-profile <GAME> <NAME>\n\nCreate a new empty save profile for a game.",
-        ),
-        "--switch-profile" => Some(
-            "Usage: save_game_manager --switch-profile <GAME> <PROFILE>\n\nSwap live saves to another profile.",
-        ),
-        "--trial-start" => Some(
-            "Usage: save_game_manager --trial-start <GAME> (<SNAPSHOT> | --last-on <VERSION>) [--revert manual|game|app] [--track] [--json]\n\nTemporarily try an older snapshot (or the last save on VERSION) while keeping a safety backup to revert cleanly.",
-        ),
-        "--trial-status" => Some(
-            "Usage: save_game_manager --trial-status [GAME] [--json]\n\nShow active temporary save trials.",
-        ),
-        "--trial-end" => Some(
-            "Usage: save_game_manager --trial-end <GAME> [--keep] [--force] [--json]\n\nRevert to saves from before the trial, or keep the trial saves as a new snapshot with --keep.",
-        ),
         "help" => Some(
             "Usage: save_game_manager help [TOPIC]\n\nShow help topic index or print a specific topic (config, env, secrets, preview, exit-codes, examples, troubleshooting).",
         ),
-        _ => None,
+        other => find_command(other).map(|spec| spec.usage),
     }
 }
 
@@ -869,38 +698,38 @@ fn run_explain_config(ctx: &AppContext, output: Output) -> CliResult<Exit> {
         return Ok(Exit::Success);
     }
 
-    println!(
+    outln!(
         "Config path:     {} ({})",
         resolved.paths.config_path.display(),
         resolved.config_source.label()
     );
-    println!("Secrets path:    {}", sec_path.display());
-    println!(
+    outln!("Secrets path:    {}", sec_path.display());
+    outln!(
         "Data directory:  {} ({})",
         resolved.paths.data_dir.display(),
         resolved.data_dir_source.label()
     );
-    println!("Database dir:    {}", resolved.paths.db_dir.display());
-    println!("Log dir:         {}", resolved.paths.log_dir.display());
+    outln!("Database dir:    {}", resolved.paths.db_dir.display());
+    outln!("Log dir:         {}", resolved.paths.log_dir.display());
     if let Some(preview) = preview_artifact {
-        println!("Preview plan:    {preview}");
+        outln!("Preview plan:    {preview}");
     }
-    println!("Machine name:    {}", config.machine_name);
-    println!("Local repo:      {}", config.local_repo_path.display());
-    println!(
+    outln!("Machine name:    {}", config.machine_name);
+    outln!("Local repo:      {}", config.local_repo_path.display());
+    outln!(
         "Sync enabled:    {} ({})",
         config.sync_enabled,
         config.global_sync_rate.display_label()
     );
-    println!(
+    outln!(
         "Auth method:     {auth_kind} (github user: '{}', credentials present: {has_credentials})",
         config.auth.github_username()
     );
-    println!(
+    outln!(
         "Custom remote:   {}",
         redacted_remote.as_deref().unwrap_or("(none)")
     );
-    println!(
+    outln!(
         "Tracked games:   {} ({enabled_games} enabled)",
         config.games.len()
     );
@@ -947,6 +776,8 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
             sec_path.display()
         ));
     }
+    let sign_in_problem = config.missing_sign_in();
+    warnings.extend(sign_in_problem.clone());
 
     if output == Output::Json {
         print_json(&serde_json::json!({
@@ -963,10 +794,12 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
             "local_repo_path": config.local_repo_path,
             "local_repo_initialized": local_repo_initialized,
             "detection_db_games": db_games,
+            "cloud_sync_enabled": config.sync_enabled,
+            "cloud_sign_in_usable": sign_in_problem.is_none(),
             "warnings": warnings,
         }))?;
     } else {
-        println!(
+        outln!(
             "Doctor report ({}):",
             if warnings.is_empty() {
                 "healthy"
@@ -974,12 +807,12 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
                 "needs attention"
             }
         );
-        println!(
+        outln!(
             "  git:        {} ({})",
             if git_ok { "ok" } else { "MISSING" },
             git.describe()
         );
-        println!(
+        outln!(
             "  config:     {} ({})",
             resolved.paths.config_path.display(),
             if config_exists {
@@ -988,7 +821,7 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
                 "defaults (not yet written)"
             }
         );
-        println!(
+        outln!(
             "  secrets:    {} ({}{})",
             sec_path.display(),
             if secrets_exists { "present" } else { "none" },
@@ -1002,7 +835,7 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
                 ""
             }
         );
-        println!(
+        outln!(
             "  data dir:   {} ({})",
             resolved.paths.data_dir.display(),
             if data_dir_exists {
@@ -1011,7 +844,7 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
                 "will be created on write"
             }
         );
-        println!(
+        outln!(
             "  local repo: {} ({})",
             config.local_repo_path.display(),
             if local_repo_initialized {
@@ -1020,15 +853,23 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
                 "not yet initialized"
             }
         );
-        println!(
+        outln!(
             "  detect db:  {}",
             match db_games {
                 Some(n) => format!("{n} games indexed"),
                 None => "not downloaded yet".to_string(),
             }
         );
+        outln!(
+            "  cloud sync: {}",
+            match (config.sync_enabled, &sign_in_problem) {
+                (false, _) => "off",
+                (true, None) => "on, sign-in usable",
+                (true, Some(_)) => "ON, BUT NO USABLE SIGN-IN",
+            }
+        );
         for w in &warnings {
-            println!("  WARNING:    {w}");
+            outln!("  WARNING:    {w}");
         }
     }
 
@@ -1040,25 +881,25 @@ fn run_doctor(ctx: &AppContext, output: Output) -> CliResult<Exit> {
 }
 
 fn print_help() -> Exit {
-    println!("SaveVault {}\n", env!("CARGO_PKG_VERSION"));
-    println!("{HELP}");
+    outln!("SaveVault {}\n", env!("CARGO_PKG_VERSION"));
+    outln!("{HELP}");
     Exit::Success
 }
 
 fn print_version() -> Exit {
-    println!("SaveVault {}", env!("CARGO_PKG_VERSION"));
+    outln!("SaveVault {}", env!("CARGO_PKG_VERSION"));
     Exit::Success
 }
 
 fn print_udev_rule() -> Exit {
-    print!("{}", crate::kbm::UDEV_RULE);
+    out!("{}", crate::kbm::UDEV_RULE);
     Exit::Success
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
     let text = serde_json::to_string_pretty(value)
         .context("Could not turn the result into JSON")?;
-    println!("{text}");
+    outln!("{text}");
     Ok(())
 }
 
@@ -1072,6 +913,29 @@ fn load(ctx: &AppContext) -> Result<(PathBuf, AppConfig)> {
     let path = ctx.paths().config_path.clone();
     let config = ctx.config_store().load(&path)?;
     Ok((path, config))
+}
+
+/// The settings as a command found them, so that saving writes only what the command
+/// changed: a window or another command that saved meanwhile loses nothing.
+pub(super) struct Loaded {
+    path: PathBuf,
+    base: AppConfig,
+}
+
+impl Loaded {
+    /// Puts what `edited` changed since the settings were loaded onto the file as it is now.
+    pub(super) fn save(&self, ctx: &AppContext, edited: &AppConfig) -> Result<()> {
+        ctx.config_store()
+            .save_edits(&self.path, &self.base, edited)
+            .map(|_| ())
+    }
+}
+
+/// Loads the settings for a command that changes them; see [`Loaded::save`].
+pub(super) fn load_for_update(ctx: &AppContext) -> Result<(Loaded, AppConfig)> {
+    let (path, config) = load(ctx)?;
+    let base = config.clone();
+    Ok((Loaded { path, base }, config))
 }
 
 fn load_db(ctx: &AppContext) -> Option<SaveDb> {
@@ -1125,16 +989,33 @@ fn find_game_id(config: &AppConfig, needle: &str) -> Result<GameId> {
     }
 }
 
+/// The repository the settings name, which decides where the job lock is. A settings file
+/// that cannot be read leaves the default one; the command then reports the file itself.
+fn repository_of(ctx: &AppContext) -> PathBuf {
+    ctx.config_store()
+        .load_read_only(&ctx.paths().config_path)
+        .map(|config| config.local_repo_path)
+        .unwrap_or_else(|_| crate::config::default_local_repo_path())
+}
+
 /// Commands that change the config or the repository take the same lock as the desktop app, so
 /// a CLI run (cron, a launcher wrapper) can never work on the repository at the same time.
-fn job_lock() -> CliResult<File> {
-    use crate::instance::{JOB, try_lock};
+/// Holding it also makes it safe to clear a git lock file a crashed run left behind.
+fn job_lock(ctx: &AppContext) -> CliResult<JobLock> {
+    let spec = JobLockSpec::for_repository(&repository_of(ctx));
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut told = false;
     loop {
-        check_interrupted()?;
-        if let Some(lock) = try_lock(JOB) {
-            return Ok(lock);
+        interrupt::check()?;
+        match JobLock::try_acquire(&spec) {
+            Ok(lock) => {
+                settle_after_a_crash(ctx, &lock);
+                return Ok(lock);
+            }
+            Err(JobLockError::Busy(_)) => {}
+            Err(unavailable) => {
+                return Err(anyhow::Error::new(unavailable).into());
+            }
         }
         if Instant::now() >= deadline {
             return Err(anyhow::anyhow!(
@@ -1150,12 +1031,64 @@ fn job_lock() -> CliResult<File> {
     }
 }
 
+/// What an earlier run that was killed leaves behind: a git lock file, a restore that stopped
+/// halfway, a trial that was started but never recorded. Only a command that holds the job
+/// lock may settle it, before it starts its own work.
+fn settle_after_a_crash(ctx: &AppContext, job_lock: &JobLock) {
+    let Ok(config) = ctx.config_store().load_read_only(&ctx.paths().config_path) else {
+        return; // the command reports an unreadable configuration itself
+    };
+    match clear_stale_index_lock(&config.local_repo_path, job_lock) {
+        Ok(IndexLockCleanup::Removed { age }) => eprintln!(
+            "SaveVault: removed a leftover git lock file ({} minutes old) that was blocking backups.",
+            age.as_secs() / 60
+        ),
+        Ok(IndexLockCleanup::NoLock | IndexLockCleanup::LeftAlone) => {}
+        Err(err) => {
+            eprintln!(
+                "SaveVault: a leftover git lock file could not be removed: {err:#}"
+            )
+        }
+    }
+    crate::trial::sweep_ended_trials(&config);
+    if crate::overwrite::interrupted_work_pending(&config) {
+        settle_interrupted_work(ctx, job_lock);
+    }
+}
+
+fn settle_interrupted_work(ctx: &AppContext, job_lock: &JobLock) {
+    let Ok((loaded, mut config)) = load_for_update(ctx) else {
+        return;
+    };
+    let running_ids = running_game_ids(&config);
+    let running = crate::overwrite::RunningGames::Known(&running_ids);
+    let report = crate::overwrite::recover_interrupted(&mut config, job_lock, running);
+    for notice in &report.notices {
+        eprintln!("SaveVault: {}", notice.message);
+    }
+    if report.config_changed {
+        match loaded.save(ctx, &config) {
+            Ok(()) => report.discard_settled_notes(),
+            // The notes stay: the next job settles them again and saves what it finds.
+            Err(err) => {
+                eprintln!("SaveVault: the settings could not be saved: {err:#}")
+            }
+        }
+    } else {
+        report.discard_settled_notes();
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const COMMAND_SOURCES: [&str; 10] = [
+    const COMMAND_SOURCES: [&str; 11] = [
         include_str!("mod.rs"),
+        include_str!("commands.rs"),
         include_str!("accounts.rs"),
         include_str!("git_check.rs"),
         include_str!("history.rs"),
@@ -1167,7 +1100,7 @@ mod tests {
         include_str!("version.rs"),
     ];
 
-    const DOCUMENTED_COMMANDS: [&str; 36] = [
+    pub(super) const DOCUMENTED_COMMANDS: [&str; 36] = [
         "--help",
         "--version",
         "--minimized",

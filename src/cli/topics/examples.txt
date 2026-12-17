@@ -25,5 +25,9 @@ Track versions for an early-access game and restore the last save of an earlier 
   save_game_manager --restore hades --last-on "0.7.2"
   save_game_manager --trial-start hades --last-on "0.7.2" --revert game
 
-Use an isolated portable config & data directory with verbose JSON logging:
+Use an isolated portable config & data directory with verbose JSON logging
+(the --config file must already exist; SAVEVAULT_CONFIG may name a new one):
   SAVEVAULT_DATA_DIR=/tmp/sv-data save_game_manager --config /tmp/sv-cfg.json -v --log-format json --status
+
+Upload to a GitHub repository that is public, knowing anyone can read the saves:
+  save_game_manager --sync-all --allow-public-repo

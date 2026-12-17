@@ -8,7 +8,6 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         attach_to_parent_console();
-        exit_quietly_on_broken_pipe();
     }
     let plain_diag = cli::should_use_plain_diagnostics(&args);
     match cli::run(args) {
@@ -53,17 +52,6 @@ fn render_cli_error(err: CliError, plain: bool) {
     } else {
         eprintln!("{:?}", miette::Report::new(err));
     }
-}
-
-/// `savevault --status | head` closes the pipe early; that is not an error worth a panic.
-fn exit_quietly_on_broken_pipe() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if info.to_string().contains("Broken pipe") {
-            std::process::exit(0);
-        }
-        default_hook(info);
-    }));
 }
 
 /// On Windows a GUI-subsystem program has no console; command-line runs (`--status`, `--wrap`,

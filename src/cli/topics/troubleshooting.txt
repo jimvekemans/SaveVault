@@ -12,8 +12,12 @@ TROUBLESHOOTING
 
 3. Lock contention:
    "Waiting for another SaveVault job to finish..." means the desktop app or
-   another SaveVault CLI job holds the runtime lock. Press Ctrl-C (exit 130) or
-   wait up to 120 seconds.
+   another SaveVault CLI job holds the job lock. It is a file called
+   savevault-job.lock in SaveVault's data folder, next to the repository, so a
+   cron job and the desktop app see the same one. Press Ctrl-C (exit 130) or
+   wait up to 120 seconds. (Releases before this one kept it in
+   $XDG_RUNTIME_DIR; both are taken, so an older SaveVault still running is
+   waited for too.)
 
 4. Encrypted SSH private key without `.pub`:
    SaveVault sets SSH_ASKPASS_REQUIRE=force + /bin/false during non-interactive
@@ -23,3 +27,56 @@ TROUBLESHOOTING
 5. Logs:
    Diagnostic JSONL logs are written to `<data_dir>/logs/savevault.jsonl` with
    0600 permissions and automatic rotation to `savevault.jsonl.prev`.
+
+6. A backup fails with "index.lock: File exists":
+   A git command that was killed leaves a lock file in `<repository>/.git`.
+   Commands that change the repository remove it themselves once it is at
+   least 10 minutes old and no other SaveVault job runs. A newer one may belong
+   to a git command that is still working: wait a little, or delete the file
+   yourself when you are sure nothing else uses the repository.
+
+7. A game shows "Incomplete":
+   SaveVault could not read a file or folder of that game (usually a permission
+   problem). It kept the last saved copy of that place and backed up the rest.
+   `--status` names the places. Once they are readable again, the next backup
+   picks them up.
+
+8. A job said "was interrupted" / a game shows "Restore interrupted":
+   A restore, profile switch or import was cut short (SaveVault was killed or
+   the PC lost power). The next job puts the files back from the safety backup
+   it took first, unless you changed them since: then they stay as they are and
+   the message names the safety backup. If the game is open, or the drive of its
+   save folder is unplugged, SaveVault says once that it waits and tries again
+   at the next job; until then the game is not backed up. With safety backups
+   switched off there is nothing to put back; the game waits ("Restore
+   interrupted") until you restore a snapshot of it.
+
+9. A restore left some files alone ("no backup holds it"):
+   SaveVault deletes a live file only if the safety backup it just made, or the
+   repository, holds it. Files with names that are not valid UTF-8, `.gitkeep`
+   and `.gitattributes` are never touched by a restore. They are listed in the
+   log.
+
+10. "written by a newer SaveVault":
+   The settings file (config.json) was saved by a newer version than this one.
+   SaveVault does not read it, change it or move it aside, and no command or
+   backup runs on it. Install the newer version, or put an older config.json
+   back. The window opens on defaults and saves nothing until then.
+
+11. "no usable sign-in" (exit code 3):
+   Cloud sync is switched on but there is no token, SSH key or custom remote to
+   upload with. Backups are still made on this PC. `--doctor` names what is
+   missing; fix it in Settings > Cloud, or switch cloud sync off.
+
+12. "The GitHub repository ... is public":
+   Anyone could read your saves there, so nothing is uploaded until you say so.
+   Make the repository private on GitHub, or confirm in the window, or run once
+   with --allow-public-repo (remembered for that repository). If GitHub cannot
+   be asked (offline, a token without the right scope), the upload goes ahead
+   with a warning.
+
+13. A job "stopped unexpectedly":
+   A background job in the window failed in a way nobody planned for. The
+   Activity log has the details. Your own changes to the settings were kept;
+   nothing that job did was recorded in them, and the job lock is released.
+   Closing the window while a job runs waits for the job.
