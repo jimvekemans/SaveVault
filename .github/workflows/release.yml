@@ -199,6 +199,13 @@ jobs:
           cat > notes.md <<EOF
           SaveVault ${version}
 
+          **New in this version**: every page, menu and dialog of the window now follows one layout, in
+          light and dark and down to a narrow window. After a scan that finds nothing new, the status
+          bar says "Ready." again. Settings › Cloud & sync has a new card for complete backups in your
+          own cloud storage, starting with Google Drive. **Signing in to Google Drive does not work in
+          these downloads yet**: they are built without the Google client it needs, and the button says
+          so. Everything else, including sync through GitHub, works without it.
+
           **Linux**: \`SaveVault-${version}-x86_64.AppImage\`. Make it executable and run it. Built on
           Ubuntu 22.04, so it runs there and on newer distributions. Settings › "Show SaveVault in
           the app menu" adds a launcher.
