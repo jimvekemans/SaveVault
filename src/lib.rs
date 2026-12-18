@@ -23,6 +23,7 @@ pub mod models;
 pub mod net;
 pub mod overwrite;
 pub mod pattern;
+pub mod plugins;
 pub mod portability;
 pub mod profiles;
 pub mod providers;

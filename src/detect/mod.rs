@@ -1028,6 +1028,14 @@ pub fn apply_detection(
 
 /// True when `det` points somewhere else than what the game currently tracks, and is
 /// trustworthy enough to suggest.
+/// The player picked, kept or confirmed this game's folder themselves: scans do not suggest
+/// another one.
+pub fn folder_chosen_by_player(game: &GameEntry) -> bool {
+    game.detection
+        .as_ref()
+        .is_some_and(|d| d.source == DetectionSource::Manual)
+}
+
 pub fn detection_differs(game: &GameEntry, det: &Detection) -> bool {
     let Some(primary) = det.saves.first() else {
         return false;
@@ -1098,6 +1106,9 @@ pub struct ScanSummary {
     pub needs_review: Vec<GameId>,
     /// Installed games that were found but not added (automatic tracking is off).
     pub untracked: Vec<GameEntry>,
+    /// Installed games the player said not to offer again (`ignored_game_ids`): neither added
+    /// nor offered. The Find games button may offer them anyway (`DeclinedGames::Offer`).
+    pub declined: Vec<GameEntry>,
     /// Steam account folders newly attached to games that were already tracked.
     pub account_folders_added: Vec<AddedAccountFolder>,
 }
@@ -1223,7 +1234,10 @@ pub fn merge_scan_results_on(
                 if was_placeholder || existing.save_dir != folder_before {
                     summary.located.push(existing.id.clone());
                 }
-            } else if detection_differs(existing, &det) && det.has_files() {
+            } else if detection_differs(existing, &det)
+                && det.has_files()
+                && !folder_chosen_by_player(existing)
+            {
                 summary.suggestions.insert(existing.id.clone(), det);
             } else {
                 let added = merge_new_steam_account_roots(existing, &det);
@@ -1241,6 +1255,7 @@ pub fn merge_scan_results_on(
         if config.ignored_game_ids.contains(&found.id)
             || config.ignored_game_ids.contains(&older_id)
         {
+            summary.declined.push(found);
             continue;
         }
         if !config.auto_track_new_games {

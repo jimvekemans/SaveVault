@@ -2,10 +2,12 @@
 
 use crate::app::{SaveVaultApp, ScanMode};
 use crate::models::ProviderLibraryConfig;
+use crate::ui::ReadableWidth;
 use crate::ui::{
     ActionButton, Badge, ButtonState, JizihubPalette, Noun, glass_frame_3, page_title,
     plural, readable_column,
 };
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 use std::collections::BTreeSet;
 
@@ -15,15 +17,15 @@ impl SaveVaultApp {
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
     ) {
-        ui.add_space(12.0);
-        readable_column(ui, 720.0, |ui| {
-            glass_frame_3(pal).show(ui, |ui| {
+        ui.gap(Gap::Group);
+        readable_column(ui, ReadableWidth::Standard, |ui| {
+            glass_frame_3(pal, ui.density()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     page_title(ui, pal, "Let's protect your saves");
                     Badge::accent("Welcome").show(ui, pal);
                 });
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 ui.label(
                     egui::RichText::new(
                         "SaveVault finds your installed games and where they keep their saves, then keeps a history of every \
@@ -31,9 +33,9 @@ impl SaveVaultApp {
                     )
                     .color(pal.text_2),
                 );
-                ui.add_space(10.0);
+                ui.gap(Gap::Group);
                 self.render_onboarding_store_choice(ui, pal);
-                ui.add_space(10.0);
+                ui.gap(Gap::Group);
                 self.render_onboarding_actions(ui, pal);
             });
         });
@@ -56,7 +58,7 @@ impl SaveVaultApp {
                 self.add_game_draft.open = true;
             }
         });
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         let db_count = self.db.as_ref().map(|d| d.len());
         let status_note = match db_count {
             Some(n) => {

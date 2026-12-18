@@ -1,0 +1,15 @@
+{
+  "id": "mouse-look",
+  "name": "Mouse look for RetroArch",
+  "version": "1.0.0",
+  "summary": "Passes your mouse to RetroArch as a gamepad stick while a game with mouse & keyboard controls is open.",
+  "api": 1,
+  "module": false,
+  "helpers": [
+    {
+      "program": "retroarch-mkb-bridge",
+      "reason": "it reads your mouse and creates a virtual gamepad, which a sandboxed plugin cannot do",
+      "systems": ["linux-x86_64"]
+    }
+  ]
+}

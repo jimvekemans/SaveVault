@@ -2,11 +2,15 @@
 
 use crate::sync_engine::human_bytes;
 use crate::ui::icons::{ButtonIcons, VectorIcon};
-use crate::ui::tokens::JizihubPalette;
+use crate::ui::section_page::SectionNotice;
+use crate::ui::sizes::{
+    CONTROL_RADIUS, DENSE_ROW_HEIGHT, IconSize, PILL_RADIUS, STROKE_HAIRLINE,
+    TAG_HEIGHT, TextSize,
+};
+use crate::ui::tokens::{JizihubPalette, Tint, tint};
 use eframe::egui::{self, Atom, Color32, CornerRadius, Stroke, Vec2};
 
-/// Height shared by buttons, text fields, dropdowns and form labels.
-pub const CONTROL_HEIGHT: f32 = 28.0;
+pub use crate::ui::sizes::CONTROL_HEIGHT;
 
 /// Visual tone for standard action buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,10 +27,10 @@ pub enum ButtonTone {
 /// Height of an [`ActionButton`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ButtonSize {
-    /// `28px`, level with text fields and dropdowns.
+    /// `30px`, level with text fields and dropdowns.
     #[default]
     Standard,
-    /// `22px`, for actions inside a dense list row or next to a heading.
+    /// `24px`, for actions inside a dense list row or next to a heading.
     Compact,
 }
 
@@ -34,16 +38,24 @@ impl ButtonSize {
     fn height(self) -> f32 {
         match self {
             Self::Standard => CONTROL_HEIGHT,
-            Self::Compact => 22.0,
+            Self::Compact => DENSE_ROW_HEIGHT,
         }
     }
 
     fn apply_to(self, ui: &mut egui::Ui) {
         if self == Self::Compact {
             ui.spacing_mut().interact_size.y = self.height();
-            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 2.0);
         }
     }
+}
+
+/// Whether an [`ActionButton`] hugs its label or fills the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ButtonWidth {
+    #[default]
+    Fit,
+    Fill,
 }
 
 /// Interactive state for buttons rendered via [`ActionButton`].
@@ -86,39 +98,34 @@ pub fn button_colors(
     if !state.is_enabled() {
         return ButtonColors {
             fill: pal.surface_solid_3,
-            stroke: Stroke::new(1.0, pal.border_glass),
+            stroke: Stroke::NONE,
             text: pal.text_3,
         };
     }
     match tone {
         ButtonTone::Primary => ButtonColors {
             fill: pal.accent,
-            stroke: Stroke::new(1.0, pal.accent),
+            stroke: Stroke::NONE,
             text: pal.accent_contrast,
         },
         ButtonTone::Secondary => ButtonColors {
             fill: pal.accent_soft,
-            stroke: Stroke::new(1.0, pal.accent_border),
+            stroke: Stroke::NONE,
             text: pal.accent_text,
         },
         ButtonTone::Ghost => ButtonColors {
             fill: pal.control_bg,
-            stroke: Stroke::new(1.0, pal.border_strong),
+            stroke: Stroke::new(STROKE_HAIRLINE, pal.border_strong),
             text: pal.text_1,
         },
         ButtonTone::Danger => ButtonColors {
-            fill: Color32::from_rgba_unmultiplied(
-                pal.error_fg.r(),
-                pal.error_fg.g(),
-                pal.error_fg.b(),
-                32,
-            ),
-            stroke: Stroke::new(1.0, pal.error_fg),
+            fill: tint(pal, pal.error_fg, Tint::Soft),
+            stroke: Stroke::NONE,
             text: pal.error_fg,
         },
         ButtonTone::QuietDanger => ButtonColors {
             fill: pal.control_bg,
-            stroke: Stroke::new(1.0, pal.border_strong),
+            stroke: Stroke::new(STROKE_HAIRLINE, pal.border_strong),
             text: pal.error_fg,
         },
     }
@@ -133,6 +140,7 @@ pub struct ActionButton<'a> {
     tone: ButtonTone,
     state: ButtonState,
     size: ButtonSize,
+    width: ButtonWidth,
 }
 
 impl<'a> ActionButton<'a> {
@@ -145,6 +153,7 @@ impl<'a> ActionButton<'a> {
             tone,
             state: ButtonState::Enabled,
             size: ButtonSize::Standard,
+            width: ButtonWidth::Fit,
         }
     }
 
@@ -177,6 +186,7 @@ impl<'a> ActionButton<'a> {
             tone: ButtonTone::Ghost,
             state: ButtonState::Enabled,
             size: ButtonSize::Standard,
+            width: ButtonWidth::Fit,
         }
     }
 
@@ -198,6 +208,12 @@ impl<'a> ActionButton<'a> {
     /// Uses [`ButtonSize::Compact`].
     pub fn compact(mut self) -> Self {
         self.size = ButtonSize::Compact;
+        self
+    }
+
+    /// Uses [`ButtonWidth::Fill`]: as wide as the row, label centred.
+    pub fn full_width(mut self) -> Self {
+        self.width = ButtonWidth::Fill;
         self
     }
 
@@ -241,6 +257,10 @@ impl<'a> ActionButton<'a> {
     fn show_sized(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
         let colors = button_colors(pal, self.tone, self.state);
         let height = self.size.height();
+        let min_width = match self.width {
+            ButtonWidth::Fit => 0.0,
+            ButtonWidth::Fill => ui.available_width(),
+        };
         if let Some(icon) = self.icon_only {
             return render_icon_only_button(
                 ui,
@@ -264,12 +284,17 @@ impl<'a> ActionButton<'a> {
             let btn = egui::Button::new(rt)
                 .fill(colors.fill)
                 .stroke(colors.stroke)
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(0.0, height));
+                .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                .min_size(Vec2::new(min_width, height));
             return ui.add_enabled(self.state.is_enabled(), btn);
         };
         let salt = self.id_salt.unwrap_or_else(|| egui::IdSalt::new(text));
-        render_icon_label_button(ui, salt, icons, rt, colors, self.state, height)
+        let look = IconLabelLook {
+            colors,
+            state: self.state,
+            min_size: Vec2::new(min_width, height),
+        };
+        render_icon_label_button(ui, salt, icons, rt, look)
     }
 }
 
@@ -287,11 +312,12 @@ fn render_icon_only_button(
             ui.spacing_mut().interact_size = Vec2::splat(height);
             ui.spacing_mut().button_padding = Vec2::splat((height - 16.0) * 0.5);
             ui.add_enabled_ui(state.is_enabled(), |ui| {
-                let btn = egui::Button::new(Atom::custom(icon_id, Vec2::splat(14.0)))
-                    .fill(colors.fill)
-                    .stroke(colors.stroke)
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::splat(height));
+                let btn =
+                    egui::Button::new(Atom::custom(icon_id, IconSize::Button.square()))
+                        .fill(colors.fill)
+                        .stroke(colors.stroke)
+                        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                        .min_size(Vec2::splat(height));
                 let atom_resp = btn.atom_ui(ui);
                 if let Some(r) = atom_resp.rect(icon_id) {
                     icon.paint_in(ui.painter(), r, colors.text);
@@ -305,19 +331,28 @@ fn render_icon_only_button(
     .inner
 }
 
+struct IconLabelLook {
+    colors: ButtonColors,
+    state: ButtonState,
+    min_size: Vec2,
+}
+
 fn render_icon_label_button(
     ui: &mut egui::Ui,
     id_salt: egui::IdSalt,
     icons: ButtonIcons,
     rt: egui::RichText,
-    colors: ButtonColors,
-    state: ButtonState,
-    height: f32,
+    look: IconLabelLook,
 ) -> egui::Response {
+    let IconLabelLook {
+        colors,
+        state,
+        min_size,
+    } = look;
     let (leading, trailing) = icons.parts();
     let lead_id = egui::IdSalt::new("lead");
     let trail_id = egui::IdSalt::new("trail");
-    let icon_size = Vec2::splat(13.0);
+    let icon_size = IconSize::Inline.square();
 
     ui.push_id(id_salt, |ui| {
         ui.add_enabled_ui(state.is_enabled(), |ui| {
@@ -337,8 +372,8 @@ fn render_icon_label_button(
             }
             .fill(colors.fill)
             .stroke(colors.stroke)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, height));
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+            .min_size(min_size);
 
             let atom_resp = btn.atom_ui(ui);
             if let (Some(icon), Some(r)) = (leading, atom_resp.rect(lead_id)) {
@@ -373,40 +408,68 @@ impl From<bool> for PillSelection {
     }
 }
 
-/// Compact segmented selector pill used in nav rails, detail subtabs, and filter strips.
+/// A rounded tab or filter pill; the chosen one is filled with the soft accent.
 pub struct SegmentedPill<'a> {
     label: &'a str,
     selection: PillSelection,
+    notice: SectionNotice,
 }
 
 impl<'a> SegmentedPill<'a> {
     pub fn new(label: &'a str, selection: PillSelection) -> Self {
-        Self { label, selection }
+        Self {
+            label,
+            selection,
+            notice: SectionNotice::None,
+        }
+    }
+
+    /// Marks the pill with a small dot when what it opens needs the user.
+    pub fn notice(mut self, notice: SectionNotice) -> Self {
+        self.notice = notice;
+        self
     }
 
     pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
         let active = self.selection.is_active();
+        let hovered = !active && was_hovered(ui, ui.next_auto_id());
         let text = egui::RichText::new(self.label)
-            .size(12.0)
+            .size(TextSize::Label.points())
             .strong()
-            .color(if active { pal.accent_text } else { pal.text_2 });
-        let btn = egui::Button::new(text)
-            .fill(if active {
-                pal.accent_soft
+            .color(if active {
+                pal.accent_text
+            } else if hovered {
+                pal.text_1
             } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if active {
-                    pal.accent_border
-                } else {
-                    pal.border_glass
-                },
-            ))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 26.0));
-        ui.add(btn)
+                pal.text_2
+            });
+        let fill = if active {
+            pal.accent_soft
+        } else if hovered {
+            pal.glass_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        // A pill keeps its label on one line; a row of pills wraps whole pills instead.
+        let btn = egui::Button::new(text)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(PILL_RADIUS))
+            .min_size(Vec2::new(0.0, CONTROL_HEIGHT));
+        // No hover outline: the soft fill above is the hover cue. Set and put back around the
+        // one button rather than in a child scope, which a wrapping row cannot wrap.
+        let saved = ui.visuals().widgets.clone();
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.hovered.bg_stroke = Stroke::NONE;
+        widgets.active.bg_stroke = Stroke::NONE;
+        let resp = ui.add(btn);
+        ui.visuals_mut().widgets = saved;
+        if self.notice == SectionNotice::NeedsAttention {
+            let dot = egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0);
+            ui.painter().circle_filled(dot, 3.0, pal.warn_fg);
+        }
+        resp
     }
 }
 
@@ -440,14 +503,16 @@ impl<'a> Badge<'a> {
 
     pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
         let (fill, border, fg) = match self.style {
-            BadgeStyle::Accent => (pal.accent_soft, pal.accent_border, pal.accent_text),
-            BadgeStyle::Subtle => (pal.glass_1, pal.border_strong, pal.text_2),
+            BadgeStyle::Accent => {
+                (pal.accent_soft, Color32::TRANSPARENT, pal.accent_text)
+            }
+            BadgeStyle::Subtle => (pal.glass_2, pal.border_glass, pal.text_2),
         };
         paint_tag(
             ui,
             TagLook {
                 text: self.text,
-                font: egui::FontId::proportional(11.0),
+                font: TextSize::Caption.font(),
                 fill,
                 border,
                 fg,
@@ -456,9 +521,7 @@ impl<'a> Badge<'a> {
     }
 }
 
-/// Height of every badge, size pill and chip, whatever row it sits in.
-const TAG_HEIGHT: f32 = 20.0;
-const TAG_PAD_X: f32 = 7.0;
+const TAG_PAD_X: f32 = 8.0;
 
 struct TagLook<'a> {
     text: &'a str,
@@ -479,9 +542,9 @@ fn paint_tag(ui: &mut egui::Ui, look: TagLook<'_>) -> egui::Response {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, look.text));
     ui.painter().rect(
         rect,
-        CornerRadius::same(3),
+        CornerRadius::same(PILL_RADIUS),
         look.fill,
-        Stroke::new(1.0, look.border),
+        Stroke::new(STROKE_HAIRLINE, look.border),
         egui::StrokeKind::Inside,
     );
     let text_pos = rect.center() - galley.size() * 0.5;
@@ -508,9 +571,9 @@ impl<'a> RemovableChip<'a> {
     }
 
     pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> ChipAction {
-        const ICON: f32 = 8.0;
+        const ICON: f32 = IconSize::Tiny.points();
         const GAP: f32 = 6.0;
-        let font = egui::FontId::proportional(12.0);
+        let font = TextSize::Label.font();
         let galley =
             ui.painter()
                 .layout_no_wrap(self.text.to_owned(), font, pal.text_1);
@@ -530,13 +593,13 @@ impl<'a> RemovableChip<'a> {
         let (border, icon_color) = if active {
             (pal.accent_border, pal.accent_text)
         } else {
-            (pal.border_strong, pal.text_3)
+            (pal.border_glass, pal.text_3)
         };
         ui.painter().rect(
             rect,
-            CornerRadius::same(4),
+            CornerRadius::same(PILL_RADIUS),
             pal.glass_2,
-            Stroke::new(1.0, border),
+            Stroke::new(STROKE_HAIRLINE, border),
             egui::StrokeKind::Inside,
         );
         let text_pos = egui::pos2(
@@ -563,6 +626,14 @@ impl<'a> RemovableChip<'a> {
     }
 }
 
+/// Whether the widget `id` was hovered or focused last frame: immediate-mode widgets
+/// paint their fill before they know this frame's pointer state.
+pub fn was_hovered(ui: &egui::Ui, id: egui::Id) -> bool {
+    ui.ctx()
+        .read_response(id)
+        .is_some_and(|r| r.hovered() || r.has_focus())
+}
+
 /// Single-line text field with its text centred on the same line as buttons and labels.
 pub fn text_field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
@@ -573,8 +644,8 @@ pub fn text_field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
 pub fn outline_controls_in_menu(ui: &mut egui::Ui, pal: &JizihubPalette) {
     ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
     let inactive = &mut ui.visuals_mut().widgets.inactive;
-    inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
-    inactive.bg_fill = pal.surface_solid_2;
+    inactive.bg_stroke = Stroke::new(STROKE_HAIRLINE, pal.border_strong);
+    inactive.bg_fill = pal.control_bg;
 }
 
 /// Dropdown that shows the same chevron as [`crate::ui::MenuButton`].
@@ -582,7 +653,7 @@ pub fn combo_box(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
     egui::ComboBox::from_id_salt(id_salt).icon(|ui, rect, visuals, _is_open| {
         VectorIcon::ChevronDown.paint_in(
             ui.painter(),
-            egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+            egui::Rect::from_center_size(rect.center(), IconSize::Inline.square()),
             visuals.fg_stroke.color,
         );
     })
@@ -616,13 +687,18 @@ impl SizePill {
     pub fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) -> egui::Response {
         let heavy = matches!(self.severity, SizeSeverity::Heavy);
         let size_color = if heavy { pal.warn_fg } else { pal.text_2 };
-        let border = if heavy { pal.warn_fg } else { pal.border_glass };
+        let border = Color32::TRANSPARENT;
+        let fill = if heavy {
+            tint(pal, pal.warn_fg, Tint::Soft)
+        } else {
+            pal.glass_2
+        };
         paint_tag(
             ui,
             TagLook {
                 text: &human_bytes(self.bytes),
-                font: egui::FontId::proportional(11.0),
-                fill: pal.surface_solid_1,
+                font: TextSize::Caption.font(),
+                fill,
                 border,
                 fg: size_color,
             },
@@ -639,12 +715,7 @@ pub fn add_styled_slider(
     ui.scope(|ui| {
         let visuals = ui.visuals_mut();
         visuals.widgets.inactive.bg_fill = pal.slider_rail_bg;
-        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
-            pal.accent.r(),
-            pal.accent.g(),
-            pal.accent.b(),
-            165,
-        );
+        visuals.selection.bg_fill = tint(pal, pal.accent, Tint::Strong);
         ui.add(slider)
     })
     .inner
@@ -669,6 +740,18 @@ mod tests {
                 "disabled primary must not keep dark accent contrast text"
             );
         }
+    }
+
+    #[test]
+    fn a_pill_keeps_its_label_on_one_line_when_the_row_is_narrow() {
+        let pal = palette(ThemeMode::Light);
+        let rect = measure(egui::Rect::NOTHING, |ui| {
+            ui.set_max_width(60.0);
+            SegmentedPill::new("RetroArch & KBM", PillSelection::Inactive)
+                .show(ui, &pal)
+                .rect
+        });
+        assert_eq!(rect.height(), CONTROL_HEIGHT);
     }
 
     #[test]
@@ -762,7 +845,7 @@ mod tests {
         });
         assert_eq!(
             heights,
-            [CONTROL_HEIGHT, CONTROL_HEIGHT, CONTROL_HEIGHT, 22.0]
+            [CONTROL_HEIGHT, CONTROL_HEIGHT, CONTROL_HEIGHT, 24.0]
         );
     }
 }

@@ -2,15 +2,17 @@
 
 use super::SettingsEffects;
 use crate::app::SaveVaultApp;
-use crate::models::{Platform, Provider, ProviderLibraryConfig};
+use crate::models::{DeclinedGames, Platform, Provider, ProviderLibraryConfig};
 use crate::providers::default_library_paths;
 use crate::steam_accounts::{SteamAccountId, display_name_of, gather_steam_accounts};
 use crate::sync_engine::human_bytes;
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, ButtonState, CardHeader, Disclosure,
-    DisclosureState, JizihubPalette, Noun, TrailingActionRow, UiDensity, panel_frame,
-    plural, text_field,
+    DisclosureState, JizihubPalette, Noun, TrailingActionRow, panel_frame, plural,
+    text_field,
 };
+use crate::ui::{FoldBelow, FoldingRow};
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -82,13 +84,79 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
     ) -> SettingsEffects {
         let mut effects = SettingsEffects::default();
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         self.render_game_stores(ui, pal);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         if self.render_steam_accounts(ui, pal) {
             effects.changed = true;
         }
+        if !self.config.ignored_game_ids.is_empty() {
+            ui.add_space(density.gap_section);
+            if self.render_declined_games(ui, pal) {
+                effects.changed = true;
+            }
+        }
         effects
+    }
+
+    /// The games the player said not to offer again (or removed), each with a way back.
+    /// Returns whether one was offered again.
+    fn render_declined_games(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+    ) -> bool {
+        let mut offer_again = None;
+        let mut find_them = self.config.find_declined_games == DeclinedGames::Offer;
+        let mut find_changed = false;
+        panel_frame(pal, ui.density()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            CardHeader::new("Games SaveVault won't offer")
+                .subtitle("You chose \"Don't ask again\" for these, or removed them. Scans skip them. Offer one again and the next scan suggests it.")
+                .show(ui, pal);
+                        find_changed = ui
+                .checkbox(
+                    &mut find_them,
+                    "Find games also offers these, marked as ones you declined",
+                )
+                .on_hover_text("Scans that SaveVault starts by itself keep skipping them.")
+                .changed();
+            ui.gap(Gap::Tight);
+            for (at, id) in self.config.ignored_game_ids.iter().enumerate() {
+                let (store, name) = declined_game_label(id.as_str(), &self.config.provider_libraries);
+                ui.push_id(("declined", at), |ui| {
+                    FoldingRow::new(FoldBelow::Standard).show(
+                        ui,
+                        |ui, fit| {
+                            fit.label(ui, egui::RichText::new(name).color(pal.text_1));
+                            fit.label(ui, egui::RichText::new(store).small().color(pal.text_3));
+                        },
+                        |ui| {
+                            if ActionButton::ghost("Offer again").compact().show(ui, pal).clicked() {
+                                offer_again = Some(at);
+                            }
+                        },
+                    );
+                });
+            }
+        });
+        if find_changed {
+            self.config.find_declined_games = if find_them {
+                DeclinedGames::Offer
+            } else {
+                DeclinedGames::Skip
+            };
+            return true;
+        }
+        if let Some(at) = offer_again {
+            let id = self.config.ignored_game_ids.remove(at);
+            self.set_status(format!(
+                "{} will be offered again at the next scan.",
+                declined_game_label(id.as_str(), &self.config.provider_libraries).1
+            ));
+            return true;
+        }
+        false
     }
 
     /// One switch per game store. Off stops finding its games and pauses the tracked ones.
@@ -104,7 +172,7 @@ impl SaveVaultApp {
         let mut toggled: Option<(Provider, StoreToggleState)> = None;
         let mut folders_changed = false;
 
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         panel_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
             render_stores_card_header(
@@ -120,7 +188,7 @@ impl SaveVaultApp {
                 )
                 .color(pal.text_2),
             );
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             ui.separator();
 
             self.render_store_groups(
@@ -178,7 +246,7 @@ impl SaveVaultApp {
         }
 
         if !view.missing_indices.is_empty() {
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             let title = format!(
                 "Other stores ({} not found on this PC)",
                 view.missing_indices.len()
@@ -198,7 +266,7 @@ impl SaveVaultApp {
                 });
         }
 
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         Disclosure::new("store_folders", "Folders for each store")
             .default_state(DisclosureState::Collapsed)
             .show(ui, pal, |ui| {
@@ -206,7 +274,7 @@ impl SaveVaultApp {
                     ui.strong(library.provider.display_name());
                     *view.folders_changed |=
                         render_library_folders(ui, pal, library, view.platform);
-                    ui.add_space(6.0);
+                    ui.gap(Gap::Item);
                 }
             });
     }
@@ -223,7 +291,7 @@ impl SaveVaultApp {
         let badge_text =
             (!accounts.is_empty()).then(|| plural(accounts.len(), account_noun));
 
-        panel_frame(pal, UiDensity::from_width(ui.available_width())).show(ui, |ui| {
+        panel_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut header = CardHeader::new("Steam accounts").subtitle(
                 "Label Steam account IDs globally (accepts 32-bit Account IDs or 17-digit SteamID64s). Labels apply across every multi-account or family-shared Steam game.",
@@ -233,7 +301,7 @@ impl SaveVaultApp {
             }
             header.show(ui, pal);
             ui.separator();
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
             if accounts.is_empty() {
                 ui.small(
                     egui::RichText::new(
@@ -244,7 +312,7 @@ impl SaveVaultApp {
             } else {
                 changed |= self.render_account_label_rows(ui, pal, &accounts);
             }
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
             changed |= self.render_add_account_label(ui, pal);
         });
         changed
@@ -276,7 +344,7 @@ impl SaveVaultApp {
         let label_w = steam_label_input_width(ui.available_width());
         egui::Grid::new("steam_account_labels_grid")
             .num_columns(3)
-            .spacing([10.0, 6.0])
+            .spacing(ui.density().grid_spacing())
             .show(ui, |ui| {
                 for account in accounts {
                     match self.render_account_label_row(ui, pal, account, label_w) {
@@ -512,7 +580,7 @@ impl StoreSwitchGrid<'_> {
     fn show(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         egui::Grid::new(self.id_salt)
             .num_columns(2)
-            .spacing([16.0, 6.0])
+            .spacing(ui.density().grid_spacing())
             .show(ui, |ui| {
                 for &idx in self.indices {
                     let library = &mut self.libraries[idx];
@@ -733,7 +801,7 @@ fn render_library_folders(
         let mut remove_this = false;
         let exists = path.exists();
         TrailingActionRow::new(("lib_folder_row", library.provider, idx))
-            .stack_below(340.0)
+            .stack_below(FoldBelow::Standard)
             .show(
                 ui,
                 |ui| {
@@ -848,5 +916,54 @@ mod tests {
         assert!(narrow >= 160.0, "narrow={narrow}");
         assert!((220.0..=380.0).contains(&medium), "medium={medium}");
         assert!((220.0..=380.0).contains(&wide), "wide={wide}");
+    }
+}
+
+/// A declined game's store and a readable name, from its id (`steam:stalker_2` becomes
+/// "Steam" and "Stalker 2"): the game itself is no longer in the list to ask.
+fn declined_game_label(
+    id: &str,
+    libraries: &[ProviderLibraryConfig],
+) -> (String, String) {
+    let (store, slug) = id.split_once(':').unwrap_or(("", id));
+    let store = libraries
+        .iter()
+        .find(|l| l.provider.slug() == store)
+        .map(|l| l.provider.display_name().to_string())
+        .unwrap_or_else(|| store.to_string());
+    let name = slug
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (store, name)
+}
+
+#[cfg(test)]
+mod declined_tests {
+    use super::*;
+
+    #[test]
+    fn a_declined_game_reads_as_its_store_and_name() {
+        let libraries = vec![ProviderLibraryConfig {
+            provider: Provider::Steam,
+            library_paths: Vec::new(),
+            enabled: true,
+        }];
+        assert_eq!(
+            declined_game_label("steam:red_dead_redemption_2", &libraries),
+            ("Steam".to_string(), "Red Dead Redemption 2".to_string())
+        );
+        assert_eq!(
+            declined_game_label("unknown:x", &libraries),
+            ("unknown".to_string(), "X".to_string())
+        );
     }
 }

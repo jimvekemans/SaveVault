@@ -1684,6 +1684,15 @@ pub struct SharedSaveFolder {
     pub folder: PathBuf,
     /// Names of the games tracking it, sorted.
     pub games: Vec<String>,
+    /// The same games, by id.
+    pub game_ids: Vec<GameId>,
+}
+
+impl SharedSaveFolder {
+    /// Whether `game` is one of the games tracking this folder.
+    pub fn involves(&self, game: &GameId) -> bool {
+        self.game_ids.contains(game)
+    }
 }
 
 /// Finds whole folders tracked by more than one game. Restoring one of those games would
@@ -1725,6 +1734,7 @@ pub fn shared_save_folders(config: &AppConfig) -> Vec<SharedSaveFolder> {
             SharedSaveFolder {
                 folder,
                 games: names,
+                game_ids: games.iter().map(|g| g.id.clone()).collect(),
             }
         })
         .collect()

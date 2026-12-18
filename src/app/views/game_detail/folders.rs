@@ -11,10 +11,13 @@ use crate::models::{
     SyncSelectionMode,
 };
 use crate::steam_accounts::SteamAccountId;
+use crate::ui::FoldBelow;
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, JizihubPalette, Noun, TrailingActionRow,
     card_title, combo_box, glass_frame_2, plural, text_field,
 };
+use crate::ui::{ButtonState, Gap, Spacing, subcard_frame};
 use eframe::egui;
 use std::collections::BTreeSet;
 
@@ -39,11 +42,119 @@ impl SaveVaultApp {
         game: &GameEntry,
         actions: &mut Vec<GameAction>,
     ) {
+        self.render_shared_folder_notice(ui, pal, game);
         self.render_steam_accounts_card(ui, pal, game, actions);
+        self.render_database_folder_card(ui, pal, game, actions);
         self.render_primary_save_folder_section(ui, pal, game, actions);
         self.render_extra_folders_section(ui, pal, game, actions);
         self.render_excludes_section(ui, pal, game);
         self.render_mods_section(ui, pal, game);
+    }
+
+    /// Says which other games track this game's folder as a whole, and how to separate them.
+    fn render_shared_folder_notice(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        game: &GameEntry,
+    ) {
+        let others = self.shares_folder_with(&game.id);
+        if others.is_empty() {
+            return;
+        }
+        crate::ui::notice_frame(pal, ui.density(), pal.warn_fg).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("!").strong().color(pal.warn_fg));
+                ui.label(
+                    egui::RichText::new(format!("This save folder is shared with {}", others.join(", ")))
+                        .strong()
+                        .color(pal.text_1),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Both games back up the whole folder, so restoring one would roll the other back too. Choose \"Only selected files / patterns\" below and keep just this game's files, or pick another folder.",
+                    )
+                    .small()
+                    .color(pal.text_2),
+                )
+                .wrap(),
+            );
+        });
+        ui.gap(Gap::Item);
+    }
+
+    /// The save database's folder for this game, when it differs from the one in use: also
+    /// after the player chose to keep theirs, so changing their mind is one click.
+    fn render_database_folder_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        game: &GameEntry,
+        actions: &mut Vec<GameAction>,
+    ) {
+        let known = self
+            .database_folder
+            .as_ref()
+            .filter(|(id, _)| id == &game.id)
+            .map(|(_, det)| det.clone());
+        let det = match known {
+            Some(det) => det,
+            None => {
+                let det = crate::detect::detect_game_on(
+                    self.ctx.host_dirs(),
+                    game,
+                    self.db.as_deref(),
+                );
+                let worth_showing =
+                    crate::detect::detection_differs(game, &det) && det.has_files();
+                let det = worth_showing.then_some(det);
+                self.database_folder = Some((game.id.clone(), det.clone()));
+                det
+            }
+        };
+        let Some(det) = det else {
+            return;
+        };
+        let Some(better) = det.saves.first() else {
+            return;
+        };
+        let mut use_it = false;
+        subcard_frame(pal, ui.density()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_title(ui, pal, "The save database knows another folder");
+            let why = if crate::detect::folder_chosen_by_player(game) {
+                "You kept your own folder, so SaveVault does not suggest this one any more. It is here if you change your mind."
+            } else {
+                "SaveVault would use this folder for this game."
+            };
+            ui.label(egui::RichText::new(why).small().color(pal.text_3));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(better.path.display().to_string())
+                        .small_mono()
+                        .color(pal.ok_fg),
+                )
+                .wrap(),
+            );
+            ui.small(format!(
+                "{}, {} there. Existing snapshots stay in the timeline.",
+                crate::ui::plural(better.stats.files, crate::ui::Noun::FILE),
+                crate::sync_engine::human_bytes(better.stats.bytes)
+            ));
+            use_it = ActionButton::secondary("Use this folder")
+                .state(ButtonState::from(!self.busy))
+                .show(ui, pal)
+                .clicked();
+        });
+        ui.gap(Gap::Item);
+        if use_it {
+            self.suggestions.insert(game.id.clone(), det);
+            self.database_folder = None;
+            actions.push(GameAction::ApplySuggestion);
+        }
     }
 
     fn render_steam_accounts_card(
@@ -57,7 +168,7 @@ impl SaveVaultApp {
         if steam_accounts.len() < 2 {
             return;
         }
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, pal, "Steam accounts (partial sync)");
             ui.small(
@@ -105,7 +216,7 @@ impl SaveVaultApp {
                 });
             }
         });
-        ui.add_space(8.0);
+        ui.gap(Gap::Item);
     }
 
     fn render_primary_save_folder_section(
@@ -121,7 +232,7 @@ impl SaveVaultApp {
         let mut open_clicked = false;
         let mut browse_clicked = false;
         TrailingActionRow::new(("primary_save_folder", game.id.as_str()))
-            .stack_below(340.0)
+            .stack_below(FoldBelow::Standard)
             .show(
                 ui,
                 |ui| {
@@ -222,7 +333,7 @@ impl SaveVaultApp {
         let mut new_excludes: Vec<String> = Vec::new();
         let matcher = crate::pattern::PatternSet::new(selected);
 
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if self.available_files_cache.is_empty() {
                 ui.small(
@@ -234,7 +345,7 @@ impl SaveVaultApp {
             for f in self.available_files_cache.iter().take(shown_limit) {
                 let mut checked = matcher.matches(f);
                 if ui
-                    .checkbox(&mut checked, egui::RichText::new(f).monospace().small())
+                    .checkbox(&mut checked, egui::RichText::new(f).small_mono())
                     .changed()
                 {
                     if checked {
@@ -246,7 +357,7 @@ impl SaveVaultApp {
                 }
             }
             if total_files > COLLAPSED_FILE_PREVIEW_LIMIT {
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 let toggle_text = if expanded {
                     "Show fewer files".to_string()
                 } else {
@@ -283,7 +394,7 @@ impl SaveVaultApp {
         game: &GameEntry,
         actions: &mut Vec<GameAction>,
     ) {
-        ui.add_space(10.0);
+        ui.gap(Gap::Group);
         card_title(ui, pal, "More folders for this game");
         ui.small(
             egui::RichText::new(
@@ -387,7 +498,7 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
         game: &GameEntry,
     ) {
-        ui.add_space(10.0);
+        ui.gap(Gap::Group);
         card_title(ui, pal, "Never back up");
         ui.small(
             egui::RichText::new(
@@ -416,7 +527,7 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
         game: &GameEntry,
     ) {
-        ui.add_space(10.0);
+        ui.gap(Gap::Group);
         card_title(ui, pal, "Mod list");
         ui.small(
             egui::RichText::new(
@@ -434,8 +545,7 @@ impl SaveVaultApp {
                 }
                 ui.label(
                     egui::RichText::new(m.path.display().to_string())
-                        .monospace()
-                        .small()
+                        .small_mono()
                         .color(pal.text_3),
                 );
                 if ActionButton::ghost("Remove")
@@ -533,7 +643,7 @@ fn render_extra_root_card(
     let root = view.root;
     let acct_label = view.acct_label;
     let idx = view.idx;
-    glass_frame_2(pal).show(ui, |ui| {
+    glass_frame_2(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let mut enabled = root.enabled;
@@ -582,8 +692,7 @@ fn render_extra_root_card(
         };
         ui.label(
             egui::RichText::new(format!("{}{include}", root.path.display()))
-                .monospace()
-                .small()
+                .small_mono()
                 .color(pal.text_3),
         );
     });

@@ -2,8 +2,10 @@
 
 use crate::ui::controls::{Badge, BadgeStyle};
 use crate::ui::icons::VectorIcon;
-use crate::ui::tokens::{JizihubPalette, card_title};
-use eframe::egui::{self, CornerRadius, Frame, Margin, Stroke};
+use crate::ui::sizes::{CARD_RADIUS, IconSize, STROKE_HAIRLINE};
+use crate::ui::tokens::{JizihubPalette, Tint, UiDensity, card_title, tint};
+use crate::ui::{Gap, Spacing};
+use eframe::egui::{self, CornerRadius, Frame, Stroke};
 
 /// Fluent builder for standardized card headers with optional badge and subtitle.
 pub struct CardHeader<'a> {
@@ -41,7 +43,7 @@ impl<'a> CardHeader<'a> {
         if let Some(sub) = self.subtitle {
             ui.label(egui::RichText::new(sub).color(pal.text_2));
         }
-        ui.add_space(2.0);
+        ui.gap(Gap::Tight);
     }
 }
 
@@ -101,8 +103,10 @@ impl<'a> Disclosure<'a> {
         let header_resp = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let icon_rect = ui
-                    .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                let icon_rect = ui.allocate_exact_size(
+                    IconSize::Button.square(),
+                    egui::Sense::click(),
+                );
                 let icon = if state.is_open() {
                     VectorIcon::ChevronDown
                 } else {
@@ -126,7 +130,9 @@ impl<'a> Disclosure<'a> {
                                 },
                             ),
                         )
-                        .frame(false),
+                        .frame(false)
+                        // A long title wraps rather than widening the card it sits in.
+                        .wrap_mode(egui::TextWrapMode::Wrap),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if icon_rect
@@ -146,24 +152,15 @@ impl<'a> Disclosure<'a> {
 }
 
 /// Clearly bordered frame for irreversible / destructive actions.
-pub fn danger_zone_frame(pal: &JizihubPalette) -> Frame {
-    let fill = egui::Color32::from_rgba_unmultiplied(
-        pal.error_fg.r(),
-        pal.error_fg.g(),
-        pal.error_fg.b(),
-        18,
-    );
-    let border = egui::Color32::from_rgba_unmultiplied(
-        pal.error_fg.r(),
-        pal.error_fg.g(),
-        pal.error_fg.b(),
-        115,
-    );
+pub fn danger_zone_frame(pal: &JizihubPalette, density: UiDensity) -> Frame {
     Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(10))
+        .fill(tint(pal, pal.error_fg, Tint::Soft))
+        .stroke(Stroke::new(
+            STROKE_HAIRLINE,
+            tint(pal, pal.error_fg, Tint::Border),
+        ))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(density.notice)
 }
 
 /// Fluent builder for a centered empty-state callout block with optional follow-up actions.
@@ -191,13 +188,13 @@ impl<'a> EmptyState<'a> {
         pal: &JizihubPalette,
         add_actions: impl FnOnce(&mut egui::Ui),
     ) {
-        ui.add_space(16.0);
+        ui.gap(Gap::Section);
         ui.vertical_centered(|ui| {
             card_title(ui, pal, self.title);
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
             if !self.description.is_empty() {
                 ui.label(egui::RichText::new(self.description).color(pal.text_3));
-                ui.add_space(8.0);
+                ui.gap(Gap::Item);
             }
             add_actions(ui);
         });
@@ -261,19 +258,9 @@ mod tests {
     #[test]
     fn danger_zone_frame_uses_error_tinted_stroke_and_fill() {
         let pal = palette(ThemeMode::Light);
-        let frame = danger_zone_frame(&pal);
-        let expected_stroke = egui::Color32::from_rgba_unmultiplied(
-            pal.error_fg.r(),
-            pal.error_fg.g(),
-            pal.error_fg.b(),
-            115,
-        );
-        let expected_fill = egui::Color32::from_rgba_unmultiplied(
-            pal.error_fg.r(),
-            pal.error_fg.g(),
-            pal.error_fg.b(),
-            18,
-        );
+        let frame = danger_zone_frame(&pal, UiDensity::from_width(800.0));
+        let expected_stroke = tint(&pal, pal.error_fg, Tint::Border);
+        let expected_fill = tint(&pal, pal.error_fg, Tint::Soft);
         assert_eq!(frame.stroke.color, expected_stroke);
         assert_eq!(frame.fill, expected_fill);
     }

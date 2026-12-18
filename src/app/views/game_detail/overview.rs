@@ -2,15 +2,23 @@
 
 use super::GameAction;
 use crate::app::{AppTab, ConflictChoice, SaveVaultApp};
-use crate::models::{CategoryMembership, GameEntry};
+use crate::models::{CategoryMembership, GameEntry, MouseKeyboardControls, Provider};
 use crate::sync_engine::{GameHealth, GameStorageStats, LiveState, human_bytes};
+use crate::ui::FoldBelow;
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, ButtonState, ButtonTone, ChipAction, JizihubPalette,
-    MenuButton, Noun, RemovableChip, TrailingActionRow, UiDensity, card_title,
+    MenuButton, Noun, RemovableChip, TrailingActionRow, card_title,
     outline_controls_in_menu, plural, relative_time_human, subcard_frame, text_field,
 };
+use crate::ui::{BAR_RADIUS, FieldWidth, IconSize, MENU_MIN_WIDTH, TAG_HEIGHT};
+use crate::ui::{DENSE_ROW_HEIGHT, RowLook, notice_frame, row_frame};
+use crate::ui::{Gap, Spacing};
 use chrono::Local;
 use eframe::egui;
+
+/// Narrower than this, the storage figures stack in one column.
+const STORAGE_THREE_COLUMNS_MIN_WIDTH: f32 = 340.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StorageLoadState {
@@ -62,16 +70,16 @@ impl SaveVaultApp {
         actions: &mut Vec<GameAction>,
     ) {
         ui.label(egui::RichText::new(health.explain()).color(pal.text_2));
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         self.render_overview_categories_row(ui, pal, game, actions);
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
 
         if self.render_overview_status_alerts(ui, pal, game, health, actions) {
             return;
         }
         self.render_overview_backup_bar(ui, pal, game, actions);
 
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         if self.running.contains(&game.id) {
             ui.small(
                 egui::RichText::new(
@@ -80,7 +88,7 @@ impl SaveVaultApp {
                 .color(pal.accent_text),
             );
         }
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
 
         self.render_retroarch_overview_card(ui, pal, game, actions);
 
@@ -98,7 +106,7 @@ impl SaveVaultApp {
                     load_state: StorageLoadState::from(self.storage_stats_loaded),
                 },
             );
-            ui.add_space(density.section_gap);
+            ui.add_space(density.gap_section);
         }
 
         self.render_overview_facts_grid(
@@ -109,7 +117,7 @@ impl SaveVaultApp {
             show_storage_card,
             actions,
         );
-        ui.add_space(8.0);
+        ui.gap(Gap::Item);
         self.render_overview_files_preview(ui, pal, game, actions);
     }
 
@@ -130,7 +138,7 @@ impl SaveVaultApp {
                 .tone(ButtonTone::Ghost)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(ui, pal, |ui| {
-                    ui.set_min_width(210.0);
+                    ui.set_min_width(MENU_MIN_WIDTH);
                     if all_categories.is_empty() {
                         ui.small(
                             egui::RichText::new("No categories yet. Add one below.")
@@ -176,7 +184,7 @@ impl SaveVaultApp {
             let edit_resp = ui.add(
                 text_field(&mut self.detail_new_category_input)
                     .hint_text("New category...")
-                    .desired_width(140.0),
+                    .desired_width(FieldWidth::Short.points()),
             );
             let enter_pressed =
                 edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -212,7 +220,7 @@ impl SaveVaultApp {
                 ButtonState::from(!self.busy),
                 actions,
             );
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
         }
         if let Some(det) = self.suggestions.get(&game.id)
             && let Some(better) = det.saves.first()
@@ -226,7 +234,7 @@ impl SaveVaultApp {
                 ButtonState::from(!self.busy),
                 actions,
             );
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
         }
         if game.is_placeholder() {
             render_placeholder_alert_card(
@@ -247,7 +255,7 @@ impl SaveVaultApp {
                 ButtonState::from(!self.busy),
                 actions,
             );
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
         }
         false
     }
@@ -264,7 +272,7 @@ impl SaveVaultApp {
         let can_backup = !self.busy && game.trial.is_none();
         let label_buf = &mut self.sync_label_input;
         TrailingActionRow::new(("overview_backup_bar", game.id.as_str()))
-            .stack_below(460.0)
+            .stack_below(FoldBelow::Wide)
             .show(
                 ui,
                 |ui| {
@@ -308,7 +316,17 @@ impl SaveVaultApp {
         game: &GameEntry,
         actions: &mut Vec<GameAction>,
     ) {
+        let controls = self.config.mouse_keyboard_controls;
         let Some(meta) = &game.retroarch else {
+            if game.provider == Provider::RetroArch && !controls.is_on() {
+                super::controls::render_attach_rom_card(
+                    ui,
+                    pal,
+                    ui.density(),
+                    controls,
+                    actions,
+                );
+            }
             return;
         };
         if self.save_states_cache.as_ref().map(|(id, _)| id) != Some(&game.id) {
@@ -321,7 +339,7 @@ impl SaveVaultApp {
             .map(|(_, s)| s.clone())
             .unwrap_or_default();
 
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         subcard_frame(pal, density).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -330,30 +348,34 @@ impl SaveVaultApp {
                 if let Some(sys) = &meta.system_name {
                     ui.label(egui::RichText::new(sys).small().color(pal.text_3));
                 }
-                if meta.kbm_enabled {
-                    Badge::accent(&format!(
-                        "KBM on ({:.0}x)",
-                        meta.kbm_profile.mouse_sensitivity
-                    ))
-                    .show(ui, pal);
-                } else {
-                    Badge::subtle("Gamepad mode").show(ui, pal);
+                match (controls, meta.kbm_enabled) {
+                    (MouseKeyboardControls::Off, _) => {}
+                    (MouseKeyboardControls::On, true) => {
+                        Badge::accent(&format!(
+                            "KBM on ({:.0}x)",
+                            meta.kbm_profile.mouse_sensitivity
+                        ))
+                        .show(ui, pal);
+                    }
+                    (MouseKeyboardControls::On, false) => {
+                        Badge::subtle("Gamepad mode").show(ui, pal);
+                    }
                 }
             });
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("ROM: {}", meta.rom_path.display()))
-                        .monospace()
-                        .small()
+                        .small_mono()
                         .color(pal.text_2),
                 )
                 .truncate(),
             )
             .on_hover_text(meta.rom_path.display().to_string());
             ui.horizontal_wrapped(|ui| {
-                if ActionButton::secondary("Key bindings & sensitivity")
-                    .show(ui, pal)
-                    .clicked()
+                if controls.is_on()
+                    && ActionButton::secondary("Key bindings & sensitivity")
+                        .show(ui, pal)
+                        .clicked()
                 {
                     actions.push(GameAction::OpenControlsTab);
                 }
@@ -380,14 +402,13 @@ impl SaveVaultApp {
                 if let Some(name) = st.file_name().and_then(|n| n.to_str()) {
                     ui.label(
                         egui::RichText::new(format!("  {name}"))
-                            .monospace()
-                            .small()
+                            .small_mono()
                             .color(pal.ok_fg),
                     );
                 }
             }
         });
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
     }
 
     fn render_overview_facts_grid(
@@ -402,8 +423,8 @@ impl SaveVaultApp {
         let max_fact_col = (ui.available_width() - 130.0).max(140.0);
         egui::Grid::new("overview_facts")
             .num_columns(2)
-            .spacing([14.0, 4.0])
-            .min_row_height(20.0)
+            .spacing(ui.density().grid_spacing())
+            .min_row_height(TAG_HEIGHT)
             .max_col_width(max_fact_col)
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("Last snapshot").color(pal.text_3));
@@ -437,8 +458,7 @@ impl SaveVaultApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(game.save_dir.display().to_string())
-                            .monospace()
-                            .small(),
+                            .small_mono(),
                     )
                     .truncate(),
                 )
@@ -557,24 +577,16 @@ impl SaveVaultApp {
             .take(preview_limit)
             .enumerate()
         {
-            let fill = if row % 2 == 0 {
-                pal.glass_2
-            } else {
-                egui::Color32::TRANSPARENT
-            };
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::Frame::new()
-                .fill(fill)
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    egui::Sides::new().shrink_left().height(22.0).show(
+            row_frame(pal, ui.density(), RowLook::striped_at(row)).show(ui, |ui| {
+                egui::Sides::new()
+                    .shrink_left()
+                    .height(DENSE_ROW_HEIGHT)
+                    .show(
                         ui,
                         |ui| {
-                            let name = egui::RichText::new(f)
-                                .monospace()
-                                .small()
-                                .color(pal.text_2);
+                            let name =
+                                egui::RichText::new(f).small_mono().color(pal.text_2);
                             ui.add(egui::Label::new(name).truncate()).on_hover_text(f);
                         },
                         |ui| {
@@ -589,7 +601,7 @@ impl SaveVaultApp {
                             }
                         },
                     );
-                });
+            });
         }
         if self.available_files_cache.len() > preview_limit {
             ui.small(
@@ -626,11 +638,7 @@ fn render_conflict_alert_card(
     btn_state: ButtonState,
     actions: &mut Vec<GameAction>,
 ) {
-    egui::Frame::new()
-        .fill(pal.accent_soft)
-        .stroke(egui::Stroke::new(1.0, pal.warn_fg))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
+    notice_frame(pal, ui.density(), pal.warn_fg)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.colored_label(pal.warn_fg, "Two different sets of saves");
@@ -676,7 +684,7 @@ fn render_location_suggestion_card(
     btn_state: ButtonState,
     actions: &mut Vec<GameAction>,
 ) {
-    let density = UiDensity::from_width(ui.available_width());
+    let density = ui.density();
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -686,8 +694,7 @@ fn render_location_suggestion_card(
         ui.small(egui::RichText::new(&det.info.reason).color(pal.text_3));
         ui.label(
             egui::RichText::new(format!("Now:    {}", game.save_dir.display()))
-                .monospace()
-                .small(),
+                .small_mono(),
         );
         let include = if better.include.is_empty() {
             String::new()
@@ -696,8 +703,7 @@ fn render_location_suggestion_card(
         };
         ui.label(
             egui::RichText::new(format!("Better: {}{include}", better.path.display()))
-                .monospace()
-                .small()
+                .small_mono()
                 .color(pal.ok_fg),
         );
         ui.small(format!(
@@ -728,7 +734,7 @@ fn render_placeholder_alert_card(
     btn_state: ButtonState,
     actions: &mut Vec<GameAction>,
 ) {
-    let density = UiDensity::from_width(ui.available_width());
+    let density = ui.density();
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         card_title(
@@ -771,14 +777,13 @@ fn render_review_folder_alert_card(
     btn_state: ButtonState,
     actions: &mut Vec<GameAction>,
 ) {
-    let density = UiDensity::from_width(ui.available_width());
+    let density = ui.density();
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.colored_label(pal.warn_fg, "Is this the right folder?");
         ui.label(
             egui::RichText::new(game.save_dir.display().to_string())
-                .monospace()
-                .small(),
+                .small_mono(),
         );
         if let Some(d) = &game.detection {
             ui.small(egui::RichText::new(&d.reason).color(pal.text_3));
@@ -845,9 +850,13 @@ fn compute_vault_bar_segments(spec: VaultBarSpec) -> [f32; 2] {
 
 fn format_snapshot_storage_detail(info: &SnapshotStorageInfo) -> String {
     if info.load_state == StorageLoadState::Loaded && info.raw_bytes > info.snap_bytes {
-        format!("{} saved · {} raw", info.count, human_bytes(info.raw_bytes))
+        format!(
+            "{} · holds {}",
+            plural(info.count, Noun::SNAPSHOT),
+            human_bytes(info.raw_bytes)
+        )
     } else {
-        format!("{} saved", info.count)
+        plural(info.count, Noun::SNAPSHOT)
     }
 }
 
@@ -858,11 +867,11 @@ fn render_storage_stat(
 ) {
     let resp = ui
         .vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.horizontal(|ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 2.0, stat.swatch);
+                let (rect, _) = ui
+                    .allocate_exact_size(IconSize::Tiny.square(), egui::Sense::hover());
+                ui.painter().rect_filled(rect, BAR_RADIUS, stat.swatch);
                 ui.label(egui::RichText::new(stat.label).small().color(pal.text_3));
             });
             ui.label(
@@ -892,40 +901,35 @@ fn render_storage_card(
     let safety_bytes = view.storage.map_or(0, |s| s.safety_bytes);
     let safety_count = view.storage.map_or(0, |s| s.safety_count);
     let vault_bytes = snap_bytes.saturating_add(safety_bytes);
-    let density = UiDensity::from_width(ui.available_width());
+    let density = ui.density();
 
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::Sides::new().shrink_left().show(
             ui,
-            |ui| card_title(ui, pal, "Storage"),
+            |ui| card_title(ui, pal, "Space used"),
             |ui| {
                 let header_right = if loaded {
-                    format!("Vault on disk: {}", human_bytes(vault_bytes))
+                    format!("Backups use {}", human_bytes(vault_bytes))
                 } else {
-                    "Calculating vault size...".to_string()
+                    "Measuring...".to_string()
                 };
                 let label_resp = ui.label(
-                    egui::RichText::new(header_right)
-                        .monospace()
-                        .small()
-                        .color(pal.text_2),
+                    egui::RichText::new(header_right).small().color(pal.text_2),
                 );
                 if loaded {
                     label_resp.on_hover_text(format!(
-                        "Compressed Git history ({} on disk vs {} unique uncompressed across {}) + safety zips ({}). Live saves on disk: {}.",
+                        "{} of snapshots, packed down from {} of saves, plus {} of undo copies.",
                         human_bytes(snap_bytes),
                         human_bytes(snap_raw_bytes),
-                        plural(snap_count, Noun::SNAPSHOT),
                         human_bytes(safety_bytes),
-                        human_bytes(live_bytes),
                     ));
                 }
             },
         );
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         paint_vault_breakdown_bar(ui, pal, snap_bytes, safety_bytes);
-        ui.add_space(5.0);
+        ui.gap(Gap::Item);
 
         let snap_size = if loaded {
             human_bytes(snap_bytes)
@@ -940,10 +944,10 @@ fn render_storage_card(
         });
         let snap_tip = loaded.then(|| {
             format!(
-                "Actual disk usage inside Git packs/objects ({}) after deduplication and compression.\nUnique uncompressed blobs across {}: {}.",
-                human_bytes(snap_bytes),
+                "{} hold {} of saves. Files that did not change are stored once, so they take {}.",
                 plural(snap_count, Noun::SNAPSHOT),
                 human_bytes(snap_raw_bytes),
+                human_bytes(snap_bytes),
             )
         });
         let safety_size = if loaded {
@@ -951,83 +955,41 @@ fn render_storage_card(
         } else {
             "...".to_string()
         };
-        let zip_noun = Noun::new("zip", "zips");
-        let wide = ui.available_width() >= 340.0;
-        if wide {
-            ui.columns(3, |cols| {
-                render_storage_stat(
-                    &mut cols[0],
-                    pal,
-                    StorageStatColumn {
-                        swatch: pal.accent,
-                        label: "Live saves (on game disk)",
-                        size_text: human_bytes(live_bytes),
-                        detail: plural(live_files, Noun::FILE),
-                        tooltip: Some(
-                            "Current uncompressed files in the game's live save folder.",
-                        ),
-                    },
-                );
-                render_storage_stat(
-                    &mut cols[1],
-                    pal,
-                    StorageStatColumn {
-                        swatch: pal.ok_fg,
-                        label: "Snapshots (in vault)",
-                        size_text: snap_size.clone(),
-                        detail: snap_detail.clone(),
-                        tooltip: snap_tip.as_deref(),
-                    },
-                );
-                render_storage_stat(
-                    &mut cols[2],
-                    pal,
-                    StorageStatColumn {
-                        swatch: pal.warn_fg,
-                        label: "Safety zips (in vault)",
-                        size_text: safety_size.clone(),
-                        detail: plural(safety_count, zip_noun),
-                        tooltip: None,
-                    },
-                );
+        let undo_noun = Noun::new("undo copy", "undo copies");
+        let stats = [
+            StorageStatColumn {
+                swatch: pal.accent,
+                label: "Your saves now",
+                size_text: human_bytes(live_bytes),
+                detail: plural(live_files, Noun::FILE),
+                tooltip: Some("The game's save files as they are right now."),
+            },
+            StorageStatColumn {
+                swatch: pal.ok_fg,
+                label: "Snapshots",
+                size_text: snap_size,
+                detail: snap_detail,
+                tooltip: snap_tip.as_deref(),
+            },
+            StorageStatColumn {
+                swatch: pal.warn_fg,
+                label: "Undo copies",
+                size_text: safety_size,
+                detail: plural(safety_count, undo_noun),
+                tooltip: Some("Copies kept from before each restore, so it can be undone."),
+            },
+        ];
+        if ui.available_width() >= STORAGE_THREE_COLUMNS_MIN_WIDTH {
+            ui.columns(stats.len(), |cols| {
+                for (col, stat) in cols.iter_mut().zip(stats) {
+                    render_storage_stat(col, pal, stat);
+                }
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                render_storage_stat(
-                    ui,
-                    pal,
-                    StorageStatColumn {
-                        swatch: pal.accent,
-                        label: "Live saves",
-                        size_text: human_bytes(live_bytes),
-                        detail: plural(live_files, Noun::FILE),
-                        tooltip: Some(
-                            "Current uncompressed files in the game's live save folder.",
-                        ),
-                    },
-                );
-                render_storage_stat(
-                    ui,
-                    pal,
-                    StorageStatColumn {
-                        swatch: pal.ok_fg,
-                        label: "Snapshots",
-                        size_text: snap_size,
-                        detail: snap_detail,
-                        tooltip: snap_tip.as_deref(),
-                    },
-                );
-                render_storage_stat(
-                    ui,
-                    pal,
-                    StorageStatColumn {
-                        swatch: pal.warn_fg,
-                        label: "Safety zips",
-                        size_text: safety_size,
-                        detail: plural(safety_count, zip_noun),
-                        tooltip: None,
-                    },
-                );
+                for stat in stats {
+                    render_storage_stat(ui, pal, stat);
+                }
             });
         }
     });
@@ -1042,7 +1004,8 @@ fn paint_vault_breakdown_bar(
     let bar_w = ui.available_width().max(40.0);
     let (bar_rect, _) =
         ui.allocate_exact_size(egui::vec2(bar_w, 7.0), egui::Sense::hover());
-    ui.painter().rect_filled(bar_rect, 3.5, pal.border_glass);
+    ui.painter()
+        .rect_filled(bar_rect, BAR_RADIUS, pal.border_glass);
     let vault_segs = compute_vault_bar_segments(VaultBarSpec {
         snap_bytes,
         safety_bytes,
@@ -1057,7 +1020,7 @@ fn paint_vault_breakdown_bar(
                 egui::pos2(x, bar_rect.top()),
                 egui::pos2((x + w).min(bar_rect.right()), bar_rect.bottom()),
             );
-            ui.painter().rect_filled(seg_rect, 2.0, color);
+            ui.painter().rect_filled(seg_rect, BAR_RADIUS, color);
             x += w;
         }
     }
@@ -1115,7 +1078,7 @@ mod tests {
                 raw_bytes: 524 * 1024 * 1024,
                 load_state: StorageLoadState::Loaded,
             }),
-            "24 saved · 524.0 MB raw"
+            "24 snapshots · holds 524.0 MB"
         );
         assert_eq!(
             format_snapshot_storage_detail(&SnapshotStorageInfo {
@@ -1124,7 +1087,7 @@ mod tests {
                 raw_bytes: 1024,
                 load_state: StorageLoadState::Loaded,
             }),
-            "3 saved"
+            "3 snapshots"
         );
         assert_eq!(
             format_snapshot_storage_detail(&SnapshotStorageInfo {
@@ -1133,7 +1096,7 @@ mod tests {
                 raw_bytes: 524 * 1024 * 1024,
                 load_state: StorageLoadState::Loading,
             }),
-            "24 saved"
+            "24 snapshots"
         );
     }
 

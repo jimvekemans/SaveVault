@@ -1,7 +1,8 @@
-//! Settings workspace with 5-category navigation rail and responsive strip layout.
+//! Settings workspace with 6-category navigation rail and responsive strip layout.
 
 mod cloud;
 mod general;
+mod plugins;
 mod protection;
 mod retroarch;
 mod stores;
@@ -32,7 +33,8 @@ impl SettingsSection {
             Self::Cloud => "Cloud & sync",
             Self::Stores => "Stores & accounts",
             Self::Protection => "Protection & history",
-            Self::RetroArch => "RetroArch & KBM",
+            Self::RetroArch => "RetroArch",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -42,16 +44,18 @@ impl SettingsSection {
             Self::Cloud => "GitHub sync & cloud storage backups",
             Self::Stores => "Install paths, stores & Steam labels",
             Self::Protection => "Auto-snapshots, conflicts & compaction",
-            Self::RetroArch => "Launcher command & default KBM template",
+            Self::RetroArch => "Launcher command & mouse controls",
+            Self::Plugins => "Extra tabs and helpers, and their updates",
         }
     }
 
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Cloud,
         Self::Stores,
         Self::Protection,
         Self::RetroArch,
+        Self::Plugins,
     ];
 }
 
@@ -62,14 +66,17 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
     ) {
         let cloud_alert = self.settings_highlight.is_some() || self.cloud_needs_sign_in;
+        let plugin_updates = self.plugin_updates() > 0;
         let items = SettingsSection::ALL.map(|section| SectionItem {
             key: section,
             title: section.title(),
             summary: section.summary(),
-            notice: if section == SettingsSection::Cloud && cloud_alert {
-                SectionNotice::NeedsAttention
-            } else {
-                SectionNotice::None
+            notice: match section {
+                SettingsSection::Cloud if cloud_alert => SectionNotice::NeedsAttention,
+                SettingsSection::Plugins if plugin_updates => {
+                    SectionNotice::NeedsAttention
+                }
+                _ => SectionNotice::None,
             },
         });
         let mut active = self.settings_section;
@@ -91,6 +98,7 @@ impl SaveVaultApp {
             SettingsSection::Stores => self.render_settings_stores(ui, pal),
             SettingsSection::Protection => self.render_settings_protection(ui, pal),
             SettingsSection::RetroArch => self.render_settings_retroarch(ui, pal),
+            SettingsSection::Plugins => self.render_settings_plugins(ui, pal),
         }
     }
 

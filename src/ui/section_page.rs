@@ -1,24 +1,20 @@
-//! A page made of named sections: a menu pane on the left and the chosen section on the
-//! right, with the menu as a strip of pills above the section when the window is narrow.
+//! A page made of named sections: the page's title, a row of tabs, and the chosen section
+//! below them at a readable width.
 
 use crate::ui::controls::{PillSelection, SegmentedPill};
-use crate::ui::layout::{ListVisibility, SplitLayout, SplitPaneSpec, VerticalScroll};
-use crate::ui::tokens::{
-    JizihubPalette, UiDensity, card_title, panel_frame, strip_frame,
-};
+use crate::ui::layout::VerticalScroll;
+use crate::ui::sizes::ReadableWidth;
+use crate::ui::tokens::{Gap, JizihubPalette, Spacing, page_title};
 use eframe::egui;
 
-/// Widest a section's content grows; beyond this, lines and fields get hard to follow.
-const SECTION_MAX_WIDTH: f32 = 1000.0;
-
-/// Whether a menu item asks for the user's attention.
+/// Whether a tab asks for the user's attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionNotice {
     None,
     NeedsAttention,
 }
 
-/// One entry of a [`SectionPage`] menu.
+/// One tab of a [`SectionPage`].
 #[derive(Debug, Clone, Copy)]
 pub struct SectionItem<K> {
     pub key: K,
@@ -27,7 +23,7 @@ pub struct SectionItem<K> {
     pub notice: SectionNotice,
 }
 
-/// Fluent builder for the menu + section layout shared by every page with sections.
+/// Fluent builder for the title + tabs + section layout shared by every page with sections.
 pub struct SectionPage<'a, K> {
     title: &'static str,
     items: &'a [SectionItem<K>],
@@ -53,120 +49,39 @@ impl<'a, K: Copy + PartialEq> SectionPage<'a, K> {
         pal: &JizihubPalette,
         add_section: impl FnOnce(&mut egui::Ui) -> R,
     ) -> R {
-        let density = UiDensity::from_width(ui.available_width());
-        let gap = ui.spacing().item_spacing.x;
         // Each section keeps its own scroll position, so a new one opens at its top.
         let section_index = self.items.iter().position(|i| i.key == *self.active);
         let scroll_id = (self.title, section_index);
-        let layout = SplitPaneSpec::WORKSPACE.compute(
-            ui.available_width(),
-            gap,
-            ListVisibility::Visible,
-        );
-        let SplitLayout::SideBySide { list_w, detail_w } = layout else {
-            self.show_strip(ui, pal);
-            ui.add_space(density.section_gap);
-            return VerticalScroll::new(scroll_id).show(ui, add_section);
-        };
-        let height = ui.available_height().max(320.0);
-        ui.horizontal_top(|ui| {
-            let top_down = egui::Layout::top_down(egui::Align::Min);
-            ui.allocate_ui_with_layout(egui::vec2(list_w, height), top_down, |ui| {
-                self.show_menu(ui, pal, density);
-            });
-            let section_w = detail_w.min(SECTION_MAX_WIDTH);
-            ui.allocate_ui_with_layout(egui::vec2(section_w, height), top_down, |ui| {
-                VerticalScroll::new(scroll_id).show(ui, add_section)
-            })
-            .inner
-        })
+        page_title(ui, pal, self.title);
+        ui.gap(Gap::Item);
+        self.show_tabs(ui, pal);
+        ui.gap(Gap::Section);
+        let width = ui.available_width().min(ReadableWidth::Page.points());
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| VerticalScroll::new(scroll_id).show(ui, add_section),
+        )
         .inner
     }
 
-    fn show_menu(self, ui: &mut egui::Ui, pal: &JizihubPalette, density: UiDensity) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            card_title(ui, pal, self.title);
-            ui.add_space(6.0);
+    fn show_tabs(self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = ui.density().gap_tight;
             for item in self.items {
-                if show_menu_item(ui, pal, item, *self.active == item.key).clicked() {
+                let selection = PillSelection::from(*self.active == item.key);
+                if SegmentedPill::new(item.title, selection)
+                    .notice(item.notice)
+                    .show(ui, pal)
+                    .on_hover_text(item.summary)
+                    .clicked()
+                {
                     *self.active = item.key;
                 }
             }
         });
     }
-
-    fn show_strip(self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        strip_frame(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                for item in self.items {
-                    let selection = PillSelection::from(*self.active == item.key);
-                    let label = match item.notice {
-                        SectionNotice::None => item.title.to_string(),
-                        SectionNotice::NeedsAttention => format!("{} !", item.title),
-                    };
-                    if SegmentedPill::new(&label, selection)
-                        .show(ui, pal)
-                        .on_hover_text(item.summary)
-                        .clicked()
-                    {
-                        *self.active = item.key;
-                    }
-                }
-            });
-        });
-    }
-}
-
-fn show_menu_item<K>(
-    ui: &mut egui::Ui,
-    pal: &JizihubPalette,
-    item: &SectionItem<K>,
-    selected: bool,
-) -> egui::Response {
-    let id = ui.make_persistent_id(("section_item", item.title));
-    let hovered = ui
-        .ctx()
-        .read_response(id)
-        .is_some_and(|r| r.hovered() || r.has_focus());
-    let fill = match (selected, hovered) {
-        (true, _) => pal.accent_soft,
-        (false, true) => pal.glass_hover,
-        (false, false) => egui::Color32::TRANSPARENT,
-    };
-    let border = match (selected, item.notice) {
-        (true, _) => pal.accent_border,
-        (false, SectionNotice::NeedsAttention) => pal.warn_fg,
-        (false, SectionNotice::None) => egui::Color32::TRANSPARENT,
-    };
-    let title_color = if selected {
-        pal.accent_text
-    } else {
-        pal.text_1
-    };
-    let rect = egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, border))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let title = egui::RichText::new(item.title).strong().color(title_color);
-            ui.add(egui::Label::new(title).selectable(false));
-            let summary = egui::RichText::new(item.summary).small().color(pal.text_3);
-            ui.add(egui::Label::new(summary).selectable(false));
-        })
-        .response
-        .rect;
-    let resp = ui
-        .interact(rect, id, egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, selected, item.title)
-    });
-    resp
 }
 
 #[cfg(test)]
@@ -218,28 +133,20 @@ mod tests {
     }
 
     #[test]
-    fn the_section_starts_where_the_games_list_ends_so_tabs_do_not_shift() {
-        for width in [900.0_f32, 1280.0, 1900.0] {
-            let SplitLayout::SideBySide { list_w, .. } =
-                SplitPaneSpec::WORKSPACE.compute(width, 8.0, ListVisibility::Visible)
-            else {
-                panic!("expected two panes at {width}");
-            };
+    fn the_section_sits_below_the_tabs_at_every_width() {
+        for width in [560.0_f32, 900.0, 1900.0] {
             let section = section_rect_at(width);
+            assert!(section.left() < 1.0, "width={width}: {section:?}");
             assert!(
-                (section.left() - (list_w + 8.0)).abs() < 1.0,
-                "width={width}: section starts at {}",
-                section.left()
+                section.top() > 50.0,
+                "width={width}: title and tabs come first"
             );
-            assert!(section.width() <= SECTION_MAX_WIDTH);
-            assert!(section.right() <= width + 0.5);
         }
     }
 
     #[test]
-    fn a_narrow_window_puts_the_menu_above_the_section() {
-        let section = section_rect_at(600.0);
-        assert!(section.left() < 1.0);
-        assert!(section.top() > 30.0, "menu strip is above the section");
+    fn the_section_never_grows_past_a_readable_width() {
+        let section = section_rect_at(1900.0);
+        assert!(section.width() <= ReadableWidth::Page.points() + 0.5);
     }
 }

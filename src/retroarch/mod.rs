@@ -2,6 +2,7 @@
 //! discovery, KBM registry management, and launching.
 
 pub mod cfg;
+pub mod controls;
 pub mod launch;
 pub mod registry;
 pub mod scan;
@@ -12,9 +13,10 @@ pub use cfg::{
     game_override_cfg_path, hotkey_retroarch_cfg_key, resolve_core_for_rom,
     resolve_core_for_rom_with_root,
 };
+pub use controls::{ControlsFailure, ControlsUpdate, update_retroarch_for_controls};
 pub use launch::{
-    BridgeLifetime, BridgeSetup, check_bridge_setup, ensure_mkb_bridge_running,
-    find_mkb_bridge_binary, is_retroarch_executable_name, launch_retroarch_game,
+    BridgeLaunch, BridgeLifetime, BridgeSetup, check_bridge_setup,
+    ensure_mkb_bridge_running, is_retroarch_executable_name, launch_retroarch_game,
     parse_bridge_check, split_command_words, udev_install_commands,
 };
 pub use registry::{
@@ -32,8 +34,8 @@ mod tests {
     use super::*;
     use crate::config::default_config;
     use crate::models::{
-        DetectionSource, GameEntry, KbmAction, KbmProfile, Provider, RetroArchGameMeta,
-        RetroArchHotkey, SyncSelectionMode,
+        DetectionSource, GameEntry, KbmAction, KbmProfile, MouseKeyboardControls,
+        Provider, RetroArchGameMeta, RetroArchHotkey, SyncSelectionMode,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -536,6 +538,7 @@ mod tests {
         assert!(missing.games.is_empty());
 
         let mut cfg = default_config();
+        cfg.mouse_keyboard_controls = MouseKeyboardControls::On;
         let cfg_path = tmp.path().join("config.json");
         // No KBM games -> registry is not created unnecessarily.
         assert!(
@@ -556,5 +559,122 @@ mod tests {
                 .is_some()
         );
         assert!(reg_path.is_file());
+    }
+
+    #[test]
+    fn the_profile_file_is_never_written_while_the_controls_are_off() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut cfg = default_config();
+        cfg.games = vec![kbm_test_game(tmp.path(), KbmProfile::default())];
+
+        assert!(
+            sync_kbm_registry_for_config(&cfg_path, &cfg)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!kbm_profiles_path_for(&cfg_path).exists());
+    }
+
+    #[test]
+    fn turning_the_controls_off_takes_savevaults_lines_out_and_on_puts_them_back() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let cfg_path = tmp.path().join("config.json");
+        let cfg_file = ra.join("config/ParaLLEl PS2/TestGame.cfg");
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        fs::write(&cfg_file, "video_shader_enable = \"true\"\n").unwrap();
+        let mut cfg = default_config();
+        cfg.games = vec![kbm_test_game(&ra, KbmProfile::default())];
+
+        cfg.mouse_keyboard_controls = MouseKeyboardControls::On;
+        let on = update_retroarch_for_controls(&cfg_path, &cfg);
+        assert_eq!(on.games, 1);
+        assert!(on.failures.is_empty());
+        assert!(
+            fs::read_to_string(&cfg_file)
+                .unwrap()
+                .contains("SaveVault Mouse Look")
+        );
+        assert!(kbm_profiles_path_for(&cfg_path).is_file());
+
+        cfg.mouse_keyboard_controls = MouseKeyboardControls::Off;
+        let off = update_retroarch_for_controls(&cfg_path, &cfg);
+        assert!(off.failures.is_empty());
+        assert_eq!(
+            fs::read_to_string(&cfg_file).unwrap(),
+            "video_shader_enable = \"true\"\n",
+            "the player's own line stays, SaveVault's go"
+        );
+        assert!(!kbm_profiles_path_for(&cfg_path).exists());
+        // The game keeps its choice for when the controls come back.
+        assert!(cfg.games[0].retroarch.as_ref().unwrap().kbm_enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launching_with_the_controls_off_leaves_retroarchs_files_alone() {
+        let tmp = TempDir::new().unwrap();
+        let ra = tmp.path().join("retroarch");
+        let cfg_path = tmp.path().join("config.json");
+        let mut game = kbm_test_game(&ra, KbmProfile::default());
+        let meta = game.retroarch.as_mut().unwrap();
+        meta.core_path = tmp.path().join("core.so");
+        fs::create_dir_all(meta.rom_path.parent().unwrap()).unwrap();
+        fs::write(&meta.rom_path, b"rom").unwrap();
+        fs::write(&meta.core_path, b"core").unwrap();
+        let mut cfg = default_config();
+        cfg.retroarch_binary = "true".to_string();
+        cfg.games = vec![game.clone()];
+
+        launch_retroarch_game(
+            &cfg_path,
+            &cfg,
+            &game,
+            BridgeLaunch {
+                helper: None,
+                lifetime: BridgeLifetime::EndsWithRetroArch,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !ra.join("config").exists(),
+            "no override folder may be made"
+        );
+        assert!(!kbm_profiles_path_for(&cfg_path).exists());
+    }
+
+    #[test]
+    fn upgrading_keeps_the_controls_on_only_for_setups_that_use_them() {
+        let tmp = TempDir::new().unwrap();
+        let load_at_schema_3 = |games: Vec<GameEntry>, name: &str| {
+            let path = tmp.path().join(name);
+            let mut old = default_config();
+            old.schema_version = 3;
+            old.local_repo_path = tmp.path().join("repo");
+            old.games = games;
+            fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+            crate::config::load_config(&path)
+                .unwrap()
+                .mouse_keyboard_controls
+        };
+
+        let user = kbm_test_game(tmp.path(), KbmProfile::default());
+        let mut gamepad_only = user.clone();
+        gamepad_only.retroarch.as_mut().unwrap().kbm_enabled = false;
+
+        assert_eq!(
+            load_at_schema_3(vec![user], "a.json"),
+            MouseKeyboardControls::On
+        );
+        assert_eq!(
+            load_at_schema_3(vec![gamepad_only], "b.json"),
+            MouseKeyboardControls::Off
+        );
+        assert_eq!(
+            default_config().mouse_keyboard_controls,
+            MouseKeyboardControls::Off
+        );
     }
 }

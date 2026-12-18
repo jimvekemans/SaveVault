@@ -13,6 +13,14 @@ pub enum StorageError {
         missing: &'static str,
     },
     #[error(
+        "Signing in to {provider} needs a Google key (a client ID and secret). Make one and paste it in Settings > Cloud; the command line also reads {id_variable} and {secret_variable}."
+    )]
+    KeyNeeded {
+        provider: StorageProviderKind,
+        id_variable: &'static str,
+        secret_variable: &'static str,
+    },
+    #[error(
         "No cloud storage is connected. Connect one in Settings > Cloud or with --storage-connect."
     )]
     NotConnected,

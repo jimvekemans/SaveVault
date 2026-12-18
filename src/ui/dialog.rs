@@ -1,6 +1,8 @@
 //! The one modal dialog every question in the app is asked with.
 
-use crate::ui::tokens::{JizihubPalette, page_title};
+use crate::ui::sizes::{DIALOG_RADIUS, STROKE_HAIRLINE};
+use crate::ui::tokens::{JizihubPalette, UiDensity, page_title, soft_shadow};
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 
 /// Whether a dialog is still being read or was waved away.
@@ -37,21 +39,22 @@ impl<'a> Dialog<'a> {
         pal: &JizihubPalette,
         add_contents: impl FnOnce(&mut egui::Ui),
     ) -> DialogState {
-        const PADDING: i8 = 18;
-        const SCREEN_GAP: f32 = 24.0;
+        let density = UiDensity::of(ctx);
         let frame = egui::Frame::new()
-            .fill(pal.surface_solid_3)
-            .stroke(egui::Stroke::new(1.0, pal.border_strong))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(PADDING));
+            .fill(pal.glass_1)
+            .stroke(egui::Stroke::new(STROKE_HAIRLINE, pal.border_glass))
+            .corner_radius(egui::CornerRadius::same(DIALOG_RADIUS))
+            .shadow(soft_shadow(pal, 20))
+            .inner_margin(density.dialog);
+        let screen_gap = density.gap_section;
         let widest =
-            ctx.content_rect().width() - 2.0 * (f32::from(PADDING) + SCREEN_GAP);
+            ctx.content_rect().width() - density.dialog.sum().x - 2.0 * screen_gap;
         let response = egui::Modal::new(egui::Id::unique("savevault_dialog"))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(self.width.min(widest));
                 page_title(ui, pal, self.title);
-                ui.add_space(6.0);
+                ui.gap(Gap::Item);
                 add_contents(ui);
             });
         if response.should_close() {

@@ -7,9 +7,13 @@ use super::*;
 use crate::game_version::VersionMismatch;
 use crate::models::{TrialRevert, TrialSession};
 use crate::trial::{self, ChangeKind, TrialChange, TrialEnd, TrialOptions};
+use crate::ui::ScrollCap;
+use crate::ui::TextLook;
+use crate::ui::notice_frame;
 use crate::ui::{
     ActionButton, Badge, ButtonState, Dialog, Noun, card_title, glass_frame_2, plural,
 };
+use crate::ui::{Gap, Spacing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckpointStage {
@@ -156,7 +160,7 @@ impl SaveVaultApp {
         let title = format!("Try this save of {game_name} for a while?");
         let window = Dialog::new(&title).show(ctx, pal, |ui| {
             render_trial_dialog_meta(ui, pal, dialog, running);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             ui.horizontal(|ui| {
                 let ready = !busy && !running && dialog.preview.is_some();
                 if ActionButton::primary("Use temporarily")
@@ -595,11 +599,7 @@ impl SaveVaultApp {
             .get(&game.id)
             .map(|l| trial::changed_since_start(trial, l));
         let busy = self.busy;
-        egui::Frame::new()
-            .fill(pal.accent_soft)
-            .stroke(egui::Stroke::new(1.0, pal.accent_border))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::same(8))
+        notice_frame(pal, ui.density(), pal.accent)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -617,10 +617,10 @@ impl SaveVaultApp {
                     )
                     .color(pal.text_3),
                 );
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 render_trial_banner_actions(ui, pal, busy, running, actions);
                 if trial.track_changes {
-                    ui.add_space(4.0);
+                    ui.gap(Gap::Tight);
                     if trial.checkpoints.is_empty() {
                         ui.small(
                             egui::RichText::new(
@@ -644,7 +644,7 @@ impl SaveVaultApp {
                     }
                 }
             });
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
     }
 
     fn render_checkpoint_row(
@@ -726,7 +726,7 @@ impl SaveVaultApp {
         view: TrialHistoryView<'_>,
     ) {
         let TrialHistoryView { game, actions } = view;
-        ui.add_space(10.0);
+        ui.gap(Gap::Group);
         card_title(ui, pal, "Temporary trials");
         ui.small(
             egui::RichText::new(
@@ -739,7 +739,7 @@ impl SaveVaultApp {
             return;
         }
         for t in &game.trial_history {
-            glass_frame_2(pal).show(ui, |ui| {
+            glass_frame_2(pal, ui.density()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(
@@ -810,14 +810,14 @@ ui.strong(names.join(", "));
                 )
                 .color(pal.text_2),
             );
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             ui.small(
                 egui::RichText::new(
                     "Reverting now replaces the files under the running game (the game may overwrite them again, or lose its place). \"Keep trial active\" reverts the next time SaveVault starts and the game is closed.",
                 )
                 .color(pal.text_3),
             );
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Revert anyway").clicked() {
                     choice = Some(ClosePromptChoice::RevertAnyway);
@@ -858,7 +858,7 @@ fn render_trial_dialog_meta(
             Badge::accent(lbl).show(ui, pal);
         }
     });
-    ui.add_space(4.0);
+    ui.gap(Gap::Tight);
     match &dialog.preview {
         None if dialog.preview_problem.is_some() => {
             let problem = dialog.preview_problem.as_deref().unwrap_or_default();
@@ -896,7 +896,7 @@ fn render_trial_dialog_meta(
             }
         }
     }
-    ui.add_space(6.0);
+    ui.gap(Gap::Item);
     ui.strong("Go back to your current saves");
     for (mode, text) in [
         (TrialRevert::WhenGameCloses, "When the game closes"),
@@ -905,11 +905,11 @@ fn render_trial_dialog_meta(
     ] {
         ui.radio_value(&mut dialog.revert, mode, text);
     }
-    ui.add_space(4.0);
+    ui.gap(Gap::Tight);
     ui.checkbox(&mut dialog.track, "Track the game's changes").on_hover_text(
         "Records which files the game added, changed or removed, and keeps a copy of the result on this PC only (never uploaded). You can look at it, put it back, or save it as a profile afterwards.",
     );
-    ui.add_space(4.0);
+    ui.gap(Gap::Tight);
     ui.small(
         egui::RichText::new(
             "Your current saves are backed up first. While you try this save, SaveVault does not back this game up.",
@@ -995,11 +995,11 @@ fn render_trial_checkpoint_diff(
     view: &TrialView,
 ) {
     egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .inner_margin(ui.density().row)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(("trial_changes", trial_id, checkpoint_n))
-                .max_height(160.0)
+                .max_height(ScrollCap::Short.points())
                 .show(ui, |ui| {
                     for c in view.changes.iter().take(200) {
                         let color = match c.kind {
@@ -1014,8 +1014,7 @@ fn render_trial_checkpoint_diff(
                                 c.path,
                                 size_text(c)
                             ))
-                            .monospace()
-                            .small()
+                            .small_mono()
                             .color(color),
                         );
                     }

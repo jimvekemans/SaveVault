@@ -9,14 +9,22 @@ mod cloud_draft;
 mod cloud_storage_ui;
 mod draft_text;
 mod editor_rules;
+mod google_key_ui;
 mod job_rules;
 mod kbm_ui;
+mod plugin_view;
+mod plugins_ui;
 mod settings_file;
+mod sidebar;
 mod trial_ui;
 mod views;
 mod watch_supervisor;
 
 use crate::models::{GameId, RemoteMode};
+use crate::ui::ScrollCap;
+use crate::ui::TextLook;
+use crate::ui::{FoldBelow, RowHeight};
+use crate::ui::{Gap, Spacing};
 use draft_text::{DraftText, Typed};
 use kbm_ui::KbmRebindState;
 use settings_file::SettingsFile;
@@ -47,7 +55,7 @@ use crate::git_ops::{
     init_or_open_local_repo, list_commits_for_path, settle_unfinished_step,
     unpushed_commit_count,
 };
-use crate::logo::{APP_NAME, WINDOW_TITLE, build_app_icon, paint_logo_mark};
+use crate::logo::{APP_NAME, WINDOW_TITLE, build_app_icon};
 use crate::models::{
     AccountSync, AppConfig, AuthMethod, CommitInfo, DetectionInfo, DetectionSource,
     GameEntry, LargeFileWarning, LogEntry, LogLevel, Provider, RootKind, Secret,
@@ -79,9 +87,8 @@ use crate::sync_engine::{
     rollback_game_to_commit, set_save_state_label, sync_games,
 };
 use crate::ui::{
-    self as theme, ActionButton, Badge, BadgeStyle, ButtonState, CollapsiblePanelState,
-    Dialog, JizihubPalette, Noun, PillSelection, ScrollWheelBehavior, SegmentedPill,
-    SplitHeader, UiDensity, page_title, plural,
+    self as theme, ActionButton, Badge, ButtonState, CollapsiblePanelState, Dialog,
+    JizihubPalette, Noun, ScrollWheelBehavior, SplitHeader, UiDensity, plural,
 };
 use crate::watcher::{SessionEvent, WatchEvent, WatcherHandle, spawn_watcher};
 use anyhow::Result;
@@ -104,6 +111,8 @@ enum AppTab {
     SaveEditor,
     Logs,
     Settings,
+    /// The tab of the plugin at this place in `plugins.loaded`.
+    Plugin(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +132,7 @@ enum SettingsSection {
     Stores,
     Protection,
     RetroArch,
+    Plugins,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -732,6 +742,8 @@ pub struct SaveVaultApp {
     kbm_last_live_sync: Instant,
     /// Cached result of `retroarch-mkb-bridge --check`; `None` until the Controls tab asks.
     bridge_setup: Option<crate::retroarch::BridgeSetup>,
+    /// Installed plugins, their tabs, the signed index and plugin jobs.
+    plugins: plugins_ui::PluginsState,
     add_root_kind: RootKind,
     /// Text being typed into the save folder field, a game's "never back up" box and the
     /// global one: applied when the player leaves the field (see [`DraftText`]).
@@ -743,10 +755,16 @@ pub struct SaveVaultApp {
     game_excludes_draft: DraftText,
     global_excludes_draft: DraftText,
     suggestions: HashMap<GameId, Detection>,
+    /// What the save database says for the game open in the Folders tab, worked out once per
+    /// game: shown there even after the player kept their own folder.
+    database_folder: Option<(GameId, Option<Detection>)>,
     alternatives: HashMap<GameId, Vec<Candidate>>,
     scan_banner: Option<String>,
     /// Installed games a scan found that are not tracked yet.
     untracked: Vec<GameEntry>,
+    /// Games in `untracked` the player had said not to offer, back because Find games was
+    /// asked to show them.
+    offered_again: BTreeSet<GameId>,
     /// The local repository has a remote but no usable sign-in.
     cloud_needs_sign_in: bool,
     settings_highlight: Option<SettingsHighlight>,
@@ -850,6 +868,11 @@ pub struct SaveVaultApp {
     config_mtime: Option<SystemTime>,
     /// Developer aid: capture the window to a PPM file and exit (see `SAVEVAULT_SCREENSHOT`).
     capture: Option<CaptureRequest>,
+    /// The window size class whose spacing egui's style holds.
+    applied_viewport: Option<crate::ui::ViewportClass>,
+    /// What the sidebar shows this frame: decided once per frame from the window and the
+    /// player's choice, so every page agrees.
+    sidebar_width: sidebar::SidebarWidth,
 }
 
 /// Set by `SAVEVAULT_SCREENSHOT=<file.ppm>`; optional `SAVEVAULT_VIEW=<tab>[:<detail tab>]`
@@ -965,6 +988,8 @@ impl SaveVaultApp {
                 cc.egui_ctx.system_theme().or(desktop_theme),
             )
         });
+        // Before the theme, which picks the heading family only once the fonts are in.
+        crate::ui::install_fonts(&cc.egui_ctx);
         theme::apply_jizihub_theme(&cc.egui_ctx, start_theme);
 
         let initial_probes = crate::watcher::probes_for(&config.games);
@@ -1064,6 +1089,7 @@ impl SaveVaultApp {
             kbm_dirty_default: false,
             kbm_last_live_sync: Instant::now() - Duration::from_secs(1),
             bridge_setup: None,
+            plugins: plugins_ui::PluginsState::default(),
             add_root_kind: RootKind::Saves,
             cloud_draft: None,
             cloud_draft_shown: false,
@@ -1071,9 +1097,11 @@ impl SaveVaultApp {
             game_excludes_draft: DraftText::default(),
             global_excludes_draft: DraftText::default(),
             suggestions: HashMap::new(),
+            database_folder: None,
             alternatives: HashMap::new(),
             scan_banner: None,
             untracked: Vec::new(),
+            offered_again: BTreeSet::new(),
             cloud_needs_sign_in: false,
             settings_highlight: None,
             scroll_to_settings_highlight: false,
@@ -1150,7 +1178,10 @@ impl SaveVaultApp {
             ludusavi_error: None,
             config_mtime,
             capture: capture_request,
+            applied_viewport: None,
+            sidebar_width: sidebar::SidebarWidth::Full,
         };
+        app.load_plugins();
         if let Some(capture_opts) = launch.capture.as_ref() {
             app.apply_capture_options(capture_opts);
         }
@@ -1234,6 +1265,9 @@ impl SaveVaultApp {
             "editor" => AppTab::SaveEditor,
             "logs" => AppTab::Logs,
             "settings" => AppTab::Settings,
+            "plugin" => self
+                .nth_plugin_tab(sub_part.parse().unwrap_or(0))
+                .unwrap_or(AppTab::Settings),
             _ => AppTab::Games,
         };
         match self.active_tab {
@@ -1261,10 +1295,11 @@ impl SaveVaultApp {
                     "stores" => SettingsSection::Stores,
                     "protection" => SettingsSection::Protection,
                     "retroarch" => SettingsSection::RetroArch,
+                    "plugins" => SettingsSection::Plugins,
                     _ => SettingsSection::General,
                 };
             }
-            AppTab::SaveEditor | AppTab::Logs => {}
+            AppTab::SaveEditor | AppTab::Logs | AppTab::Plugin(_) => {}
         }
     }
 
@@ -1435,9 +1470,13 @@ impl SaveVaultApp {
         {
             let reg_path =
                 crate::retroarch::kbm_profiles_path_for(&self.ctx.paths().config_path);
+            let helper = self.mouse_look_helper();
             crate::retroarch::ensure_mkb_bridge_running(
                 &reg_path,
-                crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+                crate::retroarch::BridgeLaunch {
+                    helper: helper.as_deref(),
+                    lifetime: crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+                },
             );
         }
     }
@@ -1447,11 +1486,15 @@ impl SaveVaultApp {
         else {
             return;
         };
+        let helper = self.mouse_look_helper();
         match crate::retroarch::launch_retroarch_game(
             &self.ctx.paths().config_path,
             &self.config,
             &game,
-            crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+            crate::retroarch::BridgeLaunch {
+                helper: helper.as_deref(),
+                lifetime: crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+            },
         ) {
             Ok(pid) => {
                 self.set_status(format!(
@@ -1612,7 +1655,7 @@ impl SaveVaultApp {
         let mut keep = false;
         let window = Dialog::new("Discard your changes?").show(ctx, pal, |ui| {
             ui.label(question);
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
             ui.horizontal(|ui| {
                 if ActionButton::primary("Keep editing")
                     .show(ui, pal)
@@ -1716,10 +1759,14 @@ impl SaveVaultApp {
         self.mods_cache = None;
         self.save_states_cache = None;
         self.cached_files_for_game = None;
+        self.database_folder = None;
     }
 
     fn select_game(&mut self, id: GameId) {
         if self.selected_game_id.as_ref() != Some(&id) {
+            self.tell_plugins(savevault_plugin_api::Event::GameSelected {
+                game: Some(id.to_string()),
+            });
             self.selected_game_id = Some(id);
             self.invalidate_game_caches();
             self.kbm_rebind = None;
@@ -2393,6 +2440,8 @@ impl SaveVaultApp {
             self.suggestions.insert(id.clone(), det.clone());
         }
         self.untracked = summary.untracked.clone();
+        self.offered_again = summary.declined.iter().map(|g| g.id.clone()).collect();
+        self.untracked.extend(summary.declined.iter().cloned());
         let mut parts = Vec::new();
         if !summary.added.is_empty() {
             parts.push(format!(
@@ -2417,14 +2466,7 @@ impl SaveVaultApp {
         if !summary.needs_review.is_empty() {
             parts.push(format!("{} need a look", summary.needs_review.len()));
         }
-        if !self.untracked.is_empty() {
-            let n = self.untracked.len();
-            parts.push(format!(
-                "{} {} not protected yet",
-                plural(n, INSTALLED_GAME_NOUN),
-                if n == 1 { "is" } else { "are" }
-            ));
-        }
+        // Installed games that are not protected yet have a box of their own below.
         if !summary.account_folders_added.is_empty() {
             parts.push(format!(
                 "{} added (see Activity)",
@@ -2603,21 +2645,29 @@ impl SaveVaultApp {
         }
         // A RetroArch game with mouse look was started outside SaveVault: bring up
         // the bridge for this session (it exits again with RetroArch).
-        let wants_bridge = self.config.games.iter().any(|g| {
-            g.id == game_id && g.retroarch.as_ref().is_some_and(|m| m.kbm_enabled)
-        });
+        let wants_bridge = self.config.mouse_keyboard_controls.is_on()
+            && self.config.games.iter().any(|g| {
+                g.id == game_id && g.retroarch.as_ref().is_some_and(|m| m.kbm_enabled)
+            });
         if wants_bridge {
+            let helper = self.mouse_look_helper();
             let cfg_path = &self.ctx.paths().config_path;
             let reg_path = crate::retroarch::kbm_profiles_path_for(cfg_path);
             let _ =
                 crate::retroarch::sync_kbm_registry_for_config(cfg_path, &self.config);
             crate::retroarch::ensure_mkb_bridge_running(
                 &reg_path,
-                crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+                crate::retroarch::BridgeLaunch {
+                    helper: helper.as_deref(),
+                    lifetime: crate::retroarch::BridgeLifetime::EndsWithThisProcess,
+                },
             );
         }
         self.maybe_snapshot_before_updated_launch(&game_id);
         self.mark_trial_game_ran(&game_id);
+        self.tell_plugins(savevault_plugin_api::Event::SessionStarted {
+            game: game_id.to_string(),
+        });
         self.running.insert(game_id);
     }
 
@@ -2691,6 +2741,9 @@ impl SaveVaultApp {
 
     fn handle_session_ended(&mut self, game_id: GameId, started_at: SystemTime) {
         self.running.remove(&game_id);
+        self.tell_plugins(savevault_plugin_api::Event::SessionEnded {
+            game: game_id.to_string(),
+        });
         let Some(game) = self.config.games.iter_mut().find(|g| g.id == game_id) else {
             return;
         };
@@ -2915,7 +2968,14 @@ impl SaveVaultApp {
                 ctx.db.as_deref(),
                 cfg.config_roots(),
             );
-            let summary = merge_scan_results_on(&ctx.host, cfg, scanned);
+            let mut summary = merge_scan_results_on(&ctx.host, cfg, scanned);
+            // Declined games come back only when the player clicked Find games and asked for
+            // that in Settings › Stores.
+            let offer_declined = mode == ScanMode::Interactive
+                && cfg.find_declined_games == crate::models::DeclinedGames::Offer;
+            if !offer_declined {
+                summary.declined.clear();
+            }
             let message = if mode == ScanMode::Quiet
                 && summary.added.is_empty()
                 && summary.located.is_empty()
@@ -3876,284 +3936,32 @@ impl SaveVaultApp {
         }
     }
 
-    fn render_top_bar_tabs(
-        ui: &mut egui::Ui,
-        pal: &JizihubPalette,
-        active_tab: &mut AppTab,
-        attention: usize,
-        vp: crate::ui::ViewportClass,
-    ) -> (Vec<egui::Rect>, bool) {
-        let mut tab_rects = Vec::with_capacity(5);
-        let mut left_settings = false;
-        ui.scope(|ui| {
-            if vp == crate::ui::ViewportClass::Compact {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = egui::vec2(7.0, 5.0);
-            } else {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-            }
-            ui.horizontal(|ui| {
-                for tab in [
-                    AppTab::Games,
-                    AppTab::Import,
-                    AppTab::SaveEditor,
-                    AppTab::Logs,
-                    AppTab::Settings,
-                ] {
-                    let selection = PillSelection::from(*active_tab == tab);
-                    let label = top_bar_tab_label(tab, attention, vp);
-                    let resp = SegmentedPill::new(&label, selection).show(ui, pal);
-                    tab_rects.push(resp.rect);
-                    if resp.clicked() {
-                        *active_tab = tab;
-                        if tab != AppTab::Settings {
-                            left_settings = true;
-                        }
-                    }
-                }
-            });
-        });
-        (tab_rects, left_settings)
-    }
-
-    /// Global backup button + optional running job indicator (laid out right-to-left).
-    fn render_top_bar_actions(
-        ui: &mut egui::Ui,
-        pal: &JizihubPalette,
-        spec: TopBarActionSpec<'_>,
-    ) -> (bool, egui::Rect) {
-        let btn_label = match spec.vp {
-            crate::ui::ViewportClass::Compact => "Backup",
-            crate::ui::ViewportClass::Medium => "Back up all",
-            crate::ui::ViewportClass::Wide => "Back up everything",
-        };
-        let btn_resp = ActionButton::secondary(btn_label)
-            .state(spec.backup_state)
-            .show(ui, pal)
-            .on_hover_text(
-                "Snapshot every tracked game now (only what changed is stored)",
-            );
-        let clicked = btn_resp.clicked();
-        let mut combined_rect = btn_resp.rect;
-        if let Some(busy_title) = spec.busy_title {
-            if spec.vp != crate::ui::ViewportClass::Compact {
-                let text = egui::RichText::new(busy_title)
-                    .small()
-                    .color(pal.accent_text);
-                let max_w = ui.available_width().clamp(0.0, 160.0);
-                if max_w >= 48.0 {
-                    let lbl = ui
-                        .add_sized([max_w, 18.0], egui::Label::new(text).truncate())
-                        .on_hover_text(busy_title);
-                    combined_rect = combined_rect.union(lbl.rect);
-                }
-            }
-            combined_rect = combined_rect.union(ui.spinner().rect);
-        }
-        (clicked, combined_rect)
-    }
-
-    fn render_top_bar(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        let vp = crate::ui::ViewportClass::from_width(ui.available_width());
-        let frame = egui::Frame::new()
-            .fill(pal.glass_3)
-            .stroke(egui::Stroke::new(1.0, pal.border_strong))
-            .corner_radius(egui::CornerRadius::same(5))
-            .inner_margin(if vp.is_compact() {
-                egui::Margin::symmetric(8, 4)
-            } else {
-                egui::Margin::symmetric(10, 6)
-            });
-
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let protectable: Vec<GameId> = self
-                .config
-                .games
-                .iter()
-                .filter(|g| g.enabled && !g.is_placeholder())
-                .filter(|g| self.config.store_state(g.provider) == StoreState::On)
-                .map(|g| g.id.clone())
-                .collect();
-            let attention = self
-                .config
-                .games
-                .iter()
-                .filter(|g| {
-                    matches!(
-                        self.health_of(g),
-                        GameHealth::Conflict | GameHealth::NeedsReview
-                    )
-                })
-                .count();
-            let waiting_title = job_rules::waiting_to_close_label(&self.busy_title);
-            let busy_title = match (self.busy, self.close_after_job) {
-                (false, _) => None,
-                (true, false) => Some(self.busy_title.as_str()),
-                (true, true) => Some(waiting_title.as_str()),
-            };
-            let mut active_tab = self.active_tab;
-            let mut backup_clicked = false;
-            let mut left_settings = false;
-            let backup_state = ButtonState::from(!self.busy && !protectable.is_empty());
-
-            egui::Sides::new().shrink_left().height(30.0).show(
-                ui,
-                |ui| {
-                    paint_logo_mark(ui, pal);
-                    if !vp.is_compact() {
-                        page_title(ui, pal, APP_NAME);
-                        ui.separator();
-                    }
-                    let (_, left) = Self::render_top_bar_tabs(
-                        ui,
-                        pal,
-                        &mut active_tab,
-                        attention,
-                        vp,
-                    );
-                    left_settings = left;
-                },
-                |ui| {
-                    let (clicked, _) = Self::render_top_bar_actions(
-                        ui,
-                        pal,
-                        TopBarActionSpec {
-                            vp,
-                            busy_title,
-                            backup_state,
-                        },
-                    );
-                    backup_clicked = clicked;
-                },
-            );
-
-            self.active_tab = active_tab;
-            if left_settings {
-                self.settings_highlight = None;
-                self.scroll_to_settings_highlight = false;
-            }
-            if backup_clicked {
-                self.start_sync(SyncRequest {
-                    ids: protectable,
-                    label: None,
-                    title: "Back up everything".to_string(),
-                    kind: SyncKind::Bulk,
-                });
-            }
-        });
-    }
-
-    fn cloud_status_badge(&self) -> (String, BadgeStyle) {
-        if self.cloud_needs_sign_in {
-            ("Cloud: sign-in needed".to_string(), BadgeStyle::Subtle)
-        } else if !self.config.remote_configured() {
-            ("On this PC only".to_string(), BadgeStyle::Subtle)
-        } else if !self.config.sync_enabled {
-            ("Cloud: paused".to_string(), BadgeStyle::Subtle)
-        } else if self.unpushed > 0 {
-            (
-                format!("Cloud: {} to upload", self.unpushed),
-                BadgeStyle::Accent,
-            )
-        } else {
-            ("Cloud: in sync".to_string(), BadgeStyle::Accent)
-        }
-    }
-
-    fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        let vp = crate::ui::ViewportClass::from_width(ui.available_width());
-        let (cloud_text, cloud_style) = self.cloud_status_badge();
-        let protected = self
-            .config
-            .games
-            .iter()
-            .filter(|g| matches!(self.health_of(g), GameHealth::Protected))
-            .count();
-        let enabled_count = self.config.games.iter().filter(|g| g.enabled).count();
-        let playing_count = self.running.len();
-        let cloud_needs_sign_in = self.cloud_needs_sign_in;
-        let watcher_notice = self.watcher_supervisor.notice(Instant::now());
-        let status_color = match self.status_tone {
-            StatusTone::Error => pal.error_fg,
-            StatusTone::Normal => pal.ok_fg,
-        };
-        let mut open_cloud_settings = false;
-
-        let bar_frame = egui::Frame::new()
-            .fill(pal.glass_3)
-            .stroke(egui::Stroke::new(1.0, pal.border_strong))
-            .corner_radius(egui::CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(8, 3));
-
-        bar_frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_right().height(22.0).show(
-                ui,
-                |ui| {
-                    Badge::new(&cloud_text, cloud_style).show(ui, pal);
-                    if cloud_needs_sign_in
-                        && ActionButton::ghost(if vp.is_compact() {
-                                "Fix"
-                            } else {
-                                "Fix in Settings"
-                            }).compact().show(ui, pal)
-                            .on_hover_text("Your snapshots have a cloud repository, but SaveVault has no working sign-in for it. Snapshots are kept on this PC until that is fixed.")
-                            .clicked()
-                    {
-                        open_cloud_settings = true;
-                    }
-                    Badge::subtle(&format!("{protected} of {enabled_count} protected"))
-                        .show(ui, pal);
-                    if playing_count > 0 {
-                        Badge::accent(&format!("{playing_count} playing")).show(ui, pal);
-                    }
-                    if let Some(notice) = &watcher_notice {
-                        ui.scope(|ui| {
-                            Badge::accent("Auto-backup paused").show(ui, pal);
-                        })
-                        .response
-                        .on_hover_text(notice);
-                    }
-                },
-                |ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&self.status_message)
-                                        .small()
-                                        .color(status_color),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&self.status_message);
-                        },
-                    );
-                },
-            );
-        });
-
-        if open_cloud_settings {
-            self.active_tab = AppTab::Settings;
-            self.settings_section = SettingsSection::Cloud;
-            self.settings_highlight = Some(SettingsHighlight::CloudSignIn);
-            self.scroll_to_settings_highlight = true;
-        }
-    }
-
     fn render_warnings_banner(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         self.render_shared_folders_warning(ui, pal);
         self.render_large_file_warnings(ui, pal);
+    }
+
+    /// The other games that track one of `game`'s save folders as a whole, by name.
+    pub(super) fn shares_folder_with(&self, game: &GameId) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .shared_folders
+            .iter()
+            .filter(|shared| shared.involves(game))
+            .flat_map(|shared| shared.game_ids.iter())
+            .filter(|id| *id != game)
+            .filter_map(|id| self.config.games.iter().find(|g| g.id == *id))
+            .map(|g| g.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     fn render_shared_folders_warning(&self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         if self.shared_folders.is_empty() {
             return;
         }
-        warning_banner_frame(pal).show(ui, |ui| {
+        warning_banner_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.colored_label(
                 pal.warn_fg,
@@ -4176,21 +3984,21 @@ impl SaveVaultApp {
                 );
             }
         });
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
     }
 
     fn render_large_file_warnings(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         if self.warnings.is_empty() {
             return;
         }
-        warning_banner_frame(pal).show(ui, |ui| {
+        warning_banner_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut dismiss_warnings = false;
             let mut open_settings = false;
             let warn_count = self.warnings.len();
             SplitHeader::new("warnings_banner_header")
-                .row_height(28.0)
-                .stack_below(420.0)
+                .row_height(RowHeight::Control)
+                .stack_below(FoldBelow::Wide)
                 .wheel(ScrollWheelBehavior::Horizontal)
                 .show(
                     ui,
@@ -4228,7 +4036,7 @@ impl SaveVaultApp {
                 );
             }
         });
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
     }
 
     fn render_remove_game_prompt(&mut self, ctx: &egui::Context, pal: &JizihubPalette) {
@@ -4259,11 +4067,10 @@ impl SaveVaultApp {
                 ui.label("Your save files on disk are never deleted by this.");
                 ui.label(
                     egui::RichText::new(format!("Snapshots folder: {}", subpath.display()))
-                        .monospace()
-                        .small()
+                        .small_mono()
                         .color(pal.text_3),
                 );
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 ui.small(
                     egui::RichText::new(
                         "Deleting all backups permanently erases this game's full git history (all profiles), safety backup zips, and trial logs locally and in the cloud.",
@@ -4273,7 +4080,7 @@ impl SaveVaultApp {
                 if in_trial {
                     ui.colored_label(pal.warn_fg, "End the active temporary trial first before deleting backups.");
                 }
-                ui.add_space(10.0);
+                ui.gap(Gap::Group);
                 ui.horizontal_wrapped(|ui| {
                     if ActionButton::secondary("Stop tracking, keep backups")
                         .state(ButtonState::from(!self.busy))
@@ -4356,7 +4163,7 @@ impl SaveVaultApp {
                         Badge::subtle(m).show(ui, pal);
                     }
                 });
-                ui.add_space(6.0);
+                ui.gap(Gap::Item);
                 if dialog.is_only {
                     ui.colored_label(
                         pal.warn_fg,
@@ -4381,7 +4188,7 @@ impl SaveVaultApp {
                 if in_trial {
                     ui.colored_label(pal.warn_fg, "End the active temporary trial first.");
                 }
-                ui.add_space(10.0);
+                ui.gap(Gap::Group);
                 ui.horizontal(|ui| {
                     if ActionButton::danger("Delete permanently")
                         .state(ButtonState::from(!self.busy && !in_trial))
@@ -4448,11 +4255,10 @@ impl SaveVaultApp {
                         plural(safety_count, SAFETY_BACKUP_ZIP_NOUN),
                         plural(trial_count, TRIAL_LOG_NOUN),
                     ))
-                    .monospace()
-                    .small()
+                    .small_mono()
                     .color(pal.text_3),
                 );
-                ui.add_space(6.0);
+                ui.gap(Gap::Item);
                 ui.label(
                     egui::RichText::new(
                         "This permanently erases every snapshot and the full git history across all profiles, all safety backup zips, and all trial logs, on this PC and in the cloud if enabled. It cannot be undone.",
@@ -4468,7 +4274,7 @@ impl SaveVaultApp {
                 if in_trial {
                     ui.colored_label(pal.warn_fg, "End the active temporary trial before deleting backups.");
                 }
-                ui.add_space(10.0);
+                ui.gap(Gap::Group);
                 ui.horizontal_wrapped(|ui| {
                     if ActionButton::secondary("Delete all backups, keep tracking")
                         .state(ButtonState::from(!self.busy && !in_trial))
@@ -4522,14 +4328,14 @@ impl SaveVaultApp {
                         .monospace()
                         .color(pal.text_2),
                 );
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 ui.small(
                     egui::RichText::new(
                         "The files that are replaced are zipped into Safety backups first, so this can be undone. A game that is running is skipped and listed afterwards.",
                     )
                     .color(pal.text_3),
                 );
-                ui.add_space(8.0);
+                ui.gap(Gap::Item);
                 ui.horizontal(|ui| {
                     if ActionButton::primary("Restore everything")
                         .state(ButtonState::from(!self.busy))
@@ -4562,11 +4368,11 @@ impl SaveVaultApp {
         let (mut agree, mut decline) = (false, false);
         let window = Dialog::new("This GitHub repository is public").show(ctx, pal, |ui| {
 ui.colored_label(pal.warn_fg, warning);
-                ui.add_space(6.0);
+                ui.gap(Gap::Item);
                 ui.label(
                     "The safest choice is to make the repository private on GitHub. Use it as it is only if you want everyone to see your saves.",
                 );
-                ui.add_space(8.0);
+                ui.gap(Gap::Item);
                 ui.horizontal(|ui| {
                     if ActionButton::primary("Keep it private (do not upload)")
                         .show(ui, pal)
@@ -4644,9 +4450,9 @@ ui.colored_label(pal.warn_fg, warning);
                         Badge::subtle(&format!("from {m}")).show(ui, pal);
                     }
                 });
-                ui.add_space(6.0);
+                ui.gap(Gap::Item);
                 render_restore_preview_body(ui, pal, dialog);
-                ui.add_space(6.0);
+                ui.gap(Gap::Item);
                 ui.small(
                     egui::RichText::new(
                         "Your current files are zipped into Safety backups first, so this can be undone.",
@@ -4659,7 +4465,7 @@ ui.colored_label(pal.warn_fg, warning);
                         "The game is running. Close it before restoring.",
                     );
                 }
-                ui.add_space(8.0);
+                ui.gap(Gap::Item);
                 ui.horizontal(|ui| {
                     if ActionButton::primary("Restore")
                         .state(ButtonState::from(
@@ -4722,6 +4528,12 @@ impl SaveVaultApp {
 }
 
 impl eframe::App for SaveVaultApp {
+    /// The last line of every session that ends normally: a session without it in
+    /// `savevault.log` ended in a crash.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.push_log(LogLevel::Info, "shutdown", "SaveVault closed normally.");
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let pal = theme::palette(self.applied_theme.unwrap_or(ThemeMode::Light));
         egui::Rgba::from(pal.bg_canvas).to_array()
@@ -4739,6 +4551,7 @@ impl eframe::App for SaveVaultApp {
         self.poll_cloud_storage(ctx);
         self.poll_watcher();
         self.poll_ssh_preview(ctx);
+        self.poll_plugins();
         self.poll_storage_stats(ctx);
         self.poll_timeline();
         self.poll_live_states();
@@ -4774,36 +4587,31 @@ impl eframe::App for SaveVaultApp {
         }
 
         let pal = theme::palette(shown_theme);
-        let density = UiDensity::from_width(ui.available_width());
+        let density = UiDensity::of(&ctx);
+        if self.applied_viewport != Some(density.viewport) {
+            ctx.all_styles_mut(|style| density.apply_to(&mut style.spacing));
+            self.applied_viewport = Some(density.viewport);
+            let size = ctx.content_rect().size();
+            self.push_log(
+                LogLevel::Info,
+                "window",
+                format!(
+                    "Window is {:.0} x {:.0} points ({:?} layout).",
+                    size.x, size.y, density.viewport
+                ),
+            );
+        }
         crate::ui::paint_ambient_backdrop_in(ui.painter(), ui.max_rect(), &pal);
 
-        egui::Panel::top("savevault_top_bar")
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                left: density.shell_margin,
-                right: density.shell_margin,
-                top: density.shell_margin,
-                bottom: 3,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                self.render_top_bar(ui, &pal);
-            });
-
-        egui::Panel::bottom("savevault_bottom_status_bar")
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                left: density.shell_margin,
-                right: density.shell_margin,
-                top: 3,
-                bottom: density.shell_margin,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                self.render_bottom_status_bar(ui, &pal);
-            });
+        self.sidebar_width = sidebar::SidebarWidth::for_window(
+            ctx.content_rect().width(),
+            self.config.layout.sidebar,
+        );
+        self.show_sidebar_panel(ui, &pal);
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(density.shell_margin, 3))
+                .inner_margin(density.page)
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     match self.active_tab {
@@ -4812,6 +4620,7 @@ impl eframe::App for SaveVaultApp {
                         AppTab::Import => self.render_import_tab(ui, &pal),
                         AppTab::Logs => self.render_logs_tab(ui, &pal),
                         AppTab::Settings => self.render_settings_tab(ui, &pal),
+                        AppTab::Plugin(slot) => self.render_plugin_tab(ui, &pal, slot),
                     }
                 });
         });
@@ -4826,6 +4635,7 @@ impl eframe::App for SaveVaultApp {
         self.render_close_dialog(&ctx, &pal);
         self.render_categories_modal(&ctx, &pal);
         self.render_unsaved_editor_dialog(&ctx, &pal);
+        self.render_uninstall_dialog(&ctx, &pal);
         if !ctx.input(|i| i.pointer.any_down()) {
             self.ui_scale_dragging = false;
             if let Some(dirty_id) = self.kbm_dirty_game_id.take() {
@@ -4842,12 +4652,6 @@ impl eframe::App for SaveVaultApp {
         }
         self.service_capture(&ctx);
     }
-}
-
-struct TopBarActionSpec<'a> {
-    vp: crate::ui::ViewportClass,
-    busy_title: Option<&'a str>,
-    backup_state: ButtonState,
 }
 
 fn format_sync_summary_message(title: &str, outcome: &SyncOutcome) -> String {
@@ -4888,12 +4692,8 @@ fn format_sync_summary_message(title: &str, outcome: &SyncOutcome) -> String {
     format!("{title}: {}.{cloud}", parts.join(", "))
 }
 
-fn warning_banner_frame(pal: &JizihubPalette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(pal.accent_soft)
-        .stroke(egui::Stroke::new(1.0, pal.warn_fg))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(12))
+fn warning_banner_frame(pal: &JizihubPalette, density: UiDensity) -> egui::Frame {
+    crate::ui::notice_frame(pal, density, pal.warn_fg)
 }
 
 fn render_restore_preview_body(
@@ -4924,7 +4724,7 @@ fn render_restore_preview_body(
             p.will_remove.len()
         ));
         egui::ScrollArea::vertical()
-            .max_height(140.0)
+            .max_height(ScrollCap::Short.points())
             .show(ui, |ui| {
                 for (sign, list, color) in [
                     ("~", &p.will_replace, pal.text_2),
@@ -4934,8 +4734,7 @@ fn render_restore_preview_body(
                     for f in list.iter().take(40) {
                         ui.label(
                             egui::RichText::new(format!("{sign} {f}"))
-                                .monospace()
-                                .small()
+                                .small_mono()
                                 .color(color),
                         );
                     }
@@ -4943,54 +4742,42 @@ fn render_restore_preview_body(
             });
     }
     if !dialog.mod_diff.is_empty() {
-        ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(pal.accent_soft)
-            .stroke(egui::Stroke::new(1.0, pal.warn_fg))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.colored_label(
-                    pal.warn_fg,
-                    "This snapshot was made with a different mod setup",
-                );
-                ui.small(dialog.mod_diff.summary());
-                egui::ScrollArea::vertical()
-                    .id_salt("mod_diff")
-                    .max_height(90.0)
-                    .show(ui, |ui| {
-                        for m in dialog.mod_diff.missing_now.iter().take(30) {
-                            ui.label(
-                                egui::RichText::new(format!("missing now: {m}"))
-                                    .small()
-                                    .monospace(),
-                            );
-                        }
-                        for m in dialog.mod_diff.added_since.iter().take(30) {
-                            ui.label(
-                                egui::RichText::new(format!("added since: {m}"))
-                                    .small()
-                                    .monospace()
-                                    .color(pal.text_3),
-                            );
-                        }
-                    });
-            });
+        ui.gap(Gap::Tight);
+        warning_banner_frame(pal, ui.density()).show(ui, |ui| {
+            ui.colored_label(
+                pal.warn_fg,
+                "This snapshot was made with a different mod setup",
+            );
+            ui.small(dialog.mod_diff.summary());
+            egui::ScrollArea::vertical()
+                .id_salt("mod_diff")
+                .max_height(ScrollCap::Short.points())
+                .show(ui, |ui| {
+                    for m in dialog.mod_diff.missing_now.iter().take(30) {
+                        ui.label(
+                            egui::RichText::new(format!("missing now: {m}"))
+                                .small_mono(),
+                        );
+                    }
+                    for m in dialog.mod_diff.added_since.iter().take(30) {
+                        ui.label(
+                            egui::RichText::new(format!("added since: {m}"))
+                                .small_mono()
+                                .color(pal.text_3),
+                        );
+                    }
+                });
+        });
     }
     if let Some(mismatch) = &dialog.version_mismatch {
-        ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(pal.accent_soft)
-            .stroke(egui::Stroke::new(1.0, pal.warn_fg))
-            .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.colored_label(
-                    pal.warn_fg,
-                    "This snapshot was made on a different game version",
-                );
-                ui.small(mismatch.summary());
-            });
+        ui.gap(Gap::Tight);
+        warning_banner_frame(pal, ui.density()).show(ui, |ui| {
+            ui.colored_label(
+                pal.warn_fg,
+                "This snapshot was made on a different game version",
+            );
+            ui.small(mismatch.summary());
+        });
     }
 }
 
@@ -5001,36 +4788,6 @@ pub enum StartWindow {
     Normal,
     /// Used for autostart at login.
     Minimized,
-}
-
-fn top_bar_tab_label(
-    tab: AppTab,
-    attention: usize,
-    vp: crate::ui::ViewportClass,
-) -> String {
-    match tab {
-        AppTab::Games => {
-            if attention > 0 {
-                format!("Games ({attention})")
-            } else {
-                "Games".to_string()
-            }
-        }
-        AppTab::Import => match vp {
-            crate::ui::ViewportClass::Compact => "Import".to_string(),
-            crate::ui::ViewportClass::Medium | crate::ui::ViewportClass::Wide => {
-                "Import & restore".to_string()
-            }
-        },
-        AppTab::SaveEditor => match vp {
-            crate::ui::ViewportClass::Compact => "Editor".to_string(),
-            crate::ui::ViewportClass::Medium | crate::ui::ViewportClass::Wide => {
-                "Save editor".to_string()
-            }
-        },
-        AppTab::Logs => "Activity".to_string(),
-        AppTab::Settings => "Settings".to_string(),
-    }
 }
 
 fn parse_theme_override(raw: &str) -> Option<ThemeMode> {
@@ -5054,6 +4811,8 @@ pub fn run(
     launch: GuiLaunchOptions,
 ) -> std::result::Result<(), GuiError> {
     let initial_size = launch.initial_window_size.unwrap_or([1220.0, 820.0]);
+    let log_path = ctx.paths().data_dir.join("savevault.log");
+    log_panics_to(log_path.clone());
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
@@ -5071,9 +4830,40 @@ pub fn run(
             Ok(Box::new(SaveVaultApp::new(cc, ctx, start_window, launch)))
         }),
     )
-    .map_err(|e| GuiError::Launch(e.to_string()))?;
+    .map_err(|e| {
+        write_crash_line(&log_path, &format!("The window stopped with an error: {e}"));
+        GuiError::Launch(e.to_string())
+    })?;
     Ok(())
 }
+
+/// Writes every panic, with where it happened and a backtrace, to the log the window keeps, as
+/// well as to the terminal (the earlier hook). Panics in background jobs are caught and shown
+/// to the player too; this line is what tells a crash of the window apart.
+fn log_panics_to(log_path: PathBuf) {
+    let earlier = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        write_crash_line(
+            &log_path,
+            &format!("Panic in thread '{name}': {info}\nBacktrace:\n{backtrace}"),
+        );
+        earlier(info);
+    }));
+}
+
+fn write_crash_line(log_path: &Path, message: &str) {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
+    crate::log::write_gui_log_line(
+        log_path,
+        &format!("[{now}] [ERROR] [crash] {message}"),
+    );
+}
+
+#[cfg(test)]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5105,108 +4895,6 @@ mod tests {
                 validate_external_url(unsafe_url).is_err(),
                 "expected URL to be rejected: {unsafe_url:?}"
             );
-        }
-    }
-
-    #[test]
-    fn top_bar_never_clips_tab_labels_at_minimum_window_width_560() {
-        use super::{AppTab, SaveVaultApp, TopBarActionSpec};
-        use crate::models::ThemeMode;
-        use crate::ui::ButtonState;
-        use eframe::egui;
-
-        let pal = crate::ui::palette(ThemeMode::Dark);
-        for width in [560.0_f32, 600.0, 720.0, 1220.0] {
-            let ctx = egui::Context::default();
-            let mut tab_rects = Vec::new();
-            let mut action_rect = egui::Rect::NOTHING;
-            let mut outer_rect = egui::Rect::NOTHING;
-            for _ in 0..2 {
-                let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 120.0),
-                    )),
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(raw, |ui| {
-                    egui::Panel::top("test_top")
-                        .frame(
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin::symmetric(10, 8)),
-                        )
-                        .show_separator_line(false)
-                        .show(ui, |ui| {
-                            let vp = crate::ui::ViewportClass::from_width(
-                                ui.available_width(),
-                            );
-                            let resp = egui::Frame::new()
-                                .fill(pal.glass_3)
-                                .inner_margin(if vp.is_compact() {
-                                    egui::Margin::symmetric(8, 6)
-                                } else {
-                                    egui::Margin::symmetric(12, 8)
-                                })
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let mut active = AppTab::Games;
-                                    egui::Sides::new().shrink_left().height(30.0).show(
-                                        ui,
-                                        |ui| {
-                                            crate::logo::paint_logo_mark(ui, &pal);
-                                            if !vp.is_compact() {
-                                                ui.label("SaveVault");
-                                                ui.separator();
-                                            }
-                                            tab_rects =
-                                                SaveVaultApp::render_top_bar_tabs(
-                                                    ui,
-                                                    &pal,
-                                                    &mut active,
-                                                    2,
-                                                    vp,
-                                                )
-                                                .0;
-                                        },
-                                        |ui| {
-                                            let (_, rect) =
-                                                SaveVaultApp::render_top_bar_actions(
-                                                    ui,
-                                                    &pal,
-                                                    TopBarActionSpec {
-                                                        vp,
-                                                        busy_title: None,
-                                                        backup_state:
-                                                            ButtonState::Enabled,
-                                                    },
-                                                );
-                                            action_rect = rect;
-                                        },
-                                    );
-                                });
-                            outer_rect = resp.response.rect;
-                        });
-                });
-                out.textures_delta.clear();
-            }
-            assert_eq!(tab_rects.len(), 5);
-            assert!(
-                outer_rect.width() <= width + 1.0,
-                "width={width}: top bar overflowed ({})",
-                outer_rect.width()
-            );
-            for (idx, r) in tab_rects.iter().enumerate() {
-                assert!(
-                    r.right() <= outer_rect.right() + 1.0,
-                    "width={width}: tab {idx} clipped past right edge ({r:?} vs {outer_rect:?})"
-                );
-            }
-            if let Some(last) = tab_rects.last() {
-                assert!(
-                    last.right() <= action_rect.left() + 2.0,
-                    "width={width}: last tab {last:?} overlapped right action {action_rect:?}"
-                );
-            }
         }
     }
 }

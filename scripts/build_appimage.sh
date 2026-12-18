@@ -18,8 +18,9 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Builds the release binaries (target/release/save_game_manager and
-target/release/retroarch-mkb-bridge) and packages them into an executable Linux AppImage.
+Builds the release binary (target/release/save_game_manager) and packages it into an
+executable Linux AppImage. Plugins, such as the mouse-look helper retroarch-mkb-bridge, are not
+in it: they are released on their own (scripts/build_plugin.sh, docs/PLUGINS.md).
 
 Options:
   --skip-cargo-build     Reuse existing target/release/save_game_manager binary
@@ -89,7 +90,8 @@ RELEASE_BIN="${PROJECT_DIR}/target/release/save_game_manager"
 if [[ "${SKIP_CARGO_BUILD}" -eq 0 ]]; then
     echo "==> Building release binary via cargo build --release..."
     RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--disable-new-dtags,-rpath,${BUNDLE_RPATH}" \
-        cargo build --release --locked --manifest-path "${PROJECT_DIR}/Cargo.toml"
+        cargo build --release --locked --manifest-path "${PROJECT_DIR}/Cargo.toml" \
+        --bin save_game_manager
 fi
 
 if [[ ! -x "${RELEASE_BIN}" ]]; then
@@ -114,12 +116,6 @@ mkdir -p \
 
 echo "==> Staging SaveVault.AppDir from ${RELEASE_BIN}..."
 install -m 755 "${RELEASE_BIN}" "${APPDIR}/usr/bin/save_game_manager"
-BRIDGE_BIN="${PROJECT_DIR}/target/release/retroarch-mkb-bridge"
-if [[ ! -x "${BRIDGE_BIN}" ]]; then
-    echo "Error: release bridge binary not found or not executable at ${BRIDGE_BIN}. Re-run without --skip-cargo-build." >&2
-    exit 1
-fi
-install -m 755 "${BRIDGE_BIN}" "${APPDIR}/usr/bin/retroarch-mkb-bridge"
 # Licences, including those of the bundled git and libraries (THIRD_PARTY_NOTICES.md).
 install -D -m 644 -t "${APPDIR}/usr/share/doc/savevault" \
     "${PROJECT_DIR}/LICENSE" "${PROJECT_DIR}/THIRD_PARTY_NOTICES.md"
@@ -294,7 +290,6 @@ cat > "${APPDIR}/usr/share/metainfo/io.github.jimvekemans.SaveVault.appdata.xml"
   </releases>
   <provides>
     <binary>save_game_manager</binary>
-    <binary>retroarch-mkb-bridge</binary>
   </provides>
 </component>
 EOF

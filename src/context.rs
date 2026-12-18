@@ -9,6 +9,7 @@ use crate::config::{
 };
 use crate::files::{FileAccess, write_file_atomically};
 use crate::models::AppConfig;
+use crate::plugins::Plugins;
 use anyhow::Result;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -401,6 +402,7 @@ pub struct AppContext {
     config_store: Arc<dyn ConfigStore>,
     host_dirs: HostDirs,
     storage_providers: StorageProviders,
+    plugins: Plugins,
 }
 
 impl AppContext {
@@ -410,8 +412,10 @@ impl AppContext {
 
     /// Standard live composition root resolving paths from process environment.
     pub fn live() -> Self {
+        let resolved = ResolvedAppPaths::resolve_from_env();
         Self {
-            resolved: ResolvedAppPaths::resolve_from_env(),
+            plugins: Plugins::live(&resolved.paths.data_dir),
+            resolved,
             config_store: Arc::new(LiveConfigStore),
             host_dirs: HostDirs::from_environment(),
             storage_providers: StorageProviders::live(),
@@ -425,6 +429,11 @@ impl AppContext {
 
     pub fn host_dirs(&self) -> &HostDirs {
         &self.host_dirs
+    }
+
+    /// The optional helper programs (see [`crate::plugins`]).
+    pub fn plugins(&self) -> &Plugins {
+        &self.plugins
     }
 
     pub fn resolved_paths(&self) -> &ResolvedAppPaths {
@@ -454,6 +463,7 @@ pub struct AppContextBuilder {
     config_store: Option<Arc<dyn ConfigStore>>,
     host_dirs: Option<HostDirs>,
     storage_providers: Option<StorageProviders>,
+    plugins: Option<Plugins>,
 }
 
 impl AppContextBuilder {
@@ -479,10 +489,20 @@ impl AppContextBuilder {
         self
     }
 
+    /// The optional helper programs; this program's own (kept in the data folder, checked
+    /// against the lock it was built with) when this is left out.
+    pub fn plugins(mut self, plugins: Plugins) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
+
     pub fn build(self) -> std::result::Result<AppContext, ContextError> {
         let resolved = self.resolved.ok_or(ContextError::MissingPaths)?;
         let config_store = self.config_store.ok_or(ContextError::MissingConfigStore)?;
         Ok(AppContext {
+            plugins: self
+                .plugins
+                .unwrap_or_else(|| Plugins::live(&resolved.paths.data_dir)),
             resolved,
             config_store,
             host_dirs: self.host_dirs.unwrap_or_else(HostDirs::from_environment),

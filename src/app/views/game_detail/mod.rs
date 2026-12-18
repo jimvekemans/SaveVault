@@ -8,6 +8,7 @@ mod profiles;
 mod timeline;
 
 use crate::app::draft_text::Typed;
+use crate::app::sidebar::SidebarWidth;
 use crate::app::trial_ui::TrialBannerView;
 use crate::app::{
     BridgeAction, ConflictChoice, DeleteSnapshotDialog, DetailTab, NewProfileDraft,
@@ -20,11 +21,14 @@ use crate::models::{
     Provider,
 };
 use crate::sync_engine::GameHealth;
+use crate::ui::heading_font;
 use crate::ui::{
     ActionButton, Badge, ButtonIcons, ButtonState, FavoriteState, JizihubPalette,
     PillSelection, SegmentedPill, StarButton, VectorIcon, VerticalScroll,
     ViewportClass,
 };
+use crate::ui::{CONTROL_HEIGHT, IconSize, TextSize};
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -128,10 +132,15 @@ pub(crate) fn health_color(health: &GameHealth, pal: &JizihubPalette) -> egui::C
     }
 }
 
+/// Width of the slot a [`status_dot`] takes in a row.
+pub(crate) const STATUS_DOT_WIDTH: f32 = 10.0;
+
 /// Small filled circle in the health colour (the bundled fonts have no bullet glyph).
 pub(crate) fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(STATUS_DOT_WIDTH, IconSize::Button.points()),
+        egui::Sense::hover(),
+    );
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
@@ -157,19 +166,14 @@ impl SaveVaultApp {
         };
         let health = self.health_of(&game);
         let mut actions: Vec<GameAction> = Vec::new();
-        let compact = ViewportClass::from_width(ui.available_width()).is_compact();
-
         self.render_game_detail_header(ui, pal, &game, &health, &mut actions);
-        let has_retroarch =
-            game.provider == Provider::RetroArch || game.retroarch.is_some();
-        if !has_retroarch && self.detail_tab == DetailTab::Controls {
+        if !self.shows_controls_tab(&game) && self.detail_tab == DetailTab::Controls {
             self.detail_tab = DetailTab::Overview;
         }
 
-        ui.add_space(4.0);
-        self.render_game_detail_subtabs(ui, pal, &game, compact);
-
-        ui.separator();
+        ui.gap(Gap::Item);
+        self.render_game_detail_subtabs(ui, pal, &game);
+        ui.gap(Gap::Group);
         if let Some(trial) = game.trial.clone() {
             self.render_trial_banner(
                 ui,
@@ -227,77 +231,86 @@ impl SaveVaultApp {
             .count();
         let mut toggle_favorite = false;
         let mut launch_retroarch = false;
-        egui::Sides::new().shrink_left().height(30.0).show(
-            ui,
-            |ui| {
-                if !self.games_panel.is_open {
-                    let toggle_label = if attention_count > 0 {
-                        format!("Games ({games_count}, {attention_count}!)")
-                    } else {
-                        format!("Games ({games_count})")
-                    };
-                    if ActionButton::secondary(&toggle_label)
-                        .id_salt("detail_show_games_list")
-                        .icons(ButtonIcons::Leading(VectorIcon::ChevronRight))
+        egui::Sides::new()
+            .shrink_left()
+            .height(CONTROL_HEIGHT)
+            .show(
+                ui,
+                |ui| {
+                    let list_in_sidebar = self.sidebar_width == SidebarWidth::Full;
+                    if !self.games_panel.is_open && !list_in_sidebar {
+                        let toggle_label = if attention_count > 0 {
+                            format!("Games ({games_count}, {attention_count}!)")
+                        } else {
+                            format!("Games ({games_count})")
+                        };
+                        if ActionButton::secondary(&toggle_label)
+                            .id_salt("detail_show_games_list")
+                            .icons(ButtonIcons::Leading(VectorIcon::ChevronRight))
+                            .show(ui, pal)
+                            .on_hover_text("Show games list")
+                            .clicked()
+                        {
+                            self.games_panel.is_open = true;
+                        }
+                    }
+                    if StarButton::new(FavoriteState::from(game.favorite))
+                        .size(IconSize::Nav.points())
                         .show(ui, pal)
-                        .on_hover_text("Show games list")
                         .clicked()
                     {
-                        self.games_panel.is_open = true;
+                        toggle_favorite = true;
                     }
-                }
-                if StarButton::new(FavoriteState::from(game.favorite))
-                    .size(18.0)
-                    .show(ui, pal)
-                    .clicked()
-                {
-                    toggle_favorite = true;
-                }
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&game.name)
-                            .size(16.0)
-                            .strong()
-                            .color(pal.text_1),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&game.name)
+                                .font(heading_font(ui.ctx(), TextSize::Title))
+                                .color(pal.text_1),
+                        )
+                        .truncate(),
                     )
-                    .truncate(),
-                )
-                .on_hover_text(&game.name);
-                Badge::subtle(game.provider.display_name()).show(ui, pal);
-                status_dot(ui, health_color(health, pal));
-                ui.label(
-                    egui::RichText::new(health.label())
-                        .small()
-                        .color(health_color(health, pal)),
-                );
-                if !game.profiles.is_empty() && !compact {
-                    Badge::accent(&format!(
-                        "Profile: {}",
-                        game.profile_name(&game.active_profile)
-                    ))
-                    .show(ui, pal);
-                }
-            },
-            |ui| {
-                if let Some(meta) = &game.retroarch {
-                    let launch_text = if compact {
-                        "Launch"
-                    } else {
-                        "Launch in RetroArch"
-                    };
-                    if ActionButton::primary(launch_text)
-                        .state(ButtonState::from(!self.busy))
-                        .show(ui, pal)
-                        .clicked()
-                    {
-                        launch_retroarch = true;
+                    .on_hover_text(&game.name);
+                },
+                |ui| {
+                    if game.retroarch.is_some() {
+                        let launch_text = if compact {
+                            "Launch"
+                        } else {
+                            "Launch in RetroArch"
+                        };
+                        if ActionButton::primary(launch_text)
+                            .state(ButtonState::from(!self.busy))
+                            .show(ui, pal)
+                            .clicked()
+                        {
+                            launch_retroarch = true;
+                        }
                     }
-                    if meta.kbm_enabled && !compact {
-                        Badge::accent("KBM on").show(ui, pal);
-                    }
-                }
-            },
-        );
+                },
+            );
+        // Store, state and profile on their own line, so the title row never has to hold more
+        // than the name can give up.
+        ui.horizontal_wrapped(|ui| {
+            Badge::subtle(game.provider.display_name()).show(ui, pal);
+            status_dot(ui, health_color(health, pal));
+            ui.label(
+                egui::RichText::new(health.label())
+                    .small()
+                    .color(health_color(health, pal)),
+            );
+            if !game.profiles.is_empty() {
+                Badge::accent(&format!(
+                    "Profile: {}",
+                    game.profile_name(&game.active_profile)
+                ))
+                .show(ui, pal);
+            }
+            if game.retroarch.as_ref().is_some_and(|meta| meta.kbm_enabled)
+                && self.config.mouse_keyboard_controls.is_on()
+            {
+                Badge::accent("KBM on").show(ui, pal);
+            }
+        });
         if toggle_favorite {
             actions.push(GameAction::ToggleFavorite);
         }
@@ -306,23 +319,22 @@ impl SaveVaultApp {
         }
     }
 
+    /// The Controls tab belongs to the optional mouse & keyboard controls; with them off a
+    /// RetroArch game sets up its launch from the Overview tab instead.
+    pub(super) fn shows_controls_tab(&self, game: &GameEntry) -> bool {
+        self.config.mouse_keyboard_controls.is_on()
+            && (game.provider == Provider::RetroArch || game.retroarch.is_some())
+    }
+
     fn render_game_detail_subtabs(
         &mut self,
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
         game: &GameEntry,
-        compact: bool,
     ) {
-        let has_retroarch =
-            game.provider == Provider::RetroArch || game.retroarch.is_some();
+        let has_retroarch = self.shows_controls_tab(game);
         ui.scope(|ui| {
-            if compact {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
-            } else {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
-            }
+            ui.spacing_mut().item_spacing.x = ui.density().gap_tight;
             ui.horizontal_wrapped(|ui| {
                 let mut tabs = vec![(DetailTab::Overview, "Overview".to_string())];
                 if has_retroarch {
@@ -342,7 +354,14 @@ impl SaveVaultApp {
                         DetailTab::Profiles,
                         format!("Profiles ({})", game.profiles.len() + 1),
                     ),
-                    (DetailTab::Folders, "Folders".to_string()),
+                    (
+                        DetailTab::Folders,
+                        if self.shares_folder_with(&game.id).is_empty() {
+                            "Folders".to_string()
+                        } else {
+                            "Folders !".to_string()
+                        },
+                    ),
                     (DetailTab::Advanced, "More".to_string()),
                 ]);
                 for (tab, label) in tabs {
@@ -620,7 +639,7 @@ impl SaveVaultApp {
         }
     }
 
-    fn dismiss_location_suggestion(&mut self, id: &GameId) {
+    pub(in crate::app) fn dismiss_location_suggestion(&mut self, id: &GameId) {
         self.suggestions.remove(id);
         self.with_game_mut(id, |g| {
             g.detection = Some(DetectionInfo {

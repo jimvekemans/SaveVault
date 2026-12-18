@@ -5,8 +5,8 @@
 
 use super::{
     CliError, CliResult, Exit, GlobalFlags, Output, accounts, git_check, history,
-    import, print_udev_rule, print_version, run_doctor, run_explain_config, scan,
-    status, storage, sync, trial, version,
+    import, plugins, print_udev_rule, print_version, run_doctor, run_explain_config,
+    scan, status, storage, sync, trial, version,
 };
 use crate::context::AppContext;
 
@@ -266,6 +266,7 @@ pub(super) fn find_command(word: &str) -> Option<&'static CommandSpec> {
 }
 
 const GAME: &str = "<GAME>";
+const PLUGIN: &str = "<PLUGIN>";
 const FORCE: FlagSpec = FlagSpec::switch("--force");
 const LAST_ON: FlagSpec = FlagSpec::with_value("--last-on");
 const PROFILE: FlagSpec = FlagSpec::with_value("--profile");
@@ -420,7 +421,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "--launch",
         aliases: &[],
-        usage: "Usage: save_game_manager --launch <GAME>\n\nLaunch a RetroArch game directly with its configured KBM bridge profile.",
+        usage: "Usage: save_game_manager --launch <GAME>\n\nLaunch a RetroArch game directly. With mouse & keyboard controls on (Settings > RetroArch),\nits KBM profile is written and the mouse-look bridge started; with them off, RetroArch's\nfiles are left as they are.",
         flags: &[],
         positionals: Positionals::required(&[GAME]),
         trailing: Trailing::Nothing,
@@ -468,6 +469,58 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         json: JsonOutput::No,
         on_error: FailurePolicy::NotApplicable,
         run: |_| Ok(print_udev_rule()),
+    },
+    CommandSpec {
+        name: "--plugins",
+        aliases: &[],
+        usage: "Usage: save_game_manager --plugins\n\nFetch the signed plugin list and show every plugin: installed or not, updates, and what each may do.",
+        flags: &[],
+        positionals: Positionals::none(),
+        trailing: Trailing::Nothing,
+        lock: Lock::No,
+        preview: Preview::Refused,
+        json: JsonOutput::No,
+        on_error: FailurePolicy::NotApplicable,
+        run: |inv| plugins::run_list(inv.ctx),
+    },
+    CommandSpec {
+        name: "--install-plugin",
+        aliases: &[],
+        usage: "Usage: save_game_manager --install-plugin <PLUGIN>\n\nInstall the newest release of a plugin (such as mouse-look) that runs here. Its files are kept only if they match the signed plugin list.",
+        flags: &[],
+        positionals: Positionals::required(&[PLUGIN]),
+        trailing: Trailing::Nothing,
+        lock: Lock::No,
+        preview: Preview::Refused,
+        json: JsonOutput::No,
+        on_error: FailurePolicy::NotApplicable,
+        run: |inv| plugins::run_install(inv.ctx, inv.args),
+    },
+    CommandSpec {
+        name: "--update-plugin",
+        aliases: &[],
+        usage: "Usage: save_game_manager --update-plugin <PLUGIN>\n\nUpdate one installed plugin to its newest release that runs here, apart from SaveVault and the other plugins.",
+        flags: &[],
+        positionals: Positionals::required(&[PLUGIN]),
+        trailing: Trailing::Nothing,
+        lock: Lock::No,
+        preview: Preview::Refused,
+        json: JsonOutput::No,
+        on_error: FailurePolicy::NotApplicable,
+        run: |inv| plugins::run_update(inv.ctx, inv.args),
+    },
+    CommandSpec {
+        name: "--remove-plugin",
+        aliases: &[],
+        usage: "Usage: save_game_manager --remove-plugin <PLUGIN>\n\nDelete a plugin and what it kept. A helper that came with SaveVault in a package stays.",
+        flags: &[],
+        positionals: Positionals::required(&[PLUGIN]),
+        trailing: Trailing::Nothing,
+        lock: Lock::No,
+        preview: Preview::Refused,
+        json: JsonOutput::No,
+        on_error: FailurePolicy::NotApplicable,
+        run: |inv| plugins::run_remove(inv.ctx, inv.args),
     },
     CommandSpec {
         name: "--sync-all",

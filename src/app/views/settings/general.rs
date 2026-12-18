@@ -8,6 +8,8 @@ use crate::ui::{
     BadgeStyle, CardHeader, FormGrid, JizihubPalette, Noun, PillSelection,
     SegmentedPill, UiDensity, add_styled_slider, panel_frame, plural,
 };
+use crate::ui::{Gap, Spacing};
+use crate::ui::{LabelColumn, ReadableWidth};
 use eframe::egui;
 
 impl SaveVaultApp {
@@ -17,12 +19,12 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
     ) -> SettingsEffects {
         let mut effects = SettingsEffects::default();
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
 
         self.render_appearance_startup_card(ui, pal, density, &mut effects);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         self.render_categories_card(ui, pal, density);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         self.render_large_save_splitting_card(ui, pal, density, &mut effects);
         effects
     }
@@ -43,8 +45,8 @@ impl SaveVaultApp {
                 .show(ui, pal);
 
             FormGrid::new("settings_appearance_grid")
-                .label_width(145.0)
-                .max_width(740.0)
+                .label_width(LabelColumn::Standard)
+                .max_width(ReadableWidth::Standard)
                 .show(ui, pal, |rows| {
                     rows.row("Theme", |ui| {
                         self.render_theme_selector(ui, pal, effects);
@@ -54,7 +56,7 @@ impl SaveVaultApp {
                     });
                 });
 
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             if ui
                 .checkbox(
                     &mut self.config.run_on_system_startup,
@@ -199,10 +201,10 @@ impl SaveVaultApp {
             {
                 effects.changed = true;
             }
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
             FormGrid::new("settings_large_saves_grid")
-                .label_width(175.0)
-                .max_width(740.0)
+                .label_width(LabelColumn::Standard)
+                .max_width(ReadableWidth::Standard)
                 .show(ui, pal, |rows| {
                     rows.row("Warning & split threshold", |ui| {
                         if ui

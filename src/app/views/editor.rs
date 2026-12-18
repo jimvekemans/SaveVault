@@ -5,17 +5,23 @@ use crate::save_editor::{
     EditBackup, LoadedSaveFile, SaveFileFormat, format_json_content,
     validate_save_content,
 };
+use crate::ui::SPLIT_MIN_WIDTH;
+use crate::ui::TextLook;
+use crate::ui::page_title;
 use crate::ui::{
-    ActionButton, Badge, BadgeStyle, CollapsiblePanelSpec, EmptyState, HorizontalStrip,
-    JizihubPalette, ListVisibility, Noun, PillSelection, ScrollWheelBehavior,
-    SegmentedPill, SplitHeader, SplitLayout, SplitPaneSpec, UiDensity, VectorIcon,
-    VerticalScroll, ViewportClass, card_title, combo_box, panel_frame, plural,
-    strip_frame, text_field,
+    ActionButton, Badge, BadgeStyle, CollapsiblePanelSpec, DividerChange, EmptyState,
+    HorizontalStrip, JizihubPalette, ListVisibility, Noun, PillSelection,
+    ScrollWheelBehavior, SegmentedPill, SplitDivider, SplitHeader, SplitLayout,
+    SplitPaneSpec, UiDensity, VectorIcon, VerticalScroll, ViewportClass, card_title,
+    combo_box, panel_frame, plural, text_field,
 };
+use crate::ui::{FoldBelow, RowHeight};
+use crate::ui::{Gap, Spacing};
+use crate::ui::{RowLook, row_frame};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
-const EDITOR_SIDE_BY_SIDE_MIN_WIDTH: f32 = 760.0;
+const EDITOR_SIDE_BY_SIDE_MIN_WIDTH: f32 = SPLIT_MIN_WIDTH;
 const EDITOR_COLLAPSE_SPEC: CollapsiblePanelSpec = CollapsiblePanelSpec {
     compact_below: EDITOR_SIDE_BY_SIDE_MIN_WIDTH,
 };
@@ -60,7 +66,7 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
     ) {
         let mut open_path: Option<PathBuf> = None;
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         let browse_file_clicked = self.render_editor_toolbar(ui, pal, density);
 
         if browse_file_clicked {
@@ -70,7 +76,7 @@ impl SaveVaultApp {
             self.open_file_in_editor(&path);
         }
 
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         let selected_game_dir = self
             .selected_game_id
             .as_ref()
@@ -81,11 +87,13 @@ impl SaveVaultApp {
         let panel_h = avail.y.max(260.0);
         EDITOR_COLLAPSE_SPEC.sync(avail.x, &mut self.editor_panel);
 
-        let action = match EDITOR_SPLIT_SPEC.compute(
-            avail.x,
-            gap,
-            ListVisibility::from(self.editor_panel.is_open),
-        ) {
+        let action = match EDITOR_SPLIT_SPEC
+            .chosen_list_width(self.config.layout.editor_files_width)
+            .compute(
+                avail.x,
+                gap,
+                ListVisibility::from(self.editor_panel.is_open),
+            ) {
             SplitLayout::DetailOnly { detail_w } => self.render_editor_detail_panel(
                 ui,
                 pal,
@@ -111,31 +119,59 @@ impl SaveVaultApp {
             }
             SplitLayout::SideBySide { list_w, detail_w } => {
                 let mut inner_action = EditorAction::None;
+                let mut divider = DividerChange::None;
                 ui.horizontal_top(|ui| {
-                    if let Some(path) = self.render_editor_files_panel(
-                        ui,
-                        pal,
-                        FilesPanelOptions {
-                            width: list_w,
-                            height: panel_h,
-                            selected_game_dir: selected_game_dir.as_deref(),
-                            on_select: OnFileSelect::KeepOpen,
-                        },
-                    ) {
+                    // The divider takes the place of the gap between the two panes; each pane
+                    // keeps the usual spacing inside.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let picked = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            self.render_editor_files_panel(
+                                ui,
+                                pal,
+                                FilesPanelOptions {
+                                    width: list_w,
+                                    height: panel_h,
+                                    selected_game_dir: selected_game_dir.as_deref(),
+                                    on_select: OnFileSelect::KeepOpen,
+                                },
+                            )
+                        })
+                        .inner;
+                    if let Some(path) = picked {
                         open_path = Some(path);
                     }
                     if let Some(path) = open_path.take() {
                         self.open_file_in_editor(&path);
                     }
-                    inner_action = self.render_editor_detail_panel(
+                    divider = SplitDivider::new(
+                        "editor_files_divider",
+                        &mut self.config.layout.editor_files_width,
+                    )
+                    .show(
                         ui,
                         pal,
-                        DetailPaneSize {
-                            width: detail_w,
-                            height: panel_h,
-                        },
+                        list_w,
+                        egui::vec2(gap, panel_h),
                     );
+                    inner_action = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            self.render_editor_detail_panel(
+                                ui,
+                                pal,
+                                DetailPaneSize {
+                                    width: detail_w,
+                                    height: panel_h,
+                                },
+                            )
+                        })
+                        .inner;
                 });
+                if divider == DividerChange::Settled {
+                    self.persist_config();
+                }
                 inner_action
             }
         };
@@ -150,15 +186,15 @@ impl SaveVaultApp {
         density: UiDensity,
     ) -> bool {
         let compact = matches!(density.viewport, ViewportClass::Compact);
-        let subtitle = "Inspect save files across your synced games. Text saves are editable with optional .sgm.bak backups; binary saves open in read-only hex & strings view.";
+        let subtitle = "Look inside a game's save files. Text saves can be edited, with a backup kept next to them; other saves open read-only.";
         let mut browse_clicked = false;
-        strip_frame(pal).show(ui, |ui| {
+        ui.vertical(|ui| {
             ui.set_width(ui.available_width());
+            page_title(ui, pal, "Save editor");
             if !compact {
-                card_title(ui, pal, "Save file viewer & editor");
-                ui.label(egui::RichText::new(subtitle).small().color(pal.text_3));
-                ui.add_space(4.0);
+                ui.label(egui::RichText::new(subtitle).color(pal.text_2));
             }
+            ui.gap(Gap::Item);
 
             let has_game_dir = self
                 .selected_game_id
@@ -169,8 +205,8 @@ impl SaveVaultApp {
             let mut refresh_files_clicked = false;
 
             SplitHeader::new("editor_toolbar")
-                .row_height(28.0)
-                .stack_below(540.0)
+                .row_height(RowHeight::Control)
+                .stack_below(FoldBelow::Form)
                 .wheel(ScrollWheelBehavior::VerticalParent)
                 .show(
                     ui,
@@ -357,7 +393,7 @@ impl SaveVaultApp {
         let mut filter_text = ui
             .data_mut(|d| d.get_temp::<String>(filter_id))
             .unwrap_or_default();
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         let inset = density.panel_inset();
 
         ui.allocate_ui_with_layout(
@@ -386,7 +422,7 @@ impl SaveVaultApp {
                             }
                         },
                     );
-                    ui.add_space(4.0);
+                    ui.gap(Gap::Tight);
                     if ui
                         .add(
                             text_field(&mut filter_text)
@@ -397,7 +433,7 @@ impl SaveVaultApp {
                     {
                         ui.data_mut(|d| d.insert_temp(filter_id, filter_text.clone()));
                     }
-                    ui.add_space(4.0);
+                    ui.gap(Gap::Tight);
                     ui.separator();
 
                     let list_h = ui.available_height().max(120.0);
@@ -449,7 +485,7 @@ impl SaveVaultApp {
                     );
                     return;
                 }
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = ui.density().gap_tight;
                 let mut shown = 0usize;
                 for rel in &self.available_files_cache {
                     if !needle.is_empty() && !rel.to_lowercase().contains(&needle) {
@@ -483,7 +519,7 @@ impl SaveVaultApp {
     ) -> EditorAction {
         let files_count = self.available_files_cache.len();
         let mut action = EditorAction::None;
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         let inset = density.panel_inset();
 
         ui.allocate_ui_with_layout(
@@ -505,11 +541,11 @@ impl SaveVaultApp {
                     };
 
                     self.render_editor_file_header(ui, pal, files_count, &loaded);
-                    ui.add_space(6.0);
+                    ui.gap(Gap::Item);
                     self.render_editor_action_bar(ui, pal, &loaded, &mut action);
 
                     if let Some(msg) = &self.save_editor.last_message {
-                        ui.add_space(4.0);
+                        ui.gap(Gap::Tight);
                         ui.label(egui::RichText::new(&msg.text).small().color(
                             match msg.tone {
                                 StatusTone::Error => pal.error_fg,
@@ -518,7 +554,7 @@ impl SaveVaultApp {
                         ));
                     }
 
-                    ui.add_space(6.0);
+                    ui.gap(Gap::Item);
                     self.render_editor_body(ui, pal, &loaded);
                 });
             },
@@ -733,8 +769,7 @@ impl SaveVaultApp {
                             shown += 1;
                             ui.label(
                                 egui::RichText::new(line)
-                                    .monospace()
-                                    .small()
+                                    .small_mono()
                                     .color(pal.text_2),
                             );
                         }
@@ -754,22 +789,12 @@ fn render_editor_file_row(
     is_cur: bool,
 ) -> egui::Response {
     let kind_tag = file_kind_tag(rel);
-    let frame = egui::Frame::new()
-        .fill(if is_cur {
-            pal.accent_soft
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::new(
-            1.0,
-            if is_cur {
-                pal.accent_border
-            } else {
-                egui::Color32::TRANSPARENT
-            },
-        ))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 4));
+    let look = if is_cur {
+        RowLook::Selected
+    } else {
+        RowLook::Resting
+    };
+    let frame = row_frame(pal, ui.density(), look);
     frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -778,9 +803,11 @@ fn render_editor_file_row(
                 |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(rel).monospace().small().color(
-                                if is_cur { pal.accent_text } else { pal.text_1 },
-                            ),
+                            egui::RichText::new(rel).small_mono().color(if is_cur {
+                                pal.accent_text
+                            } else {
+                                pal.text_1
+                            }),
                         )
                         .truncate()
                         .selectable(false),

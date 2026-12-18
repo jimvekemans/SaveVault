@@ -23,6 +23,7 @@ pub use provider::{
     StorageProviders, StoredBackup, TransferProgress, TransferWatch,
 };
 pub use settings::{
-    BackupSchedule, CloudStorageSettings, DEFAULT_KEEP, LastBackup, StorageAccount,
-    StorageProviderKind,
+    BackupSchedule, CloudStorageSettings, DEFAULT_KEEP, GOOGLE_CLIENT_ID_SUFFIX,
+    GoogleKeyProblem, LastBackup, OAuthClient, StorageAccount, StorageProviderKind,
+    standardize_google_key,
 };

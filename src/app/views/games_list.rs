@@ -1,21 +1,32 @@
 //! Searchable, filterable games sidebar sorted by attention needed, favourites, and name.
 
-use crate::app::views::game_detail::{health_color, needs_attention, status_dot};
-use crate::app::{GameFilter, SaveVaultApp, ScanMode};
+use crate::app::views::game_detail::{
+    STATUS_DOT_WIDTH, health_color, needs_attention, status_dot,
+};
+use crate::app::{AppTab, GameFilter, SaveVaultApp, ScanMode};
 use crate::models::{GameId, Provider, StoreState};
 use crate::sync_engine::{GameHealth, GameStorageStats, human_bytes};
+use crate::ui::DENSE_ROW_HEIGHT;
+use crate::ui::FoldBelow;
+use crate::ui::Spacing;
 use crate::ui::{
     ActionButton, ButtonState, ButtonTone, FavoriteState, JizihubPalette, MenuButton,
     Noun, PillSelection, SegmentedPill, SizePill, SizeSeverity, StarButton,
     TrailingActionRow, VectorIcon, VerticalScroll, glass_frame_2, plural, text_field,
 };
+use crate::ui::{CONTROL_HEIGHT, IconSize, MENU_MIN_WIDTH, TAG_HEIGHT};
+use crate::ui::{RowLook, row_frame, was_hovered};
 use eframe::egui;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GameListSelectBehavior {
+pub(crate) enum GameListSelectBehavior {
+    /// The list is a drawer on the Games page; picking a game closes it.
     CollapseDrawer,
+    /// The list sits beside the game on the Games page.
     KeepOpen,
+    /// The list is in the sidebar; picking a game opens the Games page.
+    OpenGamesPage,
 }
 
 fn compare_game_row_keys(
@@ -41,16 +52,18 @@ struct GameListRowView {
     live_bytes: Option<u64>,
     live_files: usize,
     storage: Option<GameStorageStats>,
+    /// Other games tracking one of its save folders as a whole.
+    shares_folder_with: Vec<String>,
 }
 
 impl SaveVaultApp {
-    pub(super) fn render_game_list(
+    pub(crate) fn render_game_list(
         &mut self,
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
         select_behavior: GameListSelectBehavior,
     ) {
-        self.render_game_list_header(ui, pal);
+        self.render_game_list_header(ui, pal, select_behavior);
         ui.add(
             text_field(&mut self.search)
                 .hint_text("Search games or categories...")
@@ -75,14 +88,14 @@ impl SaveVaultApp {
                 if rows.is_empty() {
                     ui.label(
                         egui::RichText::new(if is_empty_library {
-                            "No games yet. Click \"Find games\" and SaveVault will look for them."
+                            "No games yet. Use Find games to look for them."
                         } else {
                             "No games match."
                         })
                         .color(pal.text_3),
                     );
                 }
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = ui.density().gap_tight;
                 for row in &rows {
                     let selected = self.selected_game_id.as_ref() == Some(&row.id);
                     render_game_list_row_card(
@@ -104,13 +117,26 @@ impl SaveVaultApp {
         }
         if let Some(id) = clicked {
             self.select_game(id);
-            if select_behavior == GameListSelectBehavior::CollapseDrawer {
-                self.games_panel.is_open = false;
+            match select_behavior {
+                GameListSelectBehavior::CollapseDrawer => {
+                    self.games_panel.is_open = false
+                }
+                GameListSelectBehavior::KeepOpen => {}
+                GameListSelectBehavior::OpenGamesPage => self.open_page(AppTab::Games),
             }
         }
     }
 
-    fn render_game_list_header(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+    fn render_game_list_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &JizihubPalette,
+        select_behavior: GameListSelectBehavior,
+    ) {
+        if select_behavior == GameListSelectBehavior::OpenGamesPage {
+            self.render_sidebar_list_header(ui, pal);
+            return;
+        }
         let games_count = self.config.games.len();
         let is_busy = self.busy;
         let can_collapse = self.selected_game().is_some();
@@ -122,47 +148,52 @@ impl SaveVaultApp {
         } else {
             "Find games"
         };
-        egui::Sides::new().shrink_left().height(28.0).show(
-            ui,
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("Games ({games_count})"))
-                            .strong()
-                            .color(pal.text_1),
+        egui::Sides::new()
+            .shrink_left()
+            .height(CONTROL_HEIGHT)
+            .show(
+                ui,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Games ({games_count})"))
+                                .strong()
+                                .color(pal.text_1),
+                        )
+                        .truncate(),
+                    );
+                },
+                |ui| {
+                    if ActionButton::icon(
+                        "collapse_games_btn",
+                        VectorIcon::ChevronDoubleLeft,
                     )
-                    .truncate(),
-                );
-            },
-            |ui| {
-                if ActionButton::icon(
-                    "collapse_games_btn",
-                    VectorIcon::ChevronDoubleLeft,
-                )
-                .state(ButtonState::from(can_collapse))
-                .show(ui, pal)
-                .on_hover_text("Collapse games list")
-                .clicked()
-                {
-                    collapse_clicked = true;
-                }
-                if ActionButton::icon("add_game_btn", VectorIcon::Plus)
+                    .state(ButtonState::from(can_collapse))
                     .show(ui, pal)
-                    .on_hover_text("Add a game by hand")
+                    .on_hover_text("Collapse games list")
                     .clicked()
-                {
-                    add_clicked = true;
-                }
-                if ActionButton::secondary(scan_label)
-                    .state(ButtonState::from(!is_busy))
-                    .show(ui, pal)
-                    .on_hover_text("Look for installed games and their save folders")
-                    .clicked()
-                {
-                    scan_clicked = true;
-                }
-            },
-        );
+                    {
+                        collapse_clicked = true;
+                    }
+                    if ActionButton::icon("add_game_btn", VectorIcon::Plus)
+                        .show(ui, pal)
+                        .on_hover_text("Add a game by hand")
+                        .clicked()
+                    {
+                        add_clicked = true;
+                    }
+                    if ActionButton::secondary(scan_label)
+                        .state(ButtonState::from(!is_busy))
+                        .show(ui, pal)
+                        .on_hover_text(
+                            "Look for installed games and their save folders",
+                        )
+                        .clicked()
+                    {
+                        scan_clicked = true;
+                    }
+                },
+            );
         if collapse_clicked {
             self.games_panel.is_open = false;
         }
@@ -170,6 +201,51 @@ impl SaveVaultApp {
             self.start_scan(ScanMode::Interactive);
         }
         if add_clicked {
+            self.add_game_draft.open = !self.add_game_draft.open;
+        }
+    }
+
+    /// "Games 18" with quiet find and add buttons: the sidebar has no room for labels.
+    fn render_sidebar_list_header(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
+        let games_count = self.config.games.len();
+        let mut scan_clicked = false;
+        let mut add_clicked = false;
+        egui::Sides::new()
+            .shrink_left()
+            .height(DENSE_ROW_HEIGHT)
+            .show(
+                ui,
+                |ui| {
+                    ui.label(egui::RichText::new("Games").strong().color(pal.text_2));
+                    ui.label(
+                        egui::RichText::new(games_count.to_string())
+                            .small()
+                            .color(pal.text_3),
+                    );
+                },
+                |ui| {
+                    add_clicked =
+                        ActionButton::icon("sidebar_add_game", VectorIcon::Plus)
+                            .compact()
+                            .show(ui, pal)
+                            .on_hover_text("Add a game by hand")
+                            .clicked();
+                    scan_clicked =
+                        ActionButton::icon("sidebar_find_games", VectorIcon::Search)
+                            .compact()
+                            .state(ButtonState::from(!self.busy))
+                            .show(ui, pal)
+                            .on_hover_text(
+                                "Find games: look for installed games and their saves",
+                            )
+                            .clicked();
+                },
+            );
+        if scan_clicked {
+            self.start_scan(ScanMode::Interactive);
+        }
+        if add_clicked {
+            self.open_page(AppTab::Games);
             self.add_game_draft.open = !self.add_game_draft.open;
         }
     }
@@ -208,6 +284,7 @@ impl SaveVaultApp {
                     live_bytes: live.map(|l| l.bytes),
                     live_files: live.map_or(0, |l| l.files),
                     storage,
+                    shares_folder_with: self.shares_folder_with(&g.id),
                 }
             })
             .filter(|r| match &self.filter {
@@ -253,9 +330,9 @@ impl SaveVaultApp {
         self.normalize_active_filter(attention_count, paused_count, &all_categories);
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = ui.density().gap_tight;
             if SegmentedPill::new(
-                &format!("All ({})", self.config.games.len()),
+                "All",
                 PillSelection::from(self.filter == GameFilter::All),
             )
             .show(ui, pal)
@@ -265,7 +342,7 @@ impl SaveVaultApp {
             }
             if (favorites_count > 0 || self.filter == GameFilter::Favorites)
                 && SegmentedPill::new(
-                    &format!("Favourites ({favorites_count})"),
+                    "Favourites",
                     PillSelection::from(self.filter == GameFilter::Favorites),
                 )
                 .show(ui, pal)
@@ -278,7 +355,7 @@ impl SaveVaultApp {
                     .selectable_value(
                         &mut self.filter,
                         GameFilter::Attention,
-                        egui::RichText::new(format!("Needs you ({attention_count})"))
+                        egui::RichText::new(format!("Needs you {attention_count}"))
                             .small()
                             .color(pal.warn_fg),
                     )
@@ -360,7 +437,7 @@ impl SaveVaultApp {
             .tone(tone)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(ui, pal, |ui| {
-                ui.set_min_width(180.0);
+                ui.set_min_width(MENU_MIN_WIDTH);
                 if stores.len() > 1 || paused_count > 0 {
                     ui.small(egui::RichText::new("By store").color(pal.text_3));
                     for p in stores {
@@ -436,7 +513,7 @@ impl SaveVaultApp {
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
     ) {
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let can_add =
                 crate::models::normalize_category_name(&self.new_category_input)
@@ -445,7 +522,7 @@ impl SaveVaultApp {
             let mut submit_clicked = false;
             let mut open_manage = false;
             TrailingActionRow::new("sidebar_new_category")
-                .stack_below(240.0)
+                .stack_below(FoldBelow::Narrow)
                 .show(
                     ui,
                     |ui| {
@@ -497,27 +574,20 @@ fn render_game_list_row_card(
     toggled_favorite: &mut Option<GameId>,
 ) {
     let color = health_color(&row.health, pal);
-    let frame = egui::Frame::new()
-        .fill(if selected {
-            pal.accent_soft
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::new(
-            1.0,
-            if selected {
-                pal.accent_border
-            } else {
-                egui::Color32::TRANSPARENT
-            },
-        ))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 5));
+    let row_id = ui.make_persistent_id(("game_row", row.id.as_str()));
+    let look = if selected {
+        RowLook::Selected
+    } else if was_hovered(ui, row_id) {
+        RowLook::Hovered
+    } else {
+        RowLook::Resting
+    };
+    let frame = row_frame(pal, ui.density(), look);
     let mut star_rect: Option<egui::Rect> = None;
     let resp = frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 14.0;
             star_rect =
                 render_game_row_title_line(ui, pal, row, color, large_threshold_bytes);
@@ -536,7 +606,7 @@ fn render_game_list_row_card(
                 .max_rect(rect),
         );
         if StarButton::new(FavoriteState::from(row.favorite))
-            .size(14.0)
+            .size(IconSize::Button.points())
             .show(&mut star_ui, pal)
             .clicked()
         {
@@ -556,22 +626,25 @@ fn render_game_row_title_line(
     large_threshold_bytes: u64,
 ) -> Option<egui::Rect> {
     let mut star_rect = None;
-    egui::Sides::new().shrink_left().height(20.0).show(
+    egui::Sides::new().shrink_left().height(TAG_HEIGHT).show(
         ui,
         |ui| {
             let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                ui.allocate_exact_size(IconSize::Button.square(), egui::Sense::hover());
             star_rect = Some(rect);
             status_dot(ui, color);
             let name = egui::RichText::new(&row.name).strong().color(pal.text_1);
             ui.add(egui::Label::new(name).truncate().selectable(false));
         },
         |ui| {
-            let Some(bytes) = row.live_bytes else {
+            if !row.shares_folder_with.is_empty() {
+                shared_folder_mark(ui, pal, &row.shares_folder_with);
+            }
+            let Some(bytes) = row.live_bytes.filter(|b| *b >= large_threshold_bytes)
+            else {
                 return;
             };
-            let severity = SizeSeverity::from(bytes >= large_threshold_bytes);
-            SizePill::new(bytes, severity)
+            SizePill::new(bytes, SizeSeverity::Heavy)
                 .show(ui, pal)
                 .on_hover_text(format!(
                     "Current live saves: {} ({})",
@@ -581,6 +654,19 @@ fn render_game_row_title_line(
         },
     );
     star_rect
+}
+
+/// The "!" of a game whose save folder another game tracks too.
+pub(crate) fn shared_folder_mark(
+    ui: &mut egui::Ui,
+    pal: &JizihubPalette,
+    others: &[String],
+) {
+    ui.label(egui::RichText::new("!").strong().color(pal.warn_fg))
+        .on_hover_text(format!(
+            "Shares its save folder with {}. Restoring one would roll the other back too: see its Folders tab.",
+            others.join(", ")
+        ));
 }
 
 fn render_game_row_subtitle(
@@ -599,20 +685,22 @@ fn render_game_row_subtitle(
                 egui::TextFormat::simple(small_font.clone(), seg_color),
             );
         };
-    append_seg(
-        &mut job,
-        &format!("{} · {}", row.health.label(), row.store),
-        color,
-    );
+    let health_color = if row.health == GameHealth::Protected {
+        pal.text_3
+    } else {
+        color
+    };
+    append_seg(&mut job, row.health.label(), health_color);
+    append_seg(&mut job, &format!(" · {}", row.store), pal.text_3);
     if !row.categories.is_empty() {
         append_seg(
             &mut job,
             &format!(" · {}", row.categories.join(", ")),
-            pal.text_2,
+            pal.text_3,
         );
     }
     if let Some(p) = &row.profile {
-        append_seg(&mut job, &format!(" · {p}"), pal.text_2);
+        append_seg(&mut job, &format!(" · {p}"), pal.text_3);
     }
     if let Some(l) = &row.label {
         append_seg(&mut job, &format!(" · {l}"), pal.accent_text);
@@ -621,13 +709,21 @@ fn render_game_row_subtitle(
         append_seg(&mut job, " · tip", pal.warn_fg);
     }
     ui.horizontal(|ui| {
-        ui.add_space(34.0);
+        // Line the subtitle up under the name: past the star, the dot and their gaps.
+        let gap = ui.spacing().item_spacing.x;
+        ui.add_space(IconSize::Button.points() + STATUS_DOT_WIDTH + 2.0 * gap);
         ui.add(egui::Label::new(job).truncate().selectable(false));
     });
 }
 
 fn build_game_row_tooltip(row: &GameListRowView) -> String {
     let mut tip = row.health.explain().to_string();
+    if !row.shares_folder_with.is_empty() {
+        tip.push_str(&format!(
+            "\n! Shares its save folder with {}",
+            row.shares_folder_with.join(", ")
+        ));
+    }
     if row.favorite {
         tip.push_str("\nFavourite");
     }

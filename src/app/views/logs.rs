@@ -2,12 +2,16 @@
 
 use crate::app::{SaveVaultApp, open_folder};
 use crate::models::{LogEntry, LogLevel};
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, EmptyState, JizihubPalette, Noun, PillSelection,
     ScrollWheelBehavior, SegmentedPill, SplitHeader, TrailingActionRow, UiDensity,
-    VerticalScroll, ViewportClass, card_title, panel_frame, plural, strip_frame,
-    text_field,
+    VerticalScroll, ViewportClass, panel_frame, plural, text_field,
 };
+use crate::ui::{FieldWidth, page_title};
+use crate::ui::{FoldBelow, RowHeight};
+use crate::ui::{Gap, Spacing};
+use crate::ui::{RowLook, row_frame};
 use eframe::egui;
 
 #[derive(Default)]
@@ -19,12 +23,12 @@ struct LogsToolbarActions {
 
 impl SaveVaultApp {
     pub(crate) fn render_logs_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        let density = UiDensity::from_width(ui.available_width());
-        let compact = matches!(density.viewport, ViewportClass::Compact);
+        let density = ui.density();
         let log_path_text = format!("Log file: {}", self.log_file_path.display());
 
-        let actions = self.render_logs_toolbar(ui, pal, compact, &log_path_text);
-        ui.add_space(density.section_gap);
+        let actions =
+            self.render_logs_toolbar(ui, pal, density.viewport, &log_path_text);
+        ui.add_space(density.gap_section);
 
         let filtered = self.filter_log_entries();
         if actions.open_log_file {
@@ -46,19 +50,27 @@ impl SaveVaultApp {
         &mut self,
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
-        compact: bool,
+        viewport: ViewportClass,
         log_path_text: &str,
     ) -> LogsToolbarActions {
+        let compact = viewport.is_compact();
         let mut actions = LogsToolbarActions::default();
-        strip_frame(pal).show(ui, |ui| {
+        ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             SplitHeader::new("logs_header_bar")
-                .row_height(28.0)
-                .stack_below(520.0)
+                .row_height(RowHeight::Control)
+                .stack_below(FoldBelow::Form)
                 .wheel(ScrollWheelBehavior::VerticalParent)
                 .show(
                     ui,
-                    |ui| self.render_logs_level_pills(ui, pal, compact),
+                    |ui| {
+                        page_title(ui, pal, "Activity");
+                        ui.label(
+                            egui::RichText::new(plural(self.logs.len(), Noun::ENTRY))
+                                .small()
+                                .color(pal.text_3),
+                        );
+                    },
                     |ui| {
                         if ui
                             .button(if compact { "Open" } else { "Open log file" })
@@ -77,26 +89,17 @@ impl SaveVaultApp {
                     },
                 );
 
-            ui.add_space(4.0);
-            self.render_logs_search_bar(ui, pal, compact, log_path_text);
+            ui.gap(Gap::Item);
+            ui.horizontal_wrapped(|ui| self.render_logs_level_pills(ui, pal));
+            ui.gap(Gap::Tight);
+            self.render_logs_search_bar(ui, pal, viewport, log_path_text);
         });
         actions
     }
 
-    fn render_logs_level_pills(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &JizihubPalette,
-        compact: bool,
-    ) {
-        if !compact {
-            card_title(ui, pal, "Activity");
-            Badge::subtle(&plural(self.logs.len(), Noun::ENTRY)).show(ui, pal);
-            ui.separator();
-        }
+    fn render_logs_level_pills(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+            ui.spacing_mut().item_spacing.x = ui.density().gap_tight;
             for (lvl_opt, label) in [
                 (None, "All"),
                 (Some(LogLevel::Info), "Info"),
@@ -116,15 +119,15 @@ impl SaveVaultApp {
         &mut self,
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
-        compact: bool,
+        viewport: ViewportClass,
         log_path_text: &str,
     ) {
-        if compact {
+        if viewport.is_compact() {
             let mut reset_search = false;
             let has_search = !self.log_search.trim().is_empty();
             let logs_len = self.logs.len();
             TrailingActionRow::new("logs_search_compact_row")
-                .stack_below(200.0)
+                .stack_below(FoldBelow::Narrow)
                 .show(
                     ui,
                     |ui| {
@@ -152,7 +155,7 @@ impl SaveVaultApp {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Filter").color(pal.text_2));
-                let search_w = 340.0_f32.min(ui.available_width().max(160.0));
+                let search_w = FieldWidth::Medium.within(ui);
                 ui.add(
                     text_field(&mut self.log_search)
                         .hint_text("Search message, source, or level...")
@@ -168,8 +171,7 @@ impl SaveVaultApp {
                 }
                 ui.label(
                     egui::RichText::new(log_path_text)
-                        .monospace()
-                        .small()
+                        .small_mono()
                         .color(pal.text_3),
                 );
             });
@@ -273,97 +275,87 @@ fn render_log_entry_row(
         LogLevel::Success => pal.ok_fg,
         LogLevel::Info => pal.text_2,
     };
-    let bg = if idx % 2 == 1 {
-        pal.glass_2
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    egui::Frame::new()
-        .fill(bg)
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 3))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if row_compact {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(&entry.timestamp)
-                            .monospace()
-                            .small()
-                            .color(pal.text_3),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{:5}", entry.level.label()))
-                            .monospace()
-                            .small()
-                            .strong()
-                            .color(lvl_color),
-                    );
-                    ui.label(
-                        egui::RichText::new(&entry.source)
-                            .monospace()
-                            .small()
-                            .color(pal.text_3),
-                    );
-                });
+    row_frame(pal, ui.density(), RowLook::striped_at(idx)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if row_compact {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(&entry.message)
-                        .monospace()
-                        .small()
-                        .color(pal.text_1),
+                    egui::RichText::new(&entry.timestamp)
+                        .small_mono()
+                        .color(pal.text_3),
                 );
-            } else {
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(68.0, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(&entry.timestamp)
-                                    .monospace()
-                                    .small()
-                                    .color(pal.text_3),
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(52.0, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:5}",
-                                    entry.level.label()
-                                ))
-                                .monospace()
-                                .small()
+                ui.label(
+                    egui::RichText::new(format!("{:5}", entry.level.label()))
+                        .small_mono()
+                        .strong()
+                        .color(lvl_color),
+                );
+                ui.label(
+                    egui::RichText::new(&entry.source)
+                        .small_mono()
+                        .color(pal.text_3),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&entry.message)
+                        .small_mono()
+                        .color(pal.text_1),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(68.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(&entry.timestamp)
+                                .small_mono()
+                                .color(pal.text_3),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(52.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:5}", entry.level.label()))
+                                .small_mono()
                                 .strong()
                                 .color(lvl_color),
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(84.0, 18.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&entry.source)
-                                        .monospace()
-                                        .small()
-                                        .color(pal.text_3),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                    ui.label(
-                        egui::RichText::new(&entry.message)
-                            .monospace()
-                            .small()
-                            .color(pal.text_1),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(84.0, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&entry.source)
+                                    .small_mono()
+                                    .color(pal.text_3),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                // The message wraps in the space left beside the columns, however long it is.
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&entry.message)
+                                .small_mono()
+                                .color(pal.text_1),
+                        )
+                        .wrap(),
                     );
                 });
-            }
-        });
+            });
+        }
+    });
 }

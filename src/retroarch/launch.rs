@@ -6,7 +6,7 @@ use crate::retroarch::registry::{
     kbm_profiles_path_for, write_kbm_profiles_registry_at,
 };
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Splits a user-configured command line into executable and arguments, honoring quotes and escapes.
@@ -80,33 +80,6 @@ pub fn is_retroarch_executable_name(arg: &str) -> bool {
         || base == "org.libretro.retroarch"
 }
 
-/// Locates `retroarch-mkb-bridge` next to the current executable, in `~/.local/bin`, or on `$PATH`.
-pub fn find_mkb_bridge_binary() -> Option<PathBuf> {
-    let bin_name = format!("retroarch-mkb-bridge{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(&bin_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let local_bin = home.join(".local/bin").join(&bin_name);
-        if local_bin.is_file() {
-            return Some(local_bin);
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(&bin_name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 #[cfg(target_os = "linux")]
 fn is_mkb_bridge_daemon_running() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -148,21 +121,29 @@ pub enum BridgeLifetime {
     EndsWithRetroArch,
 }
 
+/// The mouse-look helper to start with a game, and how long it may run. `helper` comes from
+/// [`crate::plugins::Plugins::helper`]; without one, games start without mouse look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeLaunch<'a> {
+    pub helper: Option<&'a Path>,
+    pub lifetime: BridgeLifetime,
+}
+
 /// Starts `retroarch-mkb-bridge --attach` for the RetroArch game that is running or about to
 /// start. The bridge exits on its own when RetroArch does (or after a short wait if no KBM game
 /// shows up), so nothing is left running in the background.
 ///
 /// With `BridgeLifetime::EndsWithThisProcess` the bridge also stops when this process exits.
-pub fn ensure_mkb_bridge_running(profiles_path: &Path, lifetime: BridgeLifetime) {
+pub fn ensure_mkb_bridge_running(profiles_path: &Path, bridge: BridgeLaunch<'_>) {
     #[cfg(target_os = "linux")]
     {
         if is_mkb_bridge_daemon_running() {
             return;
         }
-        if let Some(bin) = find_mkb_bridge_binary() {
+        if let Some(bin) = bridge.helper {
             let mut cmd = Command::new(bin);
             cmd.arg("--attach").arg("--profiles").arg(profiles_path);
-            if lifetime == BridgeLifetime::EndsWithThisProcess {
+            if bridge.lifetime == BridgeLifetime::EndsWithThisProcess {
                 cmd.arg("--owner-pid").arg(std::process::id().to_string());
             }
             if let Ok(child) = cmd
@@ -176,7 +157,7 @@ pub fn ensure_mkb_bridge_running(profiles_path: &Path, lifetime: BridgeLifetime)
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (profiles_path, lifetime);
+    let _ = (profiles_path, bridge);
 }
 
 /// What the bridge needs from the system, as reported by `retroarch-mkb-bridge --check`.
@@ -186,7 +167,7 @@ pub enum BridgeSetup {
     Ready { keyboards_readable: bool },
     /// Something is missing; the string says what, in words meant for the user.
     NeedsSetup(String),
-    /// Not Linux, or the bridge binary is not installed next to SaveVault.
+    /// Not Linux, or the bridge could not be asked.
     Unavailable(String),
 }
 
@@ -225,18 +206,13 @@ pub fn parse_bridge_check(report: &str) -> BridgeSetup {
     }
 }
 
-/// Asks the bridge whether this user can run it. Fast, creates no device, reads no input.
-pub fn check_bridge_setup() -> BridgeSetup {
+/// Asks the bridge at `helper` whether this user can run it. Fast, creates no device, reads no
+/// input.
+pub fn check_bridge_setup(helper: &Path) -> BridgeSetup {
     if !cfg!(target_os = "linux") {
         return BridgeSetup::Unavailable("Mouse look needs Linux.".to_string());
     }
-    let Some(bin) = find_mkb_bridge_binary() else {
-        return BridgeSetup::Unavailable(
-            "retroarch-mkb-bridge was not found next to SaveVault or on PATH."
-                .to_string(),
-        );
-    };
-    match Command::new(bin)
+    match Command::new(helper)
         .arg("--check")
         .stdin(Stdio::null())
         .output()
@@ -266,13 +242,15 @@ pub fn udev_install_commands() -> String {
     )
 }
 
-/// Launches `game` in RetroArch using `config.retroarch_binary` (`<cmd...> -L <core_path> <rom_path>`),
-/// updating per-game `.cfg`/`.opt` overrides and starting `retroarch-mkb-bridge` when KBM is enabled.
+/// Launches `game` in RetroArch using `config.retroarch_binary` (`<cmd...> -L <core_path> <rom_path>`).
+/// With mouse & keyboard controls on, it first updates the per-game `.cfg`/`.opt` overrides and
+/// starts `retroarch-mkb-bridge` when the game uses them; with them off, RetroArch's files are
+/// left as they are.
 pub fn launch_retroarch_game(
     config_path: &Path,
     config: &AppConfig,
     game: &GameEntry,
-    bridge_lifetime: BridgeLifetime,
+    bridge: BridgeLaunch<'_>,
 ) -> Result<u32> {
     let meta = game
         .retroarch
@@ -285,11 +263,13 @@ pub fn launch_retroarch_game(
         bail!("Libretro core not found: {}", meta.core_path.display());
     }
 
-    let _ = apply_kbm_profile_to_retroarch(game)?;
-    if meta.kbm_enabled {
+    if config.mouse_keyboard_controls.is_on() {
+        let _ = apply_kbm_profile_to_retroarch(game)?;
+    }
+    if config.mouse_keyboard_controls.is_on() && meta.kbm_enabled {
         let reg_path = kbm_profiles_path_for(config_path);
         write_kbm_profiles_registry_at(&reg_path, config)?;
-        ensure_mkb_bridge_running(&reg_path, bridge_lifetime);
+        ensure_mkb_bridge_running(&reg_path, bridge);
     }
 
     let mut words = split_command_words(&config.retroarch_binary);

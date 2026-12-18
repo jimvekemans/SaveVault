@@ -5,6 +5,7 @@
 //! a job holds the lock that snapshots need. Only packing the history runs as one. The rest
 //! runs on a thread of its own that touches no setting; the window records what came of it.
 
+use super::google_key_ui::{GoogleKeyDraft, KeyNeed};
 use super::job_rules::{JobEnd, run_catching};
 use super::{JobOutput, JobPayload, RestoreAllRequest, SaveVaultApp, StatusTone};
 use crate::browser::open_external_url;
@@ -18,6 +19,9 @@ use crate::ui::{
     ActionButton, BadgeStyle, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
     UiDensity, VerticalScroll, combo_box, panel_frame, plural, relative_time_human,
 };
+use crate::ui::{FieldWidth, ScrollCap};
+use crate::ui::{Gap, Spacing};
+use crate::ui::{LabelColumn, ReadableWidth};
 use chrono::{Local, Utc};
 use eframe::egui;
 use std::path::PathBuf;
@@ -57,6 +61,8 @@ pub(super) struct CloudStorageState {
     backups: Option<Vec<StoredBackup>>,
     /// No automatic backup before this moment.
     not_before: Option<Instant>,
+    /// The Google key being pasted in.
+    pub(super) google_key: GoogleKeyDraft,
 }
 
 /// What a task may use: how to report progress, and whether it was called off.
@@ -175,12 +181,14 @@ impl SaveVaultApp {
     }
 
     fn start_storage_sign_in(&mut self, kind: StorageProviderKind) {
+        let own_client = self.config.cloud_storage.google_client.clone();
         self.start_storage_task(
             format!("Connecting to {kind}"),
             move |providers, link| {
                 let account = providers.get(kind)?.sign_in(&SignInSession {
                     open_page: &open_external_url,
                     stop_requested: &|| link.stop_requested(),
+                    own_client: own_client.as_ref(),
                 })?;
                 Ok(Finished::SignedIn(account))
             },
@@ -384,6 +392,8 @@ impl SaveVaultApp {
             } else {
                 self.render_storage_choice(ui, pal, &mut action);
             }
+            ui.gap(Gap::Item);
+            self.render_google_key(ui, pal);
             self.render_storage_task(ui, pal, &mut action);
             if is_connected {
                 self.render_stored_backups(ui, pal, &mut action);
@@ -410,12 +420,21 @@ impl SaveVaultApp {
             )
             .color(pal.text_3),
         );
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
+        let key_ready = self.google_key_need() == KeyNeed::Ready;
         ui.horizontal_wrapped(|ui| {
             for kind in StorageProviderKind::ALL {
+                let state = ButtonState::from(
+                    key_ready && self.storage_button_state().is_enabled(),
+                );
                 let connect = ActionButton::primary(&format!("Connect {kind}"))
-                    .state(self.storage_button_state())
+                    .state(state)
                     .show(ui, pal);
+                let connect = if key_ready {
+                    connect
+                } else {
+                    connect.on_disabled_hover_text("Add your Google key below first.")
+                };
                 if connect.clicked() {
                     *action = Some(CardAction::Connect(kind));
                 }
@@ -447,8 +466,8 @@ impl SaveVaultApp {
         );
         let settings = &mut self.config.cloud_storage;
         FormGrid::new("settings_cloud_storage_grid")
-            .label_width(165.0)
-            .max_width(740.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 rows.value_row("Account", |ui| {
                         ui.label(format!("{}: {}", account.provider, account.label));
@@ -507,7 +526,7 @@ impl SaveVaultApp {
                         .changed();
                 });
             });
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         ui.horizontal_wrapped(|ui| {
             if !is_signed_in {
                 let connect = ActionButton::primary("Sign in again")
@@ -547,13 +566,13 @@ impl SaveVaultApp {
         let Some(task) = &self.cloud_storage.task else {
             return;
         };
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         ui.horizontal_wrapped(|ui| {
             match task.progress {
                 Some(progress) => {
                     ui.add(
                         egui::ProgressBar::new(progress.fraction())
-                            .desired_width(200.0)
+                            .desired_width(FieldWidth::Short.points())
                             .text(format!(
                                 "{} of {}",
                                 human_bytes(progress.done_bytes),
@@ -581,7 +600,7 @@ impl SaveVaultApp {
         let Some(backups) = &self.cloud_storage.backups else {
             return;
         };
-        ui.add_space(8.0);
+        ui.gap(Gap::Item);
         ui.separator();
         if backups.is_empty() {
             ui.label("There are no backups in this account yet.");
@@ -593,11 +612,11 @@ impl SaveVaultApp {
             )
             .color(pal.text_3),
         );
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         let can_restore = self.storage_button_state().is_enabled() && !self.busy;
         VerticalScroll::new("cloud_storage_backups")
             .fit_content()
-            .max_height(Some(220.0))
+            .cap(ScrollCap::Medium)
             .show(ui, |ui| {
                 for backup in backups {
                     egui::Sides::new().shrink_left().show(

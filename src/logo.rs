@@ -1,5 +1,5 @@
-use crate::ui::JizihubPalette;
-use eframe::egui::{self, Color32, IconData, Pos2, Stroke, Vec2, pos2, vec2};
+use crate::ui::{JizihubPalette, SUBCARD_RADIUS};
+use eframe::egui::{self, IconData, Pos2, Stroke, Vec2, pos2, vec2};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;
 
@@ -126,42 +126,35 @@ pub fn build_app_icon_png() -> Vec<u8> {
 }
 
 /// Paints the custom SaveVault vector shield + vault dial mark in the UI top bar.
+/// Side of the logo mark in the sidebar.
+const LOGO_MARK_SIZE: f32 = 30.0;
+
 pub fn paint_logo_mark(ui: &mut egui::Ui, pal: &JizihubPalette) {
-    let size = Vec2::splat(30.0);
+    let size = Vec2::splat(LOGO_MARK_SIZE);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();
-
-    painter.rect(
+    painter.rect_filled(
         rect,
-        egui::CornerRadius::same(6),
-        pal.surface_solid_1,
-        Stroke::new(1.5, pal.accent_border),
-        egui::StrokeKind::Inside,
+        egui::CornerRadius::same(SUBCARD_RADIUS),
+        pal.accent_soft,
     );
 
     let c = rect.center();
     let w = rect.width();
     let h = rect.height();
-
-    // Shield outline inside the tile
     let shield: Vec<Pos2> = vec![
-        pos2(c.x, rect.top() + h * 0.14),
-        pos2(rect.right() - w * 0.20, rect.top() + h * 0.27),
-        pos2(rect.right() - w * 0.20, rect.top() + h * 0.55),
-        pos2(c.x, rect.bottom() - h * 0.14),
-        pos2(rect.left() + w * 0.20, rect.top() + h * 0.55),
-        pos2(rect.left() + w * 0.20, rect.top() + h * 0.27),
+        pos2(c.x, rect.top() + h * 0.18),
+        pos2(rect.right() - w * 0.24, rect.top() + h * 0.29),
+        pos2(rect.right() - w * 0.24, rect.top() + h * 0.54),
+        pos2(c.x, rect.bottom() - h * 0.16),
+        pos2(rect.left() + w * 0.24, rect.top() + h * 0.54),
+        pos2(rect.left() + w * 0.24, rect.top() + h * 0.29),
     ];
-    painter.add(egui::Shape::closed_line(
+    painter.add(egui::Shape::convex_polygon(
         shield,
-        Stroke::new(1.5, pal.accent),
+        pal.accent,
+        Stroke::NONE,
     ));
-
-    // Vault dial circle & spokes
-    painter.circle_stroke(c + vec2(0.0, 0.5), 4.6, Stroke::new(1.4, pal.accent_text));
-    painter.circle_filled(c + vec2(0.0, 0.5), 2.1, pal.accent);
-    for (dx, dy) in [(0.0, -5.8), (0.0, 6.8), (-6.3, 0.5), (6.3, 0.5)] {
-        let p = c + vec2(dx, dy);
-        painter.circle_filled(p, 0.9, Color32::from_rgb(0xff, 0x9b, 0x6b));
-    }
+    // A small round "keyhole" so the shield reads as a safe, not a badge.
+    painter.circle_filled(c + vec2(0.0, -0.5), w * 0.11, pal.accent_contrast);
 }

@@ -476,7 +476,7 @@ fn cloud_storage_edits(
     let mut edits = Collector::<CloudStorageSettings>::new();
     record_fields!(
         edits, CloudStorageSettings, base, edited,
-        user: [account, schedule, keep],
+        user: [account, schedule, keep, google_client],
         job: [last_backup, last_checked_at],
         special: [],
     );
@@ -523,8 +523,8 @@ impl ConfigEdits {
                 auto_track_new_games, backup_on_game_exit, safety_backups,
                 safety_backup_keep, global_exclude_globs, conflict_policy,
                 include_config_roots, onboarding_done, custom_remote_url,
-                default_kbm_profile, retroarch_binary, steam_account_labels, ui_scale,
-                public_remote_confirmed,
+                default_kbm_profile, retroarch_binary, mouse_keyboard_controls, layout, find_declined_games,
+                steam_account_labels, ui_scale, public_remote_confirmed,
             ],
             job: [schema_version, separate_folder_per_provider],
             special: [

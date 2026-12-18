@@ -6,8 +6,10 @@ playthroughs, modded runs) for games that have no such feature, remembers the **
 each snapshot was made with, and syncs everything between PCs through a private git
 repository (GitHub or any remote you own).
 
-It is a Rust application (`save_game_manager` desktop UI + full CLI, with `default-run` configured,
-plus a small Linux helper binary `retroarch-mkb-bridge` for RetroArch mouse look).
+It is a Rust application (`save_game_manager` desktop UI + full CLI, with `default-run` configured).
+Optional features that need a program of their own get it as a [plugin](#plugins), downloaded
+only when the player turns the feature on; the first is `retroarch-mkb-bridge` for RetroArch
+mouse look on Linux.
 See [REQUIREMENTS.md](./REQUIREMENTS.md) for the requirement history and test traceability.
 
 ---
@@ -205,10 +207,19 @@ Version tracking is off by default and can be switched on per game under *More /
 For RetroArch games SaveVault can write a per-game control override and turn mouse motion into
 the right analog stick, so console shooters play with mouse and keyboard.
 
+**This is off until you turn it on** in Settings > RetroArch ("Add mouse & keyboard controls to
+RetroArch games"). While it is off SaveVault never writes to RetroArch's settings and never starts
+the helper; finding RetroArch saves and launching games work either way. Turning it off again takes
+SaveVault's lines back out of every game's override file and removes the helper's profile file;
+each game's bindings are kept for when you turn it back on. A setup from before this switch that
+already used the controls has it turned on when it upgrades.
+
 - **Keys, mouse buttons and hotkeys are ordinary RetroArch bindings.** SaveVault writes them into
   a fenced block of the game's override file; RetroArch reads the keyboard itself, only while its
   window has focus.
-- **Mouse motion goes through a small helper, `retroarch-mkb-bridge`.** It creates a virtual pad
+- **Mouse motion goes through a small helper, `retroarch-mkb-bridge`**, the Mouse look
+  [plugin](#plugins): turning the controls on downloads it (about 1 MB, Linux only), turning
+  them off removes it again. It creates a virtual pad
   ("SaveVault Mouse Look") and drives its right stick. SaveVault starts it when a game with mouse
   look starts and it exits with RetroArch or when you close SaveVault, whichever comes first;
   nothing keeps running in the background. The virtual pad exists only while such a game is
@@ -231,10 +242,26 @@ anything that can type. The optional key-combo mode needs one more line in that 
 commented out) which lets every program in your session read keystrokes; leave it off unless
 you accept that.
 
-Aim presets: the *Black (PS2)* preset was calibrated against the running game. The other named
-presets are starting points that have not been measured in-game.
+### Plugins
 
----
+Plugins add a tab to the sidebar or a helper program, and are released and updated apart from
+the app. [docs/PLUGINS.md](docs/PLUGINS.md) is the full contract; in short:
+
+- **A module** is WebAssembly running in a sandbox inside SaveVault. It draws its own tab from
+  SaveVault's widgets and spacing, and can only use what its permissions allow: read or change
+  the save files of your games (SaveVault makes a safety copy before each change, and never
+  changes a running game's saves), and HTTPS to the hosts it names.
+- **A helper** is a program of its own, started only by SaveVault's features (the mouse-look
+  bridge is one). It is shown as *Runs its own program on your PC* before you install it.
+- **Trust** comes from one signed list, `plugins.json`. SaveVault checks its signature with the
+  key built into it, refuses an older list than one it has seen, keeps a download only if its
+  SHA-256 matches, and checks installed files again before each start.
+- **Updates** are looked for when Settings › Plugins opens and once a day while a plugin is
+  installed; each plugin is updated on its own click (or `--update-plugin`).
+
+Settings › Plugins and `--plugins`, `--install-plugin`, `--update-plugin`, `--remove-plugin`
+(`help plugins`) manage them. To write one, start with `scripts/new_plugin.sh` and the
+[contributing guide](CONTRIBUTING.md#adding-a-plugin).
 
 ## Command line
 
@@ -451,7 +478,8 @@ Repositories written by earlier versions are read as-is: nothing is moved.
 |---|---|
 | `~/.config/save_game_manager/config.json` | settings and game list (`0600`) |
 | `~/.config/save_game_manager/secrets.json` | GitHub token, credential-bearing custom remote URL and cloud storage sign-in, only if set (`0600`) |
-| `~/.config/save_game_manager/retroarch_kbm_profiles.json` | RetroArch KBM profile assignments used by the bridge |
+| `~/.config/save_game_manager/retroarch_kbm_profiles.json` | RetroArch KBM profile assignments used by the bridge (only while mouse & keyboard controls are on) |
+| `~/.local/share/save_game_manager/plugins/` | installed plugins, the signed list each came from, and their own settings |
 | `~/.local/share/save_game_manager/repo` | local snapshot repository |
 | `~/.local/share/save_game_manager/safety_backups/` | zips taken before files are replaced |
 | `~/.local/share/save_game_manager/history_backups/` | full git bundles written before history compaction |
@@ -476,8 +504,11 @@ PATH; the release packages bring their own (see below).
 cargo run --release
 ```
 
-**Signing in to Google Drive** needs an OAuth client, which is not in this repository. Without one
-everything else works and *Connect Google Drive* says what is missing. To make one, in the
+**Signing in to Google Drive** needs an OAuth client, which is not in this repository. A player using a
+build without one makes their own and pastes its client ID and secret in *Settings > Cloud* ("Add your
+Google key to connect", with buttons to the two Google pages); it is saved on that PC only, the secret
+in `secrets.json`, and `--storage-connect` uses it too. A key saved there wins over a built-in one. To
+make one, in the
 [Google Cloud console](https://console.cloud.google.com/): enable the *Google Drive API*, set up the
 consent screen with the scope `.../auth/drive.file`, publish it ("In production"; while it is in
 "Testing", Google ends every sign-in after 7 days), and create an OAuth client of the type **Desktop app**
@@ -536,9 +567,14 @@ hand from the Actions tab on a branch, the release workflow builds and smoke-tes
 ## Testing
 
 ```bash
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo build --release -p save-notes --target wasm32-unknown-unknown
+cargo test --workspace --all-features
 ```
+
+The workspace is the app, `crates/savevault-plugin-api` (the plugin contract),
+`crates/plugin-index` (the plugin list tool) and the plugins in `plugins/`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 198 tests: 137 unit tests next to the code (patterns, templates, database, heuristics, mods,
 watcher, archive safety, git helpers and the bundled-git lookup, launchers, RetroArch/KBM + bridge, save editor, Steam

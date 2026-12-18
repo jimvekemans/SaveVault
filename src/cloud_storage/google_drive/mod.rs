@@ -11,8 +11,8 @@ mod sign_in;
 mod store;
 
 use super::{
-    BackupStore, SignInSession, StorageAccount, StorageError, StorageProvider,
-    StorageProviderKind,
+    BackupStore, OAuthClient, SignInSession, StorageAccount, StorageError,
+    StorageProvider, StorageProviderKind,
 };
 use crate::models::Secret;
 use api::DriveApi;
@@ -24,51 +24,42 @@ const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 pub const CLIENT_ID_VARIABLE: &str = "SAVEVAULT_GOOGLE_CLIENT_ID";
 pub const CLIENT_SECRET_VARIABLE: &str = "SAVEVAULT_GOOGLE_CLIENT_SECRET";
 
-/// SaveVault's own registration with Google (an OAuth client of the type "Desktop app").
-/// Google does not treat the secret of that type as confidential: every copy of a desktop
-/// program holds it, and it opens nothing without the player's sign-in.
-#[derive(Debug, Clone, Default)]
-pub struct OAuthClient {
-    pub id: String,
-    pub secret: Secret,
+/// SaveVault's own registration with Google: the environment, then what this copy was
+/// built with. Empty when it has neither.
+fn built_in_client() -> OAuthClient {
+    let resolve = |variable: &str, built_in: Option<&str>| {
+        [std::env::var(variable).ok(), built_in.map(str::to_string)]
+            .into_iter()
+            .flatten()
+            .map(|value| value.trim().to_string())
+            .find(|value| !value.is_empty())
+            .unwrap_or_default()
+    };
+    OAuthClient {
+        id: resolve(
+            CLIENT_ID_VARIABLE,
+            option_env!("SAVEVAULT_GOOGLE_CLIENT_ID"),
+        ),
+        secret: Secret::new(resolve(
+            CLIENT_SECRET_VARIABLE,
+            option_env!("SAVEVAULT_GOOGLE_CLIENT_SECRET"),
+        )),
+    }
 }
 
-impl OAuthClient {
-    /// The environment wins over what the release was built with.
-    fn from_environment() -> Self {
-        let resolve = |variable: &str, built_in: Option<&str>| {
-            [std::env::var(variable).ok(), built_in.map(str::to_string)]
-                .into_iter()
-                .flatten()
-                .map(|value| value.trim().to_string())
-                .find(|value| !value.is_empty())
-                .unwrap_or_default()
-        };
-        Self {
-            id: resolve(
-                CLIENT_ID_VARIABLE,
-                option_env!("SAVEVAULT_GOOGLE_CLIENT_ID"),
-            ),
-            secret: Secret::new(resolve(
-                CLIENT_SECRET_VARIABLE,
-                option_env!("SAVEVAULT_GOOGLE_CLIENT_SECRET"),
-            )),
-        }
-    }
-
-    fn check(&self) -> Result<(), StorageError> {
-        let missing = if self.id.is_empty() {
-            CLIENT_ID_VARIABLE
-        } else if self.secret.is_blank() {
-            CLIENT_SECRET_VARIABLE
-        } else {
-            return Ok(());
-        };
-        Err(StorageError::NotSetUp {
+/// The player's own key when they made a whole one, else the built-in one, else why neither
+/// can be used.
+fn choose_client<'a>(
+    own: Option<&'a OAuthClient>,
+    built_in: &'a OAuthClient,
+) -> Result<&'a OAuthClient, StorageError> {
+    own.filter(|client| client.is_complete())
+        .or_else(|| built_in.is_complete().then_some(built_in))
+        .ok_or(StorageError::KeyNeeded {
             provider: PROVIDER,
-            missing,
+            id_variable: CLIENT_ID_VARIABLE,
+            secret_variable: CLIENT_SECRET_VARIABLE,
         })
-    }
 }
 
 /// Where Google answers; a test stands in a server of its own.
@@ -122,7 +113,7 @@ pub struct GoogleDrive {
 impl GoogleDrive {
     pub fn from_environment() -> Self {
         Self {
-            client: OAuthClient::from_environment(),
+            client: built_in_client(),
             endpoints: Endpoints::google(),
         }
     }
@@ -133,12 +124,16 @@ impl StorageProvider for GoogleDrive {
         PROVIDER
     }
 
+    fn has_built_in_client(&self) -> bool {
+        self.client.is_complete()
+    }
+
     fn sign_in(
         &self,
         session: &SignInSession<'_>,
     ) -> Result<StorageAccount, StorageError> {
-        self.client.check()?;
-        let credential = sign_in::ask_player(&self.client, &self.endpoints, session)?;
+        let client = choose_client(session.own_client, &self.client)?;
+        let credential = sign_in::ask_player(client, &self.endpoints, session)?;
         let secret = credential.to_secret();
         let label =
             DriveApi::new(credential, self.endpoints.clone()).account_label()?;
@@ -172,14 +167,52 @@ mod tests {
         let session = SignInSession {
             open_page: &|_| panic!("no page may open"),
             stop_requested: &|| false,
+            own_client: None,
         };
 
         let refused = drive.sign_in(&session).unwrap_err();
 
         assert!(
+            matches!(refused, StorageError::KeyNeeded { .. }),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains("Settings > Cloud"),
+            "{refused}"
+        );
+        assert!(
             refused.to_string().contains(CLIENT_ID_VARIABLE),
             "{refused}"
         );
+    }
+
+    fn key(id: &str) -> OAuthClient {
+        OAuthClient {
+            id: id.into(),
+            secret: Secret::new("secret"),
+        }
+    }
+
+    #[test]
+    fn the_players_own_key_wins_over_the_built_in_one() {
+        let own = key("mine");
+        let built_in = key("built-in");
+        assert_eq!(choose_client(Some(&own), &built_in).unwrap().id, "mine");
+        assert_eq!(choose_client(None, &built_in).unwrap().id, "built-in");
+    }
+
+    #[test]
+    fn a_half_entered_own_key_falls_back_to_the_built_in_one() {
+        let half = OAuthClient {
+            id: "mine".into(),
+            secret: Secret::default(),
+        };
+        let built_in = key("built-in");
+        assert_eq!(
+            choose_client(Some(&half), &built_in).unwrap().id,
+            "built-in"
+        );
+        assert!(choose_client(Some(&half), &OAuthClient::default()).is_err());
     }
 
     #[test]

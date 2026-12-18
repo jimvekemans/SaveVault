@@ -26,10 +26,17 @@ jobs:
           rustup update stable
           rustup default stable
           rustup component add clippy rustfmt
+          # Plugin modules are WebAssembly (docs/PLUGINS.md).
+          rustup target add wasm32-unknown-unknown
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p savevault-plugin-api -p save-notes --features savevault-plugin-api/guest --target wasm32-unknown-unknown -- -D warnings
       - name: Tests
         # --no-fail-fast: one failing test binary must not hide the failures in the others.
-        run: cargo test --locked --no-fail-fast
+        # The example plugin is built first so tests/plugin_tests.rs runs it in the sandbox.
+        run: |
+          cargo build --locked --release -p save-notes --target wasm32-unknown-unknown
+          cargo test --locked --no-fail-fast --workspace --all-features

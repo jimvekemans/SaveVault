@@ -59,6 +59,64 @@ pub struct StorageAccount {
     pub credential: Secret,
 }
 
+/// A registration with an OAuth provider (for Google, a client of the type "Desktop app").
+/// Either built into SaveVault or made by the player and pasted in Settings > Cloud. Google
+/// does not treat the secret of a desktop client as confidential: it opens nothing without
+/// the player's own sign-in. It is still kept in `secrets.json`, never in `config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClient {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Secret::is_blank")]
+    pub secret: Secret,
+}
+
+impl OAuthClient {
+    pub fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty() && !self.secret.is_blank()
+    }
+}
+
+/// Why a pasted Google key was not saved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GoogleKeyProblem {
+    #[error("Paste both the client ID and the client secret.")]
+    Incomplete,
+    #[error(
+        "That is not a client ID: Google's end in \"{GOOGLE_CLIENT_ID_SUFFIX}\". Copy it again from the key's page."
+    )]
+    NotAClientId,
+    #[error(
+        "The client ID and the secret look swapped: the ID is the one ending in \"{GOOGLE_CLIENT_ID_SUFFIX}\"."
+    )]
+    Swapped,
+}
+
+/// How every Google OAuth client ID ends.
+pub const GOOGLE_CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
+
+/// Turns what the player pasted into a Google key, or says what is wrong with it.
+pub fn standardize_google_key(
+    client_id: &str,
+    client_secret: &str,
+) -> Result<OAuthClient, GoogleKeyProblem> {
+    // Pasting from a web page often brings spaces or a line break along.
+    let id: String = client_id.split_whitespace().collect();
+    let secret: String = client_secret.split_whitespace().collect();
+    if id.is_empty() || secret.is_empty() {
+        return Err(GoogleKeyProblem::Incomplete);
+    }
+    if secret.ends_with(GOOGLE_CLIENT_ID_SUFFIX) {
+        return Err(GoogleKeyProblem::Swapped);
+    }
+    if !id.ends_with(GOOGLE_CLIENT_ID_SUFFIX) {
+        return Err(GoogleKeyProblem::NotAClientId);
+    }
+    Ok(OAuthClient {
+        id,
+        secret: Secret::new(secret),
+    })
+}
+
 /// When the desktop app makes a backup by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +170,9 @@ pub struct CloudStorageSettings {
     /// When a backup was last made, or found not to be needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<DateTime<Utc>>,
+    /// The Google key the player made, used to sign in instead of the built-in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_client: Option<OAuthClient>,
 }
 
 fn default_keep() -> u32 {
@@ -126,6 +187,7 @@ impl Default for CloudStorageSettings {
             keep: DEFAULT_KEEP,
             last_backup: None,
             last_checked_at: None,
+            google_client: None,
         }
     }
 }
@@ -188,6 +250,34 @@ impl CloudStorageSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLIENT_ID: &str = "1234-abc.apps.googleusercontent.com";
+
+    #[test]
+    fn a_pasted_google_key_is_trimmed_and_kept() {
+        let key =
+            standardize_google_key(&format!("  {CLIENT_ID}\n"), " GOCSPX-s3cret ")
+                .unwrap();
+        assert_eq!(key.id, CLIENT_ID);
+        assert_eq!(key.secret.expose(), "GOCSPX-s3cret");
+        assert!(key.is_complete());
+    }
+
+    #[test]
+    fn a_google_key_that_is_half_pasted_swapped_or_not_an_id_is_refused() {
+        assert_eq!(
+            standardize_google_key(CLIENT_ID, "  "),
+            Err(GoogleKeyProblem::Incomplete)
+        );
+        assert_eq!(
+            standardize_google_key("GOCSPX-s3cret", CLIENT_ID),
+            Err(GoogleKeyProblem::Swapped)
+        );
+        assert_eq!(
+            standardize_google_key("my-project", "GOCSPX-s3cret"),
+            Err(GoogleKeyProblem::NotAClientId)
+        );
+    }
 
     fn account(label: &str) -> StorageAccount {
         StorageAccount {

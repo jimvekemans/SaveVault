@@ -21,3 +21,14 @@ pub fn quick_http_agent() -> ureq::Agent {
         .build()
         .into()
 }
+
+/// Downloads of program files: a slow line may take minutes, but a server that does not answer
+/// is given up on as quickly as any other request.
+pub fn download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(HTTP_TIMEOUT))
+        .timeout_recv_response(Some(HTTP_TIMEOUT))
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .into()
+}

@@ -1,0 +1,42 @@
+PLUGINS
+=======
+
+What they are:
+  Extra parts for SaveVault, each released and updated on its own. A plugin has up to two
+  parts:
+  - a module: its own tab in the sidebar, drawn with SaveVault's buttons, sliders and
+    spacing. It runs in a sandbox inside SaveVault and can only do what its permissions say;
+  - a helper: a program of its own that SaveVault's features start, outside the sandbox.
+  mouse-look (Mouse look for RetroArch) is a helper; turning on mouse & keyboard controls in
+  Settings > RetroArch installs it.
+
+Where they come from:
+  SaveVault's signed plugin list (plugins.json on the project's "plugins" release). SaveVault
+  checks its signature with the key built into it, refuses a list older than one it has seen,
+  and keeps a downloaded file only if its size and SHA-256 match the list. Installed plugins
+  are checked again every time they are loaded or started.
+
+Permissions, shown before you install and enforced for modules:
+  Reads the save files of your games           a module may list and read save files
+  Changes save files (SaveVault copies first)  a safety copy is made before each change;
+                                               never while the game runs
+  Uses the internet: <hosts>                   HTTPS to those hosts only
+  Runs its own program on your PC: <reason>    the plugin has a helper
+
+Updates:
+  Settings > Plugins looks for updates when it opens, and SaveVault looks once a day when a
+  plugin is installed. Nothing changes without your click. An update that asks for more
+  permissions says so. Plugins update apart from SaveVault and from each other.
+
+On the command line (--plugins lists them with updates and permissions; --remove-plugin
+deletes a plugin and what it kept):
+  save_game_manager --plugins
+  save_game_manager --install-plugin mouse-look
+  save_game_manager --update-plugin mouse-look
+  save_game_manager --remove-plugin mouse-look
+
+Where they are kept:
+  <data folder>/plugins/<id>/ (SAVEVAULT_DATA_DIR, see `help config`): the files, the signed
+  list they were installed from, and the plugin's own settings in data/.
+
+Writing one: docs/PLUGINS.md in SaveVault's repository.

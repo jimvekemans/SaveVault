@@ -1,10 +1,13 @@
 //! Category creation, renaming, deletion panel, and modal dialog.
 
 use crate::app::{GameFilter, SaveVaultApp};
+use crate::ui::FoldBelow;
+use crate::ui::ScrollCap;
 use crate::ui::{
     ActionButton, Badge, ButtonState, Dialog, JizihubPalette, Noun, TrailingActionRow,
     VerticalScroll, glass_frame_2, plural, text_field,
 };
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 
 #[derive(Default)]
@@ -25,9 +28,9 @@ impl SaveVaultApp {
             )
             .color(pal.text_2),
         );
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         self.render_add_category_row(ui);
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
 
         let categories = self.config.all_categories();
         if categories.is_empty() {
@@ -43,7 +46,7 @@ impl SaveVaultApp {
                 .filter(|g| g.has_category(cat))
                 .count();
             self.render_category_item_card(ui, pal, cat, count, &mut mutation);
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
         }
         self.apply_category_mutation(mutation);
     }
@@ -54,7 +57,7 @@ impl SaveVaultApp {
         let mut add_enter = false;
         let mut add_clicked = false;
         TrailingActionRow::new("categories_add_row")
-            .stack_below(320.0)
+            .stack_below(FoldBelow::Standard)
             .show(
                 ui,
                 |ui| {
@@ -103,7 +106,7 @@ impl SaveVaultApp {
             .as_ref()
             .is_some_and(|target| crate::models::categories_match(target, cat));
 
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if is_renaming {
                 self.render_category_rename_row(ui, pal, &mut mutation.rename);
@@ -171,7 +174,7 @@ impl SaveVaultApp {
         let mut cancel = false;
         let valid = crate::models::normalize_category_name(draft).is_some();
         TrailingActionRow::new(("rename_cat", old_name.as_str()))
-            .stack_below(300.0)
+            .stack_below(FoldBelow::Narrow)
             .show(
                 ui,
                 |ui| {
@@ -247,11 +250,11 @@ impl SaveVaultApp {
         let window = Dialog::new("Manage categories").show(ctx, pal, |ui| {
             VerticalScroll::new("manage_categories_scroll")
                 .fit_content()
-                .max_height(Some(380.0))
+                .cap(ScrollCap::Tall)
                 .show(ui, |ui| {
                     self.render_categories_panel(ui, pal);
                 });
-            ui.add_space(10.0);
+            ui.gap(Gap::Group);
             if ActionButton::primary("Done").show(ui, pal).clicked() {
                 done_clicked = true;
             }

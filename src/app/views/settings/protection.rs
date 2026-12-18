@@ -5,10 +5,13 @@ use crate::app::SaveVaultApp;
 use crate::app::views::field_focus;
 use crate::app::views::sync_rate_text;
 use crate::models::{ConflictPolicy, SyncRate};
+use crate::ui::FieldWidth;
 use crate::ui::{
     ActionButton, Badge, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
     UiDensity, combo_box, panel_frame, plural, text_field,
 };
+use crate::ui::{Gap, Spacing};
+use crate::ui::{LabelColumn, ReadableWidth};
 use eframe::egui;
 
 impl SaveVaultApp {
@@ -18,12 +21,12 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
     ) -> SettingsEffects {
         let mut effects = SettingsEffects::default();
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
 
         self.render_auto_protection_card(ui, pal, density, &mut effects);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         self.render_detection_settings_card(ui, pal, density, &mut effects);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         self.render_history_compaction_card(ui, pal, density);
         effects
     }
@@ -44,8 +47,8 @@ impl SaveVaultApp {
                 .show(ui, pal);
 
             FormGrid::new("settings_protection_grid")
-                .label_width(175.0)
-                .max_width(740.0)
+                .label_width(LabelColumn::Standard)
+                .max_width(ReadableWidth::Standard)
                 .show(ui, pal, |rows| {
                     rows.row("This PC is called", |ui| {
                         self.render_machine_name_input(ui, effects);
@@ -58,7 +61,7 @@ impl SaveVaultApp {
                     });
                 });
 
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             if ui
                 .checkbox(
                     &mut self.config.backup_on_game_exit,
@@ -91,7 +94,7 @@ impl SaveVaultApp {
         if ui
             .add(
                 text_field(&mut self.config.machine_name)
-                    .desired_width(ui.available_width().min(320.0)),
+                    .desired_width(FieldWidth::Medium.within(ui)),
             )
             .on_hover_text(
                 "Shown next to snapshots so you can tell your computers apart",
@@ -221,7 +224,7 @@ impl SaveVaultApp {
             {
                 effects.changed = true;
             }
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
             ui.horizontal_wrapped(|ui| {
                 match db_ref {
                     Some(db) => {
@@ -257,7 +260,7 @@ impl SaveVaultApp {
                     update_db_clicked = true;
                 }
             });
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
             ui.label("Never back up, for any game (one pattern per line)");
             let current = self.config.global_exclude_globs.join("\n");
             let text = self.global_excludes_draft.text_mut("global", &current);
@@ -327,7 +330,7 @@ impl SaveVaultApp {
                 }
             });
             if self.compact_confirming {
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 ui.small(
                     egui::RichText::new(format!(
                         "Unlabelled snapshots older than {} cannot be restored one by one afterwards. Your other PCs switch to the shorter history on their next sync; update SaveVault on them first.",

@@ -1152,6 +1152,30 @@ fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
     );
     assert!(kept.prefix_dir.is_some(), "install facts are refreshed");
 
+    // A folder the player chose to keep is not suggested again by the next scan.
+    let mut kept_cfg = machine(tmp.path(), "kept", None);
+    let mut chosen = game(
+        "Red Dead Redemption 2",
+        user("1174180").join("Documents/Rockstar Games"),
+    );
+    chosen.app_id = Some("1174180".into());
+    chosen.detection = Some(save_game_manager::models::DetectionInfo {
+        source: DetectionSource::Manual,
+        confidence: 100,
+        reason: "You chose to keep this folder.".into(),
+        database_title: None,
+    });
+    kept_cfg.games.push(chosen);
+    let rescanned = merge_scan_results(
+        &mut kept_cfg,
+        scan_installed_games(&libs, Some(&db), ConfigRoots::Skip),
+    );
+    assert!(
+        !rescanned
+            .suggestions
+            .contains_key("steam:red_dead_redemption_2")
+    );
+
     // With automatic tracking off, new games are only offered; ignored ones are not even that.
     let mut curated = machine(tmp.path(), "curated", None);
     curated.auto_track_new_games = false;
@@ -1165,6 +1189,15 @@ fn detection_finds_exact_save_locations_from_database_cloud_and_smart_scan() {
     assert!(curated.games.is_empty() && offered.added.is_empty());
     assert_eq!(offered.untracked.len(), 6);
     assert!(!offered.untracked.iter().any(|g| g.id == "steam:cloud_only"));
+    // A declined game is handed back on its own, for Find games to offer when asked to.
+    assert_eq!(
+        offered
+            .declined
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["steam:cloud_only"]
+    );
 
     // Applying the suggestion on request moves it to the precise folder.
     let det = summary.suggestions["steam:red_dead_redemption_2"].clone();
@@ -2093,6 +2126,9 @@ fn games_tracking_the_same_whole_folder_are_reported() {
     assert_eq!(found.len(), 1);
     assert!(found[0].folder.ends_with("emulator/saves"));
     assert_eq!(found[0].games, ["First (Steam)", "Second (Steam)"]);
+    // Each game can be marked: the first two are involved, the third is not.
+    assert!(found[0].involves(&cfg.games[0].id) && found[0].involves(&cfg.games[1].id));
+    assert!(!found[0].involves(&cfg.games[2].id));
 
     // Limiting one of them to its own files resolves it.
     cfg.games[1].sync_selection =

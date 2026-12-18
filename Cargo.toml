@@ -1,10 +1,16 @@
 [package]
 name = "save_game_manager"
-version = "1.0.0-rc.6"
+version = "1.0.0"
 edition = "2024"
 default-run = "save_game_manager"
 description = "SaveVault: automatic game save detection, snapshots, profiles, rollback and two-way sync backed by a private git repository."
 license = "MIT"
+
+[workspace]
+members = [".", "crates/savevault-plugin-api", "crates/plugin-index", "plugins/save-notes"]
+# `cargo build` and `cargo test` at the top cover the app; CI adds `--workspace`.
+default-members = ["."]
+exclude = ["vendor/eframe"]
 
 [[bin]]
 name = "save_game_manager"
@@ -15,6 +21,7 @@ name = "retroarch-mkb-bridge"
 path = "src/bin/retroarch_mkb_bridge.rs"
 
 [dependencies]
+savevault-plugin-api = { path = "crates/savevault-plugin-api" }
 anyhow = "1.0"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -25,6 +32,7 @@ getrandom = "0.4.3"
 globset = "0.4.21"
 hostname = "0.4.2"
 miette = { version = "7.6.0", features = ["fancy"] }
+minisign-verify = "0.3"
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -38,6 +46,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
 ureq = { version = "3.5", features = ["json"] }
 walkdir = "2.5"
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 zeroize = "1.9.2"
 zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
 
@@ -59,3 +68,12 @@ undocumented_unsafe_blocks = "warn"
 fn_params_excessive_bools = "warn"
 dbg_macro = "warn"
 todo = "warn"
+
+[dev-dependencies]
+minisign = "0.11.0"
+wat = "1"
+
+# eframe with one fix: a failed buffer swap of the main window (a brief driver hiccup while the
+# window grows) no longer closes SaveVault. See vendor/eframe/PATCHED.md.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }

@@ -8,6 +8,7 @@ mod git_check;
 mod history;
 mod import;
 mod interrupt;
+mod plugins;
 mod scan;
 mod status;
 mod storage;
@@ -165,6 +166,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("env", include_str!("topics/env.txt")),
     ("secrets", include_str!("topics/secrets.txt")),
     ("storage", include_str!("topics/storage.txt")),
+    ("plugins", include_str!("topics/plugins.txt")),
     ("preview", include_str!("topics/preview.txt")),
     ("exit-codes", include_str!("topics/exit-codes.txt")),
     ("examples", include_str!("topics/examples.txt")),
@@ -217,7 +219,8 @@ DETECTION:
         --import-db <manifest.yaml>   Build the save location database from a local manifest file
 
 RETROARCH & CONTROLS:
-        --launch <GAME>               Launch a RetroArch game directly with its KBM profile
+        --launch <GAME>               Launch a RetroArch game directly (with its KBM profile when
+                                      mouse & keyboard controls are on in Settings > RetroArch)
         --print-udev-rule             Print the udev rule mouse look needs (install it once with sudo)
 
 BACKUP & SYNC:
@@ -239,6 +242,12 @@ BACKUPS IN YOUR CLOUD STORAGE (see `help storage`):
         --storage-list                List the backups in it, from every PC
         --storage-download <BACKUP> <FILE>
                                       Fetch a backup (a name, or latest) to restore with --reinstate
+
+PLUGINS (extra tabs and helpers from SaveVault's signed list; see `help plugins`):
+        --plugins                     List them: installed or not, updates, what each may do
+        --install-plugin <PLUGIN>     Install one (such as mouse-look)
+        --update-plugin <PLUGIN>      Update one, apart from SaveVault and the others
+        --remove-plugin <PLUGIN>      Delete one and what it kept
 
 HISTORY SIZE:
         --compact-history <DAYS>      Fold snapshots older than DAYS into one starting snapshot
@@ -295,8 +304,8 @@ ENVIRONMENT:
                                       ~/.local/share/save_game_manager. For portable setups.
     SAVEVAULT_CONFIG                  Path to config.json (and sibling secrets.json) instead of
                                       the default ~/.config/save_game_manager/config.json.
-    SAVEVAULT_GOOGLE_CLIENT_ID        Google OAuth client (type \"Desktop app\") for --storage-connect;
-    SAVEVAULT_GOOGLE_CLIENT_SECRET    only needed in builds that have none built in.
+    SAVEVAULT_GOOGLE_CLIENT_ID        Google OAuth client (type \"Desktop app\") for --storage-connect,
+    SAVEVAULT_GOOGLE_CLIENT_SECRET    when the build has none and no key is saved in Settings > Cloud.
     SAVEVAULT_SIZE=<WxH>              Initial GUI window size (e.g. 1220x820; minimum 560x480).
     SAVEVAULT_SCREENSHOT=<FILE.ppm>   Capture one GUI frame (read-only config) and exit.
     SAVEVAULT_THEME=dark|light        Theme override during SAVEVAULT_SCREENSHOT captures.
@@ -661,7 +670,7 @@ fn command_help(cmd: &str) -> Option<&'static str> {
     match cmd {
         "-h" | "--help" => Some(HELP),
         "help" => Some(
-            "Usage: save_game_manager help [TOPIC]\n\nShow help topic index or print a specific topic (config, env, secrets, storage, preview, exit-codes, examples, troubleshooting).",
+            "Usage: save_game_manager help [TOPIC]\n\nShow help topic index or print a specific topic (config, env, secrets, storage, plugins, preview, exit-codes, examples, troubleshooting).",
         ),
         other => find_command(other).map(|spec| spec.usage),
     }
@@ -1144,7 +1153,7 @@ mod tests {
         include_str!("version.rs"),
     ];
 
-    pub(super) const DOCUMENTED_COMMANDS: [&str; 41] = [
+    pub(super) const DOCUMENTED_COMMANDS: [&str; 45] = [
         "--help",
         "--version",
         "--minimized",
@@ -1162,6 +1171,10 @@ mod tests {
         "--update-db",
         "--import-db",
         "--print-udev-rule",
+        "--plugins",
+        "--install-plugin",
+        "--update-plugin",
+        "--remove-plugin",
         "--sync-all",
         "--sync-startup",
         "--sync",

@@ -1,0 +1,10 @@
+{
+  "id": "save-notes",
+  "name": "Save notes",
+  "version": "0.1.0",
+  "summary": "Write down where you are in a game, next to the list of its save files.",
+  "api": 1,
+  "module": true,
+  "tab": { "label": "Save notes", "icon": "pencil" },
+  "permissions": { "saves": "read" }
+}

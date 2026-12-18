@@ -7,12 +7,17 @@ use crate::portability::{
     format_repo_entry_summary,
 };
 use crate::sync_engine::human_bytes;
+use crate::ui::FieldWidth;
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
     ScrollWheelBehavior, SectionItem, SectionNotice, SectionPage, SplitHeader,
-    TrailingActionRow, UiDensity, card_title, combo_box, glass_frame_2, panel_frame,
-    plural, text_field,
+    TrailingActionRow, card_title, combo_box, glass_frame_2, panel_frame, plural,
+    text_field,
 };
+use crate::ui::{FoldBelow, LabelColumn, ReadableWidth, RowHeight};
+use crate::ui::{Gap, Spacing};
+use crate::ui::{RowLook, row_frame};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -94,17 +99,17 @@ impl SaveVaultApp {
         let mut browse_fallback = false;
         let mut start_restore = false;
 
-        panel_frame(pal, UiDensity::from_width(ui.available_width())).show(ui, |ui| {
+        panel_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             CardHeader::new("Restore your library on this PC")
                 .subtitle(
                     "Restores your tracked games, save labels, and save folders onto a fresh or reset computer from a SaveVault backup repository.",
                 )
                 .show(ui, pal);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
 
             self.render_reinstate_form(ui, pal, &mut browse_source, &mut browse_fallback);
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
             if ActionButton::primary("Restore all games...")
                 .state(ButtonState::from(!self.busy))
                 .show(ui, pal)
@@ -140,12 +145,12 @@ impl SaveVaultApp {
         browse_fallback: &mut bool,
     ) {
         FormGrid::new("import_recovery_grid")
-            .label_width(160.0)
-            .max_width(800.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 rows.row("Source repository", |ui| {
                     TrailingActionRow::new("recovery_source_row")
-                        .stack_below(300.0)
+                        .stack_below(FoldBelow::Narrow)
                         .show(
                             ui,
                             |ui| {
@@ -167,7 +172,7 @@ impl SaveVaultApp {
 
                 rows.row("Fallback saves folder", |ui| {
                     TrailingActionRow::new("recovery_fallback_row")
-                        .stack_below(300.0)
+                        .stack_below(FoldBelow::Narrow)
                         .show(
                             ui,
                             |ui| {
@@ -194,14 +199,14 @@ impl SaveVaultApp {
         let mut pick = false;
         let mut import: Option<(PathBuf, GameId)> = None;
 
-        panel_frame(pal, UiDensity::from_width(ui.available_width())).show(ui, |ui| {
+        panel_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             CardHeader::new("Import from Ludusavi")
                 .subtitle(
                     "Choose the folder where Ludusavi stores backups. Each game's newest saves are placed into its matching SaveVault game; current saves are zipped first and nothing is deleted.",
                 )
                 .show(ui, pal);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
 
             ui.horizontal_wrapped(|ui| {
                 if ActionButton::primary("Choose backup folder...")
@@ -214,25 +219,24 @@ impl SaveVaultApp {
                 if let Some(folder) = &self.ludusavi_folder {
                     ui.label(
                         egui::RichText::new(folder.display().to_string())
-                            .monospace()
-                            .small()
+                            .small_mono()
                             .color(pal.text_2),
                     );
                 }
             });
 
             if let Some(err) = &self.ludusavi_error {
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 ui.label(egui::RichText::new(err).small().color(pal.warn_fg));
             }
 
             if !self.ludusavi_games.is_empty() {
-                ui.add_space(8.0);
+                ui.gap(Gap::Item);
                 ui.separator();
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
                 for (game, tracked) in &self.ludusavi_games {
                     self.render_ludusavi_game_row(ui, pal, game, tracked.as_ref(), &mut import);
-                    ui.add_space(4.0);
+                    ui.gap(Gap::Tight);
                 }
             }
         });
@@ -262,7 +266,7 @@ impl SaveVaultApp {
                 .map(|t| format!(", {}", t.format("%Y-%m-%d")))
                 .unwrap_or_default()
         );
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Sides::new().shrink_left().show(
                 ui,
@@ -308,19 +312,19 @@ impl SaveVaultApp {
     ) {
         let mut actions = SharedRepoActions::default();
 
-        panel_frame(pal, UiDensity::from_width(ui.available_width())).show(ui, |ui| {
+        panel_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             CardHeader::new("Import from a shared repository")
                 .subtitle(
                     "Inspect another user's repository (Git URL or local clone), browse its commit history and labeled save states, and bring any snapshot into your library.",
                 )
                 .show(ui, pal);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
 
             self.render_shared_repo_source_form(ui, pal, &mut actions);
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
 
-            glass_frame_2(pal).show(ui, |ui| {
+            glass_frame_2(pal, ui.density()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let Some(inspection) = self.import_state.ext_inspection.clone() else {
                     render_shared_repo_empty_guide(ui, pal);
@@ -346,12 +350,12 @@ impl SaveVaultApp {
         let can_inspect =
             !self.busy && !self.import_state.ext_repo_source.trim().is_empty();
         FormGrid::new("import_shared_source_grid")
-            .label_width(150.0)
-            .max_width(800.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 rows.row("Repository URL or folder", |ui| {
                     TrailingActionRow::new("shared_repo_source_row")
-                        .stack_below(360.0)
+                        .stack_below(FoldBelow::Standard)
                         .show(
                             ui,
                             |ui| {
@@ -388,8 +392,8 @@ impl SaveVaultApp {
         actions: &mut SharedRepoActions,
     ) {
         FormGrid::new("shared_repo_target_grid")
-            .label_width(150.0)
-            .max_width(780.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 rows.row("Discovered game", |ui| {
                     self.render_shared_game_combo(ui, inspection);
@@ -411,7 +415,7 @@ impl SaveVaultApp {
             .unwrap_or_default();
 
         self.render_shared_commit_form(ui, pal, &commits, actions);
-        ui.add_space(8.0);
+        ui.gap(Gap::Item);
         ui.horizontal_wrapped(|ui| {
             if ActionButton::primary("Import selected save")
                 .state(ButtonState::from(!self.busy))
@@ -444,7 +448,7 @@ impl SaveVaultApp {
             }
         });
 
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         ui.separator();
         self.render_shared_commit_history(ui, pal, &sel_id, &commits);
     }
@@ -463,7 +467,7 @@ impl SaveVaultApp {
             .unwrap_or_else(|| "Select a game...".to_string());
 
         combo_box("ext_repo_game_select")
-            .width(ui.available_width().clamp(180.0, 460.0))
+            .width(FieldWidth::Long.within(ui))
             .selected_text(selected_summary)
             .show_ui(ui, |ui| {
                 for g in &inspection.games {
@@ -498,8 +502,8 @@ impl SaveVaultApp {
         actions: &mut SharedRepoActions,
     ) {
         FormGrid::new("shared_repo_commit_grid")
-            .label_width(150.0)
-            .max_width(780.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 rows.row("Save state / commit", |ui| {
                     render_shared_commit_combo(
@@ -510,7 +514,7 @@ impl SaveVaultApp {
                 });
                 rows.row("Target store", |ui| {
                     combo_box("ext_target_provider")
-                        .width(180.0_f32.min(ui.available_width()))
+                        .width(FieldWidth::Short.within(ui))
                         .selected_text(
                             self.import_state.ext_target_provider.display_name(),
                         )
@@ -528,12 +532,12 @@ impl SaveVaultApp {
                     ui.add(
                         text_field(&mut self.import_state.ext_custom_label)
                             .hint_text("Keep original or override...")
-                            .desired_width(ui.available_width().min(360.0)),
+                            .desired_width(FieldWidth::Long.within(ui)),
                     );
                 });
                 rows.row("Target save folder", |ui| {
                     TrailingActionRow::new("ext_target_dir_row")
-                        .stack_below(380.0)
+                        .stack_below(FoldBelow::Standard)
                         .show(
                             ui,
                             |ui| {
@@ -572,7 +576,7 @@ impl SaveVaultApp {
                 self.import_state.ext_selected_commit = None;
             }
         });
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         if commits.is_empty() {
             ui.small(
                 egui::RichText::new("No commits found for this game.")
@@ -586,7 +590,7 @@ impl SaveVaultApp {
             if render_shared_commit_card(ui, pal, sel_id, c, selected).clicked() {
                 self.import_state.ext_selected_commit = Some(c.commit_hash.clone());
             }
-            ui.add_space(3.0);
+            ui.gap(Gap::Tight);
         }
     }
 
@@ -622,14 +626,14 @@ impl SaveVaultApp {
         let mut browse_target = false;
         let mut import_req: Option<OnlineSaveImportRequest> = None;
 
-        panel_frame(pal, UiDensity::from_width(ui.available_width())).show(ui, |ui| {
+        panel_frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             CardHeader::new("Import a downloaded save")
                 .subtitle(
                     "Bring a downloaded save file, folder, or .zip / .tar.gz archive into an existing or new game. Optionally back up current saves first.",
                 )
                 .show(ui, pal);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
 
             self.render_online_save_form(
                 ui,
@@ -638,12 +642,12 @@ impl SaveVaultApp {
                 &mut pick_folder,
                 &mut browse_target,
             );
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             ui.checkbox(
                 &mut self.import_state.online_backup_existing,
                 "Create a \"Pre-import backup\" snapshot of current saves first",
             );
-            ui.add_space(8.0);
+            ui.gap(Gap::Item);
 
             let can_import = !self.busy
                 && !self.import_state.online_source_path.trim().is_empty()
@@ -695,12 +699,12 @@ impl SaveVaultApp {
         browse_target: &mut bool,
     ) {
         FormGrid::new("import_online_save_grid")
-            .label_width(155.0)
-            .max_width(800.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 rows.row("Save file or archive", |ui| {
                     TrailingActionRow::new("online_source_row")
-                        .stack_below(380.0)
+                        .stack_below(FoldBelow::Standard)
                         .show(
                             ui,
                             |ui| {
@@ -731,12 +735,12 @@ impl SaveVaultApp {
                     ui.add(
                         text_field(&mut self.import_state.online_game_name)
                             .hint_text("Name shown in your library")
-                            .desired_width(ui.available_width().min(380.0)),
+                            .desired_width(FieldWidth::Long.within(ui)),
                     );
                 });
                 rows.row("Game store", |ui| {
                     combo_box("online_import_provider")
-                        .width(180.0_f32.min(ui.available_width()))
+                        .width(FieldWidth::Short.within(ui))
                         .selected_text(self.import_state.online_provider.display_name())
                         .show_ui(ui, |ui| {
                             for &p in Provider::all() {
@@ -750,7 +754,7 @@ impl SaveVaultApp {
                 });
                 rows.row("Target save folder", |ui| {
                     TrailingActionRow::new("online_target_dir_row")
-                        .stack_below(300.0)
+                        .stack_below(FoldBelow::Narrow)
                         .show(
                             ui,
                             |ui| {
@@ -775,7 +779,7 @@ impl SaveVaultApp {
                     ui.add(
                         text_field(&mut self.import_state.online_label)
                             .hint_text("e.g. Pre-boss, 100% completion")
-                            .desired_width(ui.available_width().min(280.0)),
+                            .desired_width(FieldWidth::Medium.within(ui)),
                     );
                 });
             });
@@ -791,7 +795,7 @@ impl SaveVaultApp {
             .unwrap_or_else(|| "Create a new game entry".to_string());
 
         combo_box("online_import_target_game")
-            .width(ui.available_width().clamp(180.0, 420.0))
+            .width(FieldWidth::Long.within(ui))
             .selected_text(existing_text)
             .show_ui(ui, |ui| {
                 if ui
@@ -827,14 +831,14 @@ impl SaveVaultApp {
 
 fn render_shared_repo_empty_guide(ui: &mut egui::Ui, pal: &JizihubPalette) {
     card_title(ui, pal, "Ready to inspect");
-    ui.add_space(4.0);
+    ui.gap(Gap::Tight);
     ui.label(
         egui::RichText::new(
             "Enter a repository URL or pick a local clone above and click \"Inspect\".",
         )
         .color(pal.text_2),
     );
-    ui.add_space(4.0);
+    ui.gap(Gap::Tight);
     for tip in [
         "1. Discovered games and stores from that repository appear here.",
         "2. Browse the full commit timeline, save-state labels, and file counts for each game.",
@@ -865,7 +869,7 @@ fn render_shared_commit_combo(
             .unwrap_or_else(|| hash.clone()),
     };
     combo_box("ext_repo_commit_select")
-        .width(ui.available_width().clamp(180.0, 460.0))
+        .width(FieldWidth::Long.within(ui))
         .selected_text(current_commit_label)
         .show_ui(ui, |ui| {
             ui.selectable_value(selected_commit, None, "Latest");
@@ -888,22 +892,12 @@ fn render_shared_commit_card(
     c: &crate::models::CommitInfo,
     selected: bool,
 ) -> egui::Response {
-    let frame = egui::Frame::new()
-        .fill(if selected {
-            pal.accent_soft
-        } else {
-            pal.glass_1
-        })
-        .stroke(egui::Stroke::new(
-            1.0,
-            if selected {
-                pal.accent_border
-            } else {
-                pal.border_glass
-            },
-        ))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 5));
+    let look = if selected {
+        RowLook::Selected
+    } else {
+        RowLook::Striped
+    };
+    let frame = row_frame(pal, ui.density(), look);
     frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -913,8 +907,8 @@ fn render_shared_commit_card(
                 sel_id.as_str(),
                 c.commit_hash.as_str(),
             ))
-            .row_height(22.0)
-            .stack_below(300.0)
+            .row_height(RowHeight::Dense)
+            .stack_below(FoldBelow::Narrow)
             .wheel(ScrollWheelBehavior::VerticalParent)
             .show(
                 ui,

@@ -78,6 +78,10 @@ jobs:
           "$appimage" --version
           "$appimage" --check-git https://github.com/${{ github.repository }} | tee check-git.txt
           grep -q '^Git: bundled git' check-git.txt
+          # Plugins are released on their own (plugins.yml): none is inside the AppImage.
+          "$appimage" --appimage-extract >/dev/null
+          test -z "$(find squashfs-root -name 'retroarch-mkb-bridge*')"
+          rm -rf squashfs-root
           # As AppImageHub's test does: start under X11 with no network; it must still be
           # running after 20 seconds (timeout's exit code 124), not exit with an error.
           # The X server runs outside the offline namespace; the app reaches it through the
@@ -199,12 +203,34 @@ jobs:
           cat > notes.md <<EOF
           SaveVault ${version}
 
-          **New in this version**: every page, menu and dialog of the window now follows one layout, in
-          light and dark and down to a narrow window. After a scan that finds nothing new, the status
-          bar says "Ready." again. Settings › Cloud & sync has a new card for complete backups in your
-          own cloud storage, starting with Google Drive. **Signing in to Google Drive does not work in
-          these downloads yet**: they are built without the Google client it needs, and the button says
-          so. Everything else, including sync through GitHub, works without it.
+          **SaveVault 1.0.0**, the first release out of the release-candidate stage.
+
+          **New since 1.0.0-rc.5**
+          - A calmer window: one sidebar with your games, the Nunito font, warm light and dark
+            themes, and layouts that fold instead of being cut off on a narrow window. The
+            sidebar can be collapsed to icons and dragged wider; the save editor's file list and
+            the games list have a divider you can drag.
+          - Complete backups in your own cloud storage, starting with Google Drive (Settings ›
+            Cloud & sync). These downloads have no built-in Google client: the card walks you
+            through creating your own key in a few minutes and pasting it in.
+          - Plugins (Settings › Plugins): extra tabs and helpers, each released and updated on its
+            own, checked against a signed list, and shown with a plug icon. A plugin's tab runs in a
+            sandbox and can only do what its card says.
+          - RetroArch mouse & keyboard controls are now off until you turn them on (Settings ›
+            RetroArch). Setups that already used them keep them on. **Mouse look is no longer inside
+            the AppImage**: it comes as the Mouse look plugin, offered in Settings › Plugins once it
+            is published.
+          - "Don't ask again" for games SaveVault finds and for better save folders, remembered and
+            undoable (Settings › Stores; a game's Folders tab keeps the database's folder at hand).
+            Games that back up the same whole folder are marked with "!".
+          - The window no longer closes when the graphics driver briefly runs out of memory while
+            it is resized (seen with NVIDIA under Wayland), and every crash or clean exit is noted
+            in the log.
+
+          **Upgrading**: your settings are converted on the first start; an older SaveVault cannot
+          open them afterwards. From 1.0.0-rc.4 or earlier, update every PC that shares a repository
+          together: older versions do not keep the list of what was deleted and can hand a deleted
+          item back to a PC that has not synced yet.
 
           **Linux**: \`SaveVault-${version}-x86_64.AppImage\`. Make it executable and run it. Built on
           Ubuntu 22.04, so it runs there and on newer distributions. Settings › "Show SaveVault in
@@ -216,15 +242,6 @@ jobs:
           **macOS**: \`SaveVault-${version}-macos-universal.dmg\` (Apple silicon and Intel). Not yet
           tested on a real Mac, and signed ad hoc only: the first time, right-click the app and
           choose Open.
-
-          **Upgrading from 1.0.0-rc.4 or earlier**: every PC that shares one repository needs this
-          version. It adds a list of what was deleted (profiles, games, labels, version pins) to the
-          catalog and a name for every history rewrite, so edits and deletions reach the other PCs.
-          An older version rewrites the catalog without that list and can hand a deleted item back
-          to a PC that has not synced yet; update all PCs together. SaveVault also now refuses a
-          repository folder that holds other files of yours and no git repository (such as
-          \`~/Documents\`) or whose \`.git\` is damaged; choose an empty folder for the repository
-          in Settings › Cloud if you see that message.
 
           Every package includes git, so nothing else needs installing. Signing in to GitHub with
           an SSH key uses the system's OpenSSH (built into Windows 10/11 and macOS).

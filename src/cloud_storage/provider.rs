@@ -1,7 +1,7 @@
 //! The two ports a storage provider implements, and the registry of the ones there are.
 
 use super::google_drive::GoogleDrive;
-use super::{StorageAccount, StorageError, StorageProviderKind};
+use super::{OAuthClient, StorageAccount, StorageError, StorageProviderKind};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::path::Path;
@@ -10,6 +10,11 @@ use std::sync::Arc;
 /// A cloud storage service: signs the player in and opens their storage.
 pub trait StorageProvider: Send + Sync {
     fn kind(&self) -> StorageProviderKind;
+
+    /// Whether this copy of SaveVault can sign in without a key the player made.
+    fn has_built_in_client(&self) -> bool {
+        true
+    }
 
     /// Lets the player sign in (in their browser) and returns the account to remember.
     fn sign_in(
@@ -29,6 +34,9 @@ pub struct SignInSession<'a> {
     /// Shows the player this address, in their browser.
     pub open_page: &'a dyn Fn(&str),
     pub stop_requested: &'a dyn Fn() -> bool,
+    /// The key the player made for this provider, if they made one. It wins over the
+    /// built-in one.
+    pub own_client: Option<&'a OAuthClient>,
 }
 
 /// The backups in one storage account. Only files SaveVault put there are ever seen.

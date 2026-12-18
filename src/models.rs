@@ -1591,6 +1591,9 @@ pub struct AppConfig {
     /// Games the user removed or declined; scans do not add them again.
     #[serde(default)]
     pub ignored_game_ids: Vec<GameId>,
+    /// Whether the Find games button offers the games in `ignored_game_ids` again.
+    #[serde(default, skip_serializing_if = "DeclinedGames::is_skip")]
+    pub find_declined_games: DeclinedGames,
     /// What was deleted here or on another PC, kept so a catalog written by an older
     /// SaveVault (which drops it) cannot bring the item back (see [`crate::tombstones`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1601,9 +1604,17 @@ pub struct AppConfig {
     /// RetroArch binary name or full path used by the RetroArch game launcher.
     #[serde(default = "default_retroarch_binary")]
     pub retroarch_binary: String,
+    /// Whether SaveVault may add mouse & keyboard controls to RetroArch games. Off (the
+    /// default) leaves RetroArch's files alone and never starts the mouse-look helper.
+    #[serde(default, skip_serializing_if = "MouseKeyboardControls::is_off")]
+    pub mouse_keyboard_controls: MouseKeyboardControls,
     /// Global user-defined labels for Steam accounts, keyed by canonical 32-bit Steam AccountID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub steam_account_labels: BTreeMap<SteamAccountId, String>,
+    /// How the player arranged the window: sidebar collapsed or not, and the widths they
+    /// dragged. Kept per PC.
+    #[serde(default, skip_serializing_if = "LayoutChoices::is_default")]
+    pub layout: LayoutChoices,
     /// Global UI scale factor (`0.75..=2.0`, default `1.0`).
     #[serde(
         default = "default_ui_scale",
@@ -1642,6 +1653,74 @@ pub fn default_retroarch_binary() -> String {
 pub enum StoreState {
     On,
     Off,
+}
+
+/// Whether the optional mouse & keyboard controls for RetroArch games are on. They write lines
+/// into RetroArch's per-game settings and run a helper that reads the mouse, so they are opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseKeyboardControls {
+    #[default]
+    Off,
+    On,
+}
+
+impl MouseKeyboardControls {
+    pub fn is_on(self) -> bool {
+        self == MouseKeyboardControls::On
+    }
+
+    pub fn is_off(&self) -> bool {
+        *self == MouseKeyboardControls::Off
+    }
+}
+
+/// What Find games does with games the player said not to offer again. Automatic scans always
+/// skip them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclinedGames {
+    #[default]
+    Skip,
+    Offer,
+}
+
+impl DeclinedGames {
+    pub fn is_skip(&self) -> bool {
+        *self == Self::Skip
+    }
+}
+
+/// Whether the sidebar shows labels and the games list, or only page icons. A narrow window
+/// shows icons whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarChoice {
+    #[default]
+    Full,
+    Icons,
+}
+
+/// What the player chose for the window's layout. Widths are in points and only set once the
+/// player dragged a divider; until then each part uses its own default.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct LayoutChoices {
+    #[serde(default)]
+    pub sidebar: SidebarChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f32>,
+    /// The file list of the save editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_files_width: Option<f32>,
+    /// The games list on the Games page, when it is not in the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub games_list_width: Option<f32>,
+}
+
+impl LayoutChoices {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// How tracked games are laid out inside the save repository.
@@ -1919,7 +1998,7 @@ impl AppConfig {
 }
 
 /// Current on-disk configuration schema.
-pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const CONFIG_SCHEMA_VERSION: u32 = 4;
 
 #[cfg(test)]
 mod tests {
@@ -1958,6 +2037,9 @@ mod tests {
             catalog_tombstones: Vec::new(),
             default_kbm_profile: KbmProfile::default(),
             retroarch_binary: default_retroarch_binary(),
+            mouse_keyboard_controls: MouseKeyboardControls::Off,
+            layout: LayoutChoices::default(),
+            find_declined_games: DeclinedGames::Skip,
             steam_account_labels: BTreeMap::new(),
             ui_scale: DEFAULT_UI_SCALE,
             categories: Vec::new(),
@@ -2027,6 +2109,9 @@ mod tests {
             catalog_tombstones: Vec::new(),
             default_kbm_profile: KbmProfile::default(),
             retroarch_binary: default_retroarch_binary(),
+            mouse_keyboard_controls: MouseKeyboardControls::Off,
+            layout: LayoutChoices::default(),
+            find_declined_games: DeclinedGames::Skip,
             steam_account_labels: BTreeMap::new(),
             ui_scale: DEFAULT_UI_SCALE,
             categories: Vec::new(),
@@ -2095,6 +2180,9 @@ mod tests {
             catalog_tombstones: Vec::new(),
             default_kbm_profile: KbmProfile::default(),
             retroarch_binary: default_retroarch_binary(),
+            mouse_keyboard_controls: MouseKeyboardControls::Off,
+            layout: LayoutChoices::default(),
+            find_declined_games: DeclinedGames::Skip,
             steam_account_labels: BTreeMap::new(),
             ui_scale: DEFAULT_UI_SCALE,
             categories: Vec::new(),

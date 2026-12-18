@@ -1,0 +1,112 @@
+# Releases one plugin, apart from the app (docs/PLUGINS.md, section 7). A tag
+# plugin-<id>-v<version> builds plugins/<id> (its module and its helpers), publishes the files as
+# a release with that tag, adds the version to the signed plugin list (plugins.json on the
+# rolling release "plugins") and signs it again. Started by hand with a plugin id, it only builds.
+name: Plugin release
+
+on:
+  push:
+    tags: ['plugin-*-v*']
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Plugin id (a folder in plugins/)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The oldest Ubuntu LTS in standard support, as for the AppImage: helpers run there too.
+    runs-on: ubuntu-22.04
+    outputs:
+      id: ${{ steps.which.outputs.id }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - name: Which plugin
+        id: which
+        env:
+          TAG: ${{ github.ref_name }}
+          INPUT: ${{ inputs.plugin }}
+        run: |
+          if [[ -n "$INPUT" ]]; then
+            id="$INPUT"
+          else
+            id="$(sed -E 's/^plugin-(.*)-v[0-9][^-]*$/\1/' <<<"$TAG")"
+            version="${TAG##*-v}"
+            manifest_version="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "plugins/$id/plugin.json")"
+            if [[ "$version" != "$manifest_version" ]]; then
+              echo "::error::Tag $TAG does not match version $manifest_version in plugins/$id/plugin.json."
+              exit 1
+            fi
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: scripts/build_plugin.sh "${{ steps.which.outputs.id }}" --out dist/plugin
+      - name: Test
+        run: cargo test --locked --workspace --all-features
+      - uses: actions/upload-artifact@v6
+        with:
+          name: plugin
+          path: dist/plugin
+          if-no-files-found: error
+
+  publish:
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/plugin-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One index update at a time: two plugin releases must not overwrite each other's entry.
+    concurrency: plugin-index
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      - uses: actions/download-artifact@v7
+        with:
+          name: plugin
+          path: dist/plugin
+      - name: Publish the plugin's files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ID: ${{ needs.build.outputs.id }}
+        run: |
+          # Not the repository's "latest" release: that stays the app's (AppImageHub reads it).
+          gh release create "$TAG" dist/plugin/* --verify-tag --latest=false \
+            --title "Plugin ${ID} ${TAG##*-v}" \
+            --notes "Plugin ${ID} for SaveVault. Install it from Settings › Plugins; SaveVault checks these files against its signed plugin list."
+      - name: Add it to the signed plugin list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ID: ${{ needs.build.outputs.id }}
+          PLUGIN_INDEX_SIGNING_KEY: ${{ secrets.PLUGIN_INDEX_SIGNING_KEY }}
+          PLUGIN_INDEX_SIGNING_PASSWORD: ${{ secrets.PLUGIN_INDEX_SIGNING_PASSWORD }}
+        run: |
+          if [[ -z "$PLUGIN_INDEX_SIGNING_KEY" ]]; then
+            echo "::error::The secret PLUGIN_INDEX_SIGNING_KEY is not set (docs/PLUGINS.md, section 7)."
+            exit 1
+          fi
+          gh release view plugins >/dev/null 2>&1 || gh release create plugins --latest=false \
+            --title "SaveVault plugin list" \
+            --notes "The signed list of SaveVault plugins (plugins.json, plugins.json.minisig). SaveVault reads it; there is nothing to download here."
+          gh release download plugins --pattern plugins.json --dir index || true
+          tool="cargo run --locked --quiet -p plugin-index --"
+          $tool add index/plugins.json "plugins/$ID/plugin.json" dist/plugin \
+            "https://github.com/$GH_REPO/releases/download/$TAG"
+          $tool sign index/plugins.json
+          key="$(python3 -c 'import re,sys; print(re.search(r"INDEX_PUBLIC_KEY: &str =\s*\"([^\"]+)\"", open(sys.argv[1]).read()).group(1))' src/plugins/index.rs)"
+          $tool verify index/plugins.json "$key"
+          gh release upload plugins index/plugins.json index/plugins.json.minisig --clobber

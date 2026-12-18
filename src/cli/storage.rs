@@ -45,6 +45,7 @@ pub(super) fn run_connect(ctx: &AppContext, args: &[String]) -> CliResult<Exit> 
     let account = ctx.storage_providers().get(kind)?.sign_in(&SignInSession {
         open_page: &show_sign_in_page,
         stop_requested: &interrupt::requested,
+        own_client: config.cloud_storage.google_client.as_ref(),
     })?;
     let label = account.label.clone();
     config.cloud_storage.connect(account);

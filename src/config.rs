@@ -4,8 +4,9 @@ pub use edits::{ConfigEdits, Owner};
 
 use crate::cloud_storage::CloudStorageSettings;
 use crate::models::{
-    AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile, Platform,
-    Provider, RemoteUrl, Secret, SyncRate, default_retroarch_binary,
+    AppConfig, AuthMethod, CONFIG_SCHEMA_VERSION, ConflictPolicy, KbmProfile,
+    MouseKeyboardControls, Platform, Provider, RemoteUrl, Secret, SyncRate,
+    default_retroarch_binary,
 };
 use crate::providers::{default_provider_libraries, scan_provider_libraries};
 use anyhow::{Context, Result};
@@ -62,6 +63,9 @@ pub fn default_config() -> AppConfig {
         catalog_tombstones: Vec::new(),
         default_kbm_profile: KbmProfile::default(),
         retroarch_binary: default_retroarch_binary(),
+        mouse_keyboard_controls: MouseKeyboardControls::Off,
+        layout: crate::models::LayoutChoices::default(),
+        find_declined_games: crate::models::DeclinedGames::Skip,
         steam_account_labels: BTreeMap::new(),
         ui_scale: crate::models::DEFAULT_UI_SCALE,
         categories: Vec::new(),
@@ -152,6 +156,9 @@ struct SecretStore {
     /// The sign-in of the cloud storage that holds backups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_storage_credential: Option<Secret>,
+    /// The secret of the Google key the player made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    google_client_secret: Option<Secret>,
 }
 
 /// True when `url` carries a password or token in its user-info part.
@@ -352,6 +359,11 @@ fn take_secrets(cfg: &mut AppConfig) -> SecretStore {
     {
         store.cloud_storage_credential = Some(std::mem::take(&mut account.credential));
     }
+    if let Some(client) = &mut cfg.cloud_storage.google_client
+        && !client.secret.is_blank()
+    {
+        store.google_client_secret = Some(std::mem::take(&mut client.secret));
+    }
     match &mut cfg.auth {
         AuthMethod::PersonalAccessToken { token, .. } => {
             if !token.is_blank() {
@@ -384,6 +396,11 @@ fn put_secrets(cfg: &mut AppConfig, store: SecretStore) {
         && account.credential.is_blank()
     {
         account.credential = store.cloud_storage_credential.unwrap_or_default();
+    }
+    if let Some(client) = &mut cfg.cloud_storage.google_client
+        && client.secret.is_blank()
+    {
+        client.secret = store.google_client_secret.unwrap_or_default();
     }
     let Some(tok) = store.github_token else {
         return;
@@ -475,10 +492,28 @@ fn migrate_loaded_config(cfg: &mut AppConfig) -> bool {
                     meta.kbm_profile.has_combo_hotkeys();
             }
         }
+        if cfg.schema_version < 4 {
+            // Mouse & keyboard controls became opt-in. A setup that already uses them keeps them.
+            cfg.mouse_keyboard_controls = if uses_mouse_keyboard_controls(cfg) {
+                MouseKeyboardControls::On
+            } else {
+                MouseKeyboardControls::Off
+            };
+        }
         cfg.schema_version = CONFIG_SCHEMA_VERSION;
         changed = true;
     }
     changed
+}
+
+/// Whether a game already has mouse & keyboard controls, or the player changed their template.
+fn uses_mouse_keyboard_controls(cfg: &AppConfig) -> bool {
+    cfg.default_kbm_profile != KbmProfile::default()
+        || cfg
+            .games
+            .iter()
+            .filter_map(|g| g.retroarch.as_ref())
+            .any(|meta| meta.kbm_enabled || meta.kbm_customized)
 }
 
 /// Repairs legacy/broken entries (such as Heroic/Legendary metadata dirs, `save_dir == install_dir`,
@@ -908,6 +943,28 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_players_google_key_keeps_its_secret_out_of_config_json() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut config = default_config();
+        config.cloud_storage.google_client = Some(crate::cloud_storage::OAuthClient {
+            id: "1234-abc.apps.googleusercontent.com".into(),
+            secret: Secret::new("GOCSPX-s3cret"),
+        });
+
+        save_config(&path, &config).unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("1234-abc.apps.googleusercontent.com"));
+        assert!(!on_disk.contains("GOCSPX-s3cret"));
+        let secrets = std::fs::read_to_string(secrets_path_for(&path)).unwrap();
+        assert!(secrets.contains("GOCSPX-s3cret"));
+        let loaded = load_config(&path).unwrap();
+        let key = loaded.cloud_storage.google_client.unwrap();
+        assert_eq!(key.secret.expose(), "GOCSPX-s3cret");
+    }
 
     #[test]
     fn username_only_http_tokens_are_detected_and_redacted() {

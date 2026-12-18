@@ -9,6 +9,8 @@ use crate::ui::{
     SplitHeader, TrailingActionRow, VectorIcon, card_title, glass_frame_2,
     relative_time_human, text_field,
 };
+use crate::ui::{FoldBelow, LabelColumn, ReadableWidth, RowHeight};
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 
 impl SaveVaultApp {
@@ -27,7 +29,7 @@ impl SaveVaultApp {
             )
             .color(pal.text_2),
         );
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         if game.is_placeholder() {
             ui.label("Profiles become available once the game's save folder is known.");
             return;
@@ -46,7 +48,7 @@ impl SaveVaultApp {
 
         for p in &summaries {
             self.render_profile_summary_card(ui, pal, game, p, running, actions);
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
         }
         if running {
             ui.small(
@@ -55,7 +57,7 @@ impl SaveVaultApp {
             );
         }
 
-        ui.add_space(8.0);
+        ui.gap(Gap::Item);
         self.render_new_profile_card(ui, pal, actions);
     }
 
@@ -68,13 +70,13 @@ impl SaveVaultApp {
         running: bool,
         actions: &mut Vec<GameAction>,
     ) {
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let is_busy = self.busy;
             let mut start_rename = false;
             SplitHeader::new(("profile_header", game.id.as_str(), p.id.as_str()))
-                .row_height(28.0)
-                .stack_below(460.0)
+                .row_height(RowHeight::Control)
+                .stack_below(FoldBelow::Wide)
                 .wheel(ScrollWheelBehavior::VerticalParent)
                 .show(
                     ui,
@@ -132,7 +134,7 @@ impl SaveVaultApp {
                 let mut done = false;
                 let mut save_name = false;
                 TrailingActionRow::new(("rename_profile", rid.as_str()))
-                    .stack_below(320.0)
+                    .stack_below(FoldBelow::Standard)
                     .show(
                         ui,
                         |ui| {
@@ -169,19 +171,19 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
         actions: &mut Vec<GameAction>,
     ) {
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_title(ui, pal, "New profile");
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
 
             let new_profile = &mut self.new_profile;
             let mut clear_branch = false;
             let mut create_clicked = false;
             let busy = self.busy;
             FormGrid::new("new_profile_grid")
-                .label_width(72.0)
-                .max_width(560.0)
-                .compact_below(400.0)
+                .label_width(LabelColumn::Narrow)
+                .max_width(ReadableWidth::Narrow)
+                .compact_below(FoldBelow::Wide)
                 .show(ui, pal, |rows| {
                     rows.row("Name", |ui| {
                         ui.add(

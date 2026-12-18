@@ -14,6 +14,8 @@ use crate::ui::{
     ActionButton, ButtonState, FormGrid, JizihubPalette, TrailingActionRow, card_title,
     combo_box, danger_zone_frame, text_field,
 };
+use crate::ui::{FoldBelow, LabelColumn, ReadableWidth};
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 
 impl SaveVaultApp {
@@ -25,12 +27,12 @@ impl SaveVaultApp {
         actions: &mut Vec<GameAction>,
     ) {
         self.render_game_protection_schedule(ui, pal, game, actions);
-        ui.add_space(12.0);
+        ui.gap(Gap::Group);
         self.render_game_versions_section(ui, pal, game);
-        ui.add_space(12.0);
+        ui.gap(Gap::Group);
         self.render_safety_backups_section(ui, pal, game, actions);
         self.render_trial_history(ui, pal, TrialHistoryView { game, actions });
-        ui.add_space(14.0);
+        ui.gap(Gap::Section);
         render_game_danger_zone(
             ui,
             pal,
@@ -54,7 +56,7 @@ impl SaveVaultApp {
             self.with_game_mut(&id, |g| g.enabled = enabled);
         }
 
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         let mut rate = game.sync_rate_override;
         let mut rate_changed = false;
         let mut choice = game.backup_on_exit;
@@ -62,9 +64,9 @@ impl SaveVaultApp {
         let global_exit = self.config.backup_on_game_exit;
 
         FormGrid::new("game_advanced_schedule_grid")
-            .label_width(160.0)
-            .max_width(640.0)
-            .compact_below(440.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Narrow)
+            .compact_below(FoldBelow::Wide)
             .show(ui, pal, |rows| {
                 rows.row("Check for changes", |ui| {
                     render_game_rate_combo(
@@ -93,7 +95,7 @@ impl SaveVaultApp {
 
         self.render_cross_store_link_checkbox(ui, game);
 
-        ui.add_space(8.0);
+        ui.gap(Gap::Item);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Export saves as .zip...")
@@ -133,7 +135,7 @@ impl SaveVaultApp {
             )
             .color(pal.text_3),
         );
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
 
         let id = game.id.clone();
         let roots = provider_roots_for(&self.config, game.provider);
@@ -143,9 +145,9 @@ impl SaveVaultApp {
         let mut apply_manual = false;
 
         FormGrid::new("game_advanced_versions_grid")
-            .label_width(160.0)
-            .max_width(640.0)
-            .compact_below(440.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Narrow)
+            .compact_below(FoldBelow::Wide)
             .show(ui, pal, |rows| {
                 rows.row("Track versions", |ui| {
                     combo_box("game_version_tracking")
@@ -194,7 +196,7 @@ impl SaveVaultApp {
                         let mut apply_enter = false;
                         let mut apply_click = false;
                         TrailingActionRow::new(("manual_version_row", id.as_str()))
-                            .stack_below(300.0)
+                            .stack_below(FoldBelow::Narrow)
                             .show(
                                 ui,
                                 |ui| {
@@ -438,7 +440,7 @@ fn render_game_danger_zone(
     purge_state: ButtonState,
     actions: &mut Vec<GameAction>,
 ) {
-    danger_zone_frame(pal).show(ui, |ui| {
+    danger_zone_frame(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
             egui::RichText::new("Danger zone")
@@ -451,7 +453,7 @@ fn render_game_danger_zone(
             )
             .color(pal.text_2),
         );
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Stop tracking this game...").clicked() {
                 actions.push(GameAction::Remove);

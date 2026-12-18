@@ -99,11 +99,15 @@ pub fn write_kbm_profiles_registry_at(path: &Path, config: &AppConfig) -> Result
 
 /// Single consistent rule determining whether `config` needs the KBM registry on disk
 /// (either a RetroArch game has KBM enabled, the default template was customized, or the
-/// registry file already exists and should stay synchronized).
+/// registry file already exists and should stay synchronized). With mouse & keyboard
+/// controls off nothing is written.
 pub fn sync_kbm_registry_for_config(
     config_path: &Path,
     config: &AppConfig,
 ) -> Result<Option<PathBuf>> {
+    if !config.mouse_keyboard_controls.is_on() {
+        return Ok(None);
+    }
     let reg_path = kbm_profiles_path_for(config_path);
     let any_kbm_enabled = config.games.iter().any(|g| {
         g.provider == Provider::RetroArch

@@ -1121,14 +1121,47 @@ fn test_import_online_save_file_and_folder_with_pre_backup() {
 }
 
 #[test]
-fn test_jizihub_theme_palettes() {
-    let dark = palette(ThemeMode::Dark);
-    let light = palette(ThemeMode::Light);
-
-    assert_eq!(dark.bg_canvas, Color32::from_rgb(0x0c, 0x0e, 0x12));
-    assert_eq!(dark.accent, Color32::from_rgb(0xff, 0x6a, 0x2b));
-    assert_eq!(light.bg_canvas, Color32::from_rgb(0xe7, 0xdf, 0xd4));
-    assert_eq!(light.accent, Color32::from_rgb(0xd9, 0x4e, 0x14));
+fn the_palettes_keep_text_readable_in_both_themes() {
+    fn luminance(c: Color32) -> f64 {
+        let channel = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (hi, lo) = {
+            let (la, lb) = (luminance(a), luminance(b));
+            if la > lb { (la, lb) } else { (lb, la) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let pal = palette(mode);
+        for surface in [pal.bg_canvas, pal.sidebar_bg, pal.glass_1] {
+            assert!(contrast(pal.text_1, surface) >= 7.0, "{mode:?} body text");
+            assert!(
+                contrast(pal.text_2, surface) >= 4.5,
+                "{mode:?} secondary text"
+            );
+            assert!(contrast(pal.text_3, surface) >= 3.5, "{mode:?} captions");
+            assert!(
+                contrast(pal.accent_text, surface) >= 4.5,
+                "{mode:?} accent text"
+            );
+            for status in [pal.ok_fg, pal.warn_fg, pal.error_fg] {
+                assert!(contrast(status, surface) >= 4.3, "{mode:?} status text");
+            }
+        }
+        assert!(
+            contrast(pal.accent_contrast, pal.accent) >= 3.5,
+            "{mode:?} label on a filled button"
+        );
+    }
     assert_eq!(ThemeMode::Dark.display_name(), "Dark");
     assert_eq!(ThemeMode::Light.display_name(), "Light");
     assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
@@ -1486,6 +1519,7 @@ fn test_retroarch_platform_save_states_and_kbm_profiles() {
 
     let mut cfg = make_test_config(tmp.path());
     cfg.default_kbm_profile.mouse_sensitivity = 1400.0;
+    cfg.mouse_keyboard_controls = save_game_manager::models::MouseKeyboardControls::On;
     cfg.games.push(black);
     let cfg_path = tmp.path().join("save_game_manager/config.json");
     save_config(&cfg_path, &cfg).unwrap();

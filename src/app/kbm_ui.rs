@@ -7,10 +7,14 @@ use crate::kbm::keys::{
 };
 use crate::kbm::mapping::{builtin_aim_overhaul_presets, resolve_aim_overhaul_preset};
 use crate::models::GameId;
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, CONTROL_HEIGHT, FormGrid, JizihubPalette, PillSelection,
     SegmentedPill, VectorIcon, add_styled_slider, card_title, combo_box, glass_frame_2,
 };
+use crate::ui::{Gap, Spacing};
+use crate::ui::{LabelColumn, ReadableWidth};
+use crate::ui::{MENU_MIN_WIDTH, ScrollCap};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -108,7 +112,7 @@ impl<'a> KbmProfileEditor<'a> {
                 outcome: &mut outcome,
             },
         );
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         render_action_bindings_section(
             ui,
             pal,
@@ -120,7 +124,7 @@ impl<'a> KbmProfileEditor<'a> {
                 outcome: &mut outcome,
             },
         );
-        ui.add_space(10.0);
+        ui.gap(Gap::Group);
         render_hotkeys_section(
             ui,
             pal,
@@ -327,7 +331,7 @@ fn render_mouse_aim_card(
     let active_preset =
         resolve_aim_overhaul_preset(hint, profile.aiming_preset_id.as_deref());
 
-    glass_frame_2(pal).show(ui, |ui| {
+    glass_frame_2(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             card_title(ui, pal, "Mouse aim, DPI & sensitivity");
@@ -336,12 +340,12 @@ fn render_mouse_aim_card(
                 Badge::accent("Aim overhaul on").show(ui, pal);
             }
         });
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
 
         let aim_grid_salt = format!("{id_salt}_kbm_aim_grid");
         FormGrid::new(&aim_grid_salt)
-            .label_width(145.0)
-            .max_width(720.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |grid| {
                 grid.row("Mouse DPI", |ui| {
                     render_dpi_row(ui, pal, profile, pointer_down, outcome);
@@ -358,11 +362,11 @@ fn render_mouse_aim_card(
             render_overhaul_dpi_summary(ui, pal, profile, active_preset, outcome);
         }
 
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         ui.separator();
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         render_aim_overhaul_controls(ui, pal, id_salt, profile, active_preset, outcome);
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         render_mouse_behavior_toggles(ui, profile, outcome);
     });
 }
@@ -501,7 +505,7 @@ fn render_overhaul_dpi_summary(
         * (1000.0 / (profile.mouse_sensitivity as f64).max(1.0)))
     .max(0.1);
     let max_cms = max_ips * 2.54;
-    ui.add_space(4.0);
+    ui.gap(Gap::Tight);
     ui.small(
         egui::RichText::new(format!(
             "Hand speed from 0 to {:.1} IPS ({:.0} cm/s) covers 0% to 100% turn speed at {} DPI.",
@@ -554,8 +558,8 @@ fn render_aim_overhaul_controls(
     }
     let grid_salt = format!("{id_salt}_kbm_aim_preset_grid");
     let grid = FormGrid::new(&grid_salt)
-        .label_width(145.0)
-        .max_width(720.0);
+        .label_width(LabelColumn::Standard)
+        .max_width(ReadableWidth::Standard);
     grid.show(ui, pal, |rows| {
         rows.row("Game profile", |ui| {
             let current_label = match profile.aiming_preset_id.as_deref() {
@@ -648,7 +652,7 @@ fn render_action_bindings_section(
         let cat = action.category();
         if cat != current_category {
             if !current_category.is_empty() {
-                ui.add_space(4.0);
+                ui.gap(Gap::Tight);
             }
             ui.strong(cat);
             current_category = cat;
@@ -681,7 +685,7 @@ fn render_hotkeys_section(
     pal: &JizihubPalette,
     ctx: BindingSectionContext<'_>,
 ) {
-    glass_frame_2(pal).show(ui, |ui| {
+    glass_frame_2(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             card_title(ui, pal, "RetroArch hotkeys");
@@ -697,7 +701,7 @@ fn render_hotkeys_section(
             )
             .color(pal.text_3),
         );
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         if ui
             .checkbox(
                 &mut ctx.profile.capture_keyboard,
@@ -732,14 +736,14 @@ fn render_hotkeys_section(
                 .color(pal.warn_fg),
             );
         }
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
 
         let mut hk_category = "";
         for &hk in RetroArchHotkey::all() {
             let cat = hk.category();
             if cat != hk_category {
                 if !hk_category.is_empty() {
-                    ui.add_space(4.0);
+                    ui.gap(Gap::Tight);
                 }
                 ui.strong(cat);
                 hk_category = cat;
@@ -825,7 +829,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
             };
 
             let btn = egui::Button::new(
-                egui::RichText::new(btn_text).monospace().small().color(
+                egui::RichText::new(btn_text).small_mono().color(
                     if is_capturing {
                         pal.accent_contrast
                     } else if current_val.is_empty() {
@@ -875,8 +879,8 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                     .show(ui, pal)
                     .on_hover_text("Pick from a list");
             egui::Popup::menu(&picker).show(|ui| {
-                ui.set_min_width(140.0);
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                ui.set_min_width(MENU_MIN_WIDTH);
+                egui::ScrollArea::vertical().max_height(ScrollCap::Medium.points()).show(ui, |ui| {
                     if ui.selectable_label(current_val.is_empty(), "Not set").clicked() {
                         updated = Some((slot, String::new()));
                     }

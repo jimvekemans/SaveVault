@@ -10,6 +10,9 @@ use crate::ui::{
     combo_box, glass_frame_2, humanize_commit_subject, plural, relative_time_human,
     text_field,
 };
+use crate::ui::{FieldWidth, MENU_MIN_WIDTH};
+use crate::ui::{FoldBelow, RowHeight};
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +58,7 @@ impl SaveVaultApp {
         self.render_timeline_filter_bar(ui, pal, game);
         self.render_timeline_storage_summary(ui, pal, &game.id);
         self.render_timeline_version_checkpoints(ui, pal, game, actions);
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
 
         if self.commits.is_empty() {
             let note = if self.timeline_is_loading() {
@@ -87,7 +90,7 @@ impl SaveVaultApp {
                 large_threshold_bytes,
             );
             self.render_snapshot_card(ui, pal, game, c, state, actions);
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
         }
     }
 
@@ -98,7 +101,7 @@ impl SaveVaultApp {
         game: &GameEntry,
     ) {
         let profile_desc = format!(
-            "Every snapshot of \"{}\". Restoring is always undoable.",
+            "Every snapshot of \"{}\". A restore can always be undone.",
             game.profile_name(&game.active_profile)
         );
         let versions = collect_commit_versions(&self.commits);
@@ -114,14 +117,14 @@ impl SaveVaultApp {
                         render_version_filter_combo(ui, version_filter, &versions);
                     }
                     let search = text_field(filter_buf).hint_text("Search labels...");
-                    ui.add(search.desired_width(180.0));
+                    ui.add(search.desired_width(FieldWidth::Short.points()));
                 },
             );
             return;
         }
         ui.label(intro);
         TrailingActionRow::new("timeline_filter_row")
-            .stack_below(280.0)
+            .stack_below(FoldBelow::Narrow)
             .show(
                 ui,
                 |ui| {
@@ -161,10 +164,10 @@ impl SaveVaultApp {
         if checkpoints.is_empty() {
             return;
         }
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         let can_restore = !self.busy && game.trial.is_none();
         let can_try = can_restore && !self.running.contains(&game.id);
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.small(
                 egui::RichText::new("Protected version checkpoints")
@@ -216,12 +219,12 @@ impl SaveVaultApp {
         let snap_lbl = plural(st.snapshot_count, Noun::SNAPSHOT);
         let summary = if st.snapshot_raw_bytes > st.snapshot_bytes {
             format!(
-                "{snap_lbl} · {} on disk ({} unique uncompressed)",
+                "{snap_lbl} · {} (holding {} of saves)",
                 human_bytes(st.snapshot_bytes),
                 human_bytes(st.snapshot_raw_bytes),
             )
         } else {
-            format!("{snap_lbl} · {} on disk", human_bytes(st.snapshot_bytes))
+            format!("{snap_lbl} · {}", human_bytes(st.snapshot_bytes))
         };
         ui.small(egui::RichText::new(summary).color(pal.text_3))
             .on_hover_text(
@@ -284,7 +287,7 @@ impl SaveVaultApp {
         state: SnapshotRowState,
         actions: &mut Vec<GameAction>,
     ) {
-        glass_frame_2(pal).show(ui, |ui| {
+        glass_frame_2(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let row_out = render_snapshot_header_row(
                 ui,
@@ -333,7 +336,7 @@ impl SaveVaultApp {
         let mut do_clear = false;
         let label_buf = &mut self.editing_label_text;
         TrailingActionRow::new(("snapshot_label_edit", c.commit_hash.as_str()))
-            .stack_below(320.0)
+            .stack_below(FoldBelow::Standard)
             .show(
                 ui,
                 |ui| {
@@ -451,8 +454,8 @@ fn render_snapshot_header_row(
         ctx.game_id.as_str(),
         c.commit_hash.as_str(),
     ))
-    .row_height(28.0)
-    .stack_below(300.0)
+    .row_height(RowHeight::Control)
+    .stack_below(FoldBelow::Narrow)
     .wheel(ScrollWheelBehavior::VerticalParent)
     .show(
         ui,
@@ -543,7 +546,7 @@ fn render_snapshot_more_menu(
     .tone(ButtonTone::Ghost)
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .show(ui, pal, |ui| {
-        ui.set_min_width(180.0);
+        ui.set_min_width(MENU_MIN_WIDTH);
         if ui
             .add_enabled(state.can_try, egui::Button::new("Use temporarily..."))
             .on_hover_text(

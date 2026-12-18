@@ -12,8 +12,9 @@ use crate::detect::{
     merge_scan_results_on, scan_installed_games_on,
 };
 use crate::models::{AccountSync, AppConfig, GameEntry};
+use crate::plugins::{MOUSE_LOOK, MOUSE_LOOK_PROGRAM};
 use crate::providers::{locate_tracked_game, older_game_id};
-use crate::retroarch::{BridgeLifetime, launch_retroarch_game};
+use crate::retroarch::{BridgeLaunch, BridgeLifetime, launch_retroarch_game};
 use crate::steam_accounts::{
     DiscoveredSteamAccount, display_name_of, gather_steam_accounts,
 };
@@ -183,13 +184,25 @@ pub(super) fn run_launch(ctx: &AppContext, args: &[String]) -> CliResult<Exit> {
         .iter()
         .find(|g| g.id == id)
         .context("game vanished")?;
+    let helper = ctx.plugins().helper(MOUSE_LOOK, MOUSE_LOOK_PROGRAM);
     let pid = launch_retroarch_game(
         &config_path,
         &config,
         game,
-        BridgeLifetime::EndsWithRetroArch,
+        BridgeLaunch {
+            helper: helper.as_deref(),
+            lifetime: BridgeLifetime::EndsWithRetroArch,
+        },
     )?;
     outln!("Launched {} in RetroArch (PID {pid}).", game.name);
+    let wants_mouse_look = config.mouse_keyboard_controls.is_on()
+        && game.retroarch.as_ref().is_some_and(|m| m.kbm_enabled);
+    if wants_mouse_look && helper.is_none() {
+        outln!(
+            "Mouse look is off for this run: its plugin is not installed. Install it with \
+             `save_game_manager --install-plugin {MOUSE_LOOK}`."
+        );
+    }
     Ok(Exit::Success)
 }
 

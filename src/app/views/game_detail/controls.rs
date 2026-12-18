@@ -2,12 +2,16 @@
 
 use super::{CommitPersistence, GameAction, RetroArchMetaUpdate};
 use crate::app::kbm_ui::{KbmProfileEditor, KbmProfileTarget, KbmRebindScope};
+use crate::app::plugins_ui::OfferLook;
 use crate::app::{BridgeAction, SaveVaultApp};
-use crate::models::{GameEntry, RetroArchGameMeta};
+use crate::models::{GameEntry, MouseKeyboardControls, RetroArchGameMeta};
+use crate::plugins::MOUSE_LOOK;
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, JizihubPalette, UiDensity, ViewportClass, card_title,
     subcard_frame,
 };
+use crate::ui::{Gap, Spacing};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,9 +68,15 @@ impl SaveVaultApp {
         game: &GameEntry,
         actions: &mut Vec<GameAction>,
     ) {
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
         let Some(mut meta) = game.retroarch.clone() else {
-            render_attach_rom_card(ui, pal, density, actions);
+            render_attach_rom_card(
+                ui,
+                pal,
+                density,
+                self.config.mouse_keyboard_controls,
+                actions,
+            );
             return;
         };
 
@@ -91,7 +101,7 @@ impl SaveVaultApp {
             );
         }
 
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         let mut target = KbmProfileTarget {
             profile: &mut meta.kbm_profile,
             rebind: &mut self.kbm_rebind,
@@ -185,7 +195,7 @@ impl SaveVaultApp {
                 }));
             }
 
-            ui.add_space(4.0);
+            ui.gap(Gap::Tight);
             ui.horizontal_wrapped(|ui| {
                 let reset_lbl = if compact {
                     "Reset to default"
@@ -233,12 +243,30 @@ impl SaveVaultApp {
         demand: KbmBridgeDemand,
     ) {
         use crate::retroarch::BridgeSetup;
+        ui.gap(Gap::Item);
+        let Some(helper) = self.mouse_look_known() else {
+            if cfg!(target_os = "linux") {
+                ui.label(
+                    egui::RichText::new("Mouse look needs the Mouse look plugin.")
+                        .small()
+                        .color(pal.text_2),
+                );
+                self.render_plugin_offer(ui, pal, MOUSE_LOOK, OfferLook::Inline);
+            } else {
+                ui.small(
+                    egui::RichText::new(
+                        "Mouse look needs Linux. Keys and mouse buttons still work through RetroArch.",
+                    )
+                    .color(pal.text_3),
+                );
+            }
+            return;
+        };
         let setup = self
             .bridge_setup
-            .get_or_insert_with(crate::retroarch::check_bridge_setup)
+            .get_or_insert_with(|| crate::retroarch::check_bridge_setup(&helper))
             .clone();
         let mut recheck = false;
-        ui.add_space(6.0);
         match setup {
             BridgeSetup::Ready { keyboards_readable } => {
                 ui.horizontal_wrapped(|ui| {
@@ -282,23 +310,34 @@ impl SaveVaultApp {
     }
 }
 
-fn render_attach_rom_card(
+/// Asks for the game's ROM file, so it can be launched (and, with the optional mouse & keyboard
+/// controls on, given its own bindings).
+pub(super) fn render_attach_rom_card(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
     density: UiDensity,
+    controls: MouseKeyboardControls,
     actions: &mut Vec<GameAction>,
 ) {
+    let (title, body) = match controls {
+        MouseKeyboardControls::On => (
+            "Set up RetroArch launch & controls",
+            "Attach a ROM file so SaveVault can launch this game directly in RetroArch and manage per-game Mouse & Keyboard bindings.",
+        ),
+        MouseKeyboardControls::Off => (
+            "Launch this game from SaveVault",
+            "Attach its ROM file so SaveVault can start it in RetroArch for you.",
+        ),
+    };
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        card_title(ui, pal, "Set up RetroArch launch & controls");
-        ui.label(
-            egui::RichText::new(
-                "Attach a ROM file so SaveVault can launch this game directly in RetroArch and manage per-game Mouse & Keyboard bindings.",
-            )
-            .color(pal.text_2),
-        );
-        ui.add_space(4.0);
-        if ActionButton::primary("Pick ROM file...").show(ui, pal).clicked() {
+        card_title(ui, pal, title);
+        ui.label(egui::RichText::new(body).color(pal.text_2));
+        ui.gap(Gap::Tight);
+        if ActionButton::primary("Pick ROM file...")
+            .show(ui, pal)
+            .clicked()
+        {
             actions.push(GameAction::AttachRetroArchRom);
         }
     });
@@ -310,7 +349,7 @@ fn render_bridge_needs_setup_card(
     reason: &str,
     recheck: &mut bool,
 ) {
-    let density = UiDensity::from_width(ui.available_width());
+    let density = ui.density();
     subcard_frame(pal, density).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -327,8 +366,7 @@ fn render_bridge_needs_setup_card(
         ui.add(
             egui::Label::new(
                 egui::RichText::new(&command)
-                    .monospace()
-                    .small()
+                    .small_mono()
                     .color(pal.text_1),
             )
             .wrap(),

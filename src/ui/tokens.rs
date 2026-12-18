@@ -1,19 +1,65 @@
 //! Color tokens, theme application, surface frames, and typography helpers.
 
 use crate::models::ThemeMode;
+use crate::ui::fonts::{heading_family_in, heading_font};
 use crate::ui::layout::ViewportClass;
-use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Frame, Margin, Stroke, TextStyle, pos2, vec2,
+use crate::ui::sizes::{
+    BAR_RADIUS, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, DIALOG_RADIUS, ROW_RADIUS,
+    STROKE_HAIRLINE, STROKE_ICON, SUBCARD_RADIUS, TextSize, text_styles,
 };
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Stroke, vec2};
 
-/// Responsive spacing and surface density tokens derived from [`ViewportClass`].
+/// The kind of surface a margin pads. Each has one margin per window size in [`UiDensity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inset {
+    /// The content area's distance from the window and sidebar edges.
+    Page,
+    /// Inside the navigation sidebar.
+    Sidebar,
+    /// Inside a card ([`panel_frame`], [`glass_frame_1`]).
+    Card,
+    /// Inside a card nested in a card ([`subcard_frame`], [`glass_frame_2`]).
+    Subcard,
+    /// Inside a notice or banner ([`notice_frame`]).
+    Notice,
+    /// Inside one row of a list or menu.
+    Row,
+    /// Inside a toolbar or filter strip ([`strip_frame`]).
+    Strip,
+    /// Inside a dialog.
+    Dialog,
+}
+
+/// Space between two things, from closest to furthest apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// A label and its caption, a heading and its subtitle.
+    Tight,
+    /// Controls next to or below each other in one group.
+    Item,
+    /// Groups inside one card.
+    Group,
+    /// Cards and page sections.
+    Section,
+}
+
+/// The app's one spacing scale. Every margin and gap comes from here, and depends only on
+/// the window's size, so the same kind of element is spaced the same way on every screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiDensity {
     pub viewport: ViewportClass,
-    pub shell_margin: i8,
-    pub panel_margin: i8,
-    pub subcard_margin: i8,
-    pub section_gap: f32,
+    pub page: Margin,
+    pub sidebar: Margin,
+    pub card: Margin,
+    pub subcard: Margin,
+    pub notice: Margin,
+    pub row: Margin,
+    pub strip: Margin,
+    pub dialog: Margin,
+    pub gap_tight: f32,
+    pub gap_item: f32,
+    pub gap_group: f32,
+    pub gap_section: f32,
     pub control_height: f32,
 }
 
@@ -22,44 +68,139 @@ impl UiDensity {
         match viewport {
             ViewportClass::Compact => Self {
                 viewport,
-                shell_margin: 6,
-                panel_margin: 10,
-                subcard_margin: 8,
-                section_gap: 6.0,
-                control_height: 28.0,
+                page: Margin::symmetric(14, 12),
+                sidebar: Margin::symmetric(8, 12),
+                card: Margin::same(14),
+                subcard: Margin::same(10),
+                notice: Margin::symmetric(12, 10),
+                row: Margin::symmetric(8, 6),
+                strip: Margin::symmetric(6, 4),
+                dialog: Margin::same(18),
+                gap_tight: 3.0,
+                gap_item: 6.0,
+                gap_group: 10.0,
+                gap_section: 14.0,
+                control_height: CONTROL_HEIGHT,
             },
-            ViewportClass::Medium | ViewportClass::Wide => Self {
+            ViewportClass::Medium => Self {
                 viewport,
-                shell_margin: 10,
-                panel_margin: 12,
-                subcard_margin: 10,
-                section_gap: 8.0,
-                control_height: 28.0,
+                page: Margin::symmetric(22, 18),
+                sidebar: Margin::symmetric(12, 16),
+                card: Margin::same(18),
+                subcard: Margin::same(12),
+                notice: Margin::symmetric(16, 12),
+                row: Margin::symmetric(10, 7),
+                strip: Margin::symmetric(8, 6),
+                dialog: Margin::same(22),
+                gap_tight: 4.0,
+                gap_item: 8.0,
+                gap_group: 14.0,
+                gap_section: 18.0,
+                control_height: CONTROL_HEIGHT,
+            },
+            ViewportClass::Wide => Self {
+                viewport,
+                page: Margin::symmetric(30, 22),
+                sidebar: Margin::symmetric(14, 18),
+                card: Margin::same(20),
+                subcard: Margin::same(14),
+                notice: Margin::symmetric(18, 14),
+                row: Margin::symmetric(10, 7),
+                strip: Margin::symmetric(8, 6),
+                dialog: Margin::same(24),
+                gap_tight: 4.0,
+                gap_item: 8.0,
+                gap_group: 16.0,
+                gap_section: 22.0,
+                control_height: CONTROL_HEIGHT,
             },
         }
     }
 
+    /// The scale for a window `width` points wide.
     pub fn from_width(width: f32) -> Self {
         Self::from_viewport(ViewportClass::from_width(width))
     }
 
-    /// Combined left+right stroke and inner margin of a Tier-1 [`panel_frame`].
+    /// The scale for the window `ctx` draws into.
+    pub fn of(ctx: &egui::Context) -> Self {
+        Self::from_width(ctx.content_rect().width())
+    }
+
+    pub fn margin(self, inset: Inset) -> Margin {
+        match inset {
+            Inset::Page => self.page,
+            Inset::Sidebar => self.sidebar,
+            Inset::Card => self.card,
+            Inset::Subcard => self.subcard,
+            Inset::Notice => self.notice,
+            Inset::Row => self.row,
+            Inset::Strip => self.strip,
+            Inset::Dialog => self.dialog,
+        }
+    }
+
+    pub fn gap(self, gap: Gap) -> f32 {
+        match gap {
+            Gap::Tight => self.gap_tight,
+            Gap::Item => self.gap_item,
+            Gap::Group => self.gap_group,
+            Gap::Section => self.gap_section,
+        }
+    }
+
+    /// Column and row gaps of a grid of labels and values.
+    pub fn grid_spacing(self) -> egui::Vec2 {
+        vec2(self.gap_group, self.gap_tight)
+    }
+
+    /// Combined left+right stroke and inner margin of a [`panel_frame`].
     pub fn panel_inset(self) -> f32 {
-        2.0 * (self.panel_margin as f32) + 2.0
+        self.card.sum().x + 2.0
+    }
+
+    /// Sets egui's own spacing between widgets to this scale.
+    pub fn apply_to(self, spacing: &mut egui::style::Spacing) {
+        spacing.item_spacing = vec2(self.gap_item, self.gap_item);
+        spacing.window_margin = self.dialog;
     }
 }
 
-/// Color tokens and geometry translated from `jizihub.tokens.json` and `jizihub.css`.
+/// Spacing from the app's scale, straight from a `Ui`.
+pub trait Spacing {
+    /// The spacing scale for this window.
+    fn density(&self) -> UiDensity;
+    /// Adds `gap` of empty space in the current layout direction.
+    fn gap(&mut self, gap: Gap);
+}
+
+impl Spacing for egui::Ui {
+    fn density(&self) -> UiDensity {
+        UiDensity::of(self.ctx())
+    }
+
+    fn gap(&mut self, gap: Gap) {
+        let space = self.density().gap(gap);
+        self.add_space(space);
+    }
+}
+
+/// The app's colours: warm paper neutrals, one honey accent, and soft status colours.
+///
+/// Surfaces stack from the sidebar (darkest in light mode) through the canvas to the cards,
+/// so a card reads as lifted without a heavy border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JizihubPalette {
     pub mode: ThemeMode,
+    /// The content area behind every page.
     pub bg_canvas: Color32,
-    pub bg_orb_1: Color32,
-    pub bg_orb_2: Color32,
-    pub bg_orb_3: Color32,
-    pub grid_color: Color32,
+    /// The navigation sidebar.
+    pub sidebar_bg: Color32,
+    /// Cards.
     pub glass_1: Color32,
+    /// Cards inside cards, list rows, strips.
     pub glass_2: Color32,
+    /// Floating surfaces: menus, popups.
     pub glass_3: Color32,
     pub glass_hover: Color32,
     pub control_bg: Color32,
@@ -69,6 +210,8 @@ pub struct JizihubPalette {
     pub surface_solid_3: Color32,
     pub border_glass: Color32,
     pub border_strong: Color32,
+    /// The soft drop shadow under cards and dialogs.
+    pub shadow: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
     pub accent_text: Color32,
@@ -83,72 +226,72 @@ pub struct JizihubPalette {
     pub ok_fg: Color32,
 }
 
-/// Returns the `jizihub` colorway palette for the given `ThemeMode`.
+const fn hex(rgb: u32) -> Color32 {
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// Returns the colour palette for the given `ThemeMode`.
 pub fn palette(mode: ThemeMode) -> JizihubPalette {
     match mode {
         ThemeMode::Dark => JizihubPalette {
             mode,
-            // Smoked Obsidian
-            bg_canvas: Color32::from_rgb(0x0c, 0x0e, 0x12),
-            bg_orb_1: Color32::from_rgba_unmultiplied(255, 106, 43, 42),
-            bg_orb_2: Color32::from_rgba_unmultiplied(56, 76, 110, 40),
-            bg_orb_3: Color32::from_rgba_unmultiplied(234, 88, 12, 28),
-            grid_color: Color32::from_rgba_unmultiplied(255, 255, 255, 11),
-            glass_1: Color32::from_rgba_unmultiplied(20, 23, 30, 214),
-            glass_2: Color32::from_rgba_unmultiplied(28, 32, 41, 226),
-            glass_3: Color32::from_rgba_unmultiplied(36, 40, 52, 242),
-            glass_hover: Color32::from_rgba_unmultiplied(52, 58, 74, 236),
-            control_bg: Color32::from_rgba_unmultiplied(44, 49, 63, 232),
-            slider_rail_bg: Color32::from_rgba_unmultiplied(68, 76, 96, 224),
-            surface_solid_1: Color32::from_rgb(0x16, 0x19, 0x20),
-            surface_solid_2: Color32::from_rgb(0x1e, 0x22, 0x2b),
-            surface_solid_3: Color32::from_rgb(0x26, 0x2b, 0x37),
-            border_glass: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-            border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-            accent: Color32::from_rgb(0xff, 0x6a, 0x2b),
-            accent_hover: Color32::from_rgb(0xff, 0x81, 0x4a),
-            accent_text: Color32::from_rgb(0xff, 0x82, 0x4d),
-            accent_soft: Color32::from_rgba_unmultiplied(255, 106, 43, 38),
-            accent_border: Color32::from_rgba_unmultiplied(255, 106, 43, 120),
-            accent_contrast: Color32::from_rgb(0x11, 0x0c, 0x09),
-            text_1: Color32::from_rgb(0xf4, 0xf2, 0xee),
-            text_2: Color32::from_rgb(0xb8, 0xbd, 0xc8),
-            text_3: Color32::from_rgb(0x8c, 0x93, 0xa3),
-            warn_fg: Color32::from_rgb(245, 190, 72),
-            error_fg: Color32::from_rgb(240, 98, 92),
-            ok_fg: Color32::from_rgb(112, 206, 146),
+            // Night tea: warm charcoal, honey accent.
+            bg_canvas: hex(0x1e1c1a),
+            sidebar_bg: hex(0x181614),
+            glass_1: hex(0x262320),
+            glass_2: hex(0x2c2926),
+            glass_3: hex(0x2a2724),
+            glass_hover: hex(0x34302c),
+            control_bg: hex(0x2c2926),
+            slider_rail_bg: hex(0x403b35),
+            surface_solid_1: hex(0x221f1c),
+            surface_solid_2: hex(0x221f1c),
+            surface_solid_3: hex(0x302c28),
+            border_glass: hex(0x332f2a),
+            border_strong: hex(0x433d37),
+            shadow: Color32::from_black_alpha(70),
+            accent: hex(0xe3a35a),
+            accent_hover: hex(0xedb373),
+            accent_text: hex(0xedb777),
+            accent_soft: Color32::from_rgba_unmultiplied(227, 163, 90, 36),
+            accent_border: Color32::from_rgba_unmultiplied(227, 163, 90, 110),
+            accent_contrast: hex(0x241a0f),
+            text_1: hex(0xf1ece5),
+            text_2: hex(0xbdb4a9),
+            text_3: hex(0x958c82),
+            warn_fg: hex(0xe8b25e),
+            error_fg: hex(0xee8a80),
+            ok_fg: hex(0x8cc79a),
         },
         ThemeMode::Light => JizihubPalette {
             mode,
-            // Warm Sandstone
-            bg_canvas: Color32::from_rgb(0xe7, 0xdf, 0xd4),
-            bg_orb_1: Color32::from_rgba_unmultiplied(224, 98, 36, 42),
-            bg_orb_2: Color32::from_rgba_unmultiplied(168, 149, 126, 52),
-            bg_orb_3: Color32::from_rgba_unmultiplied(245, 158, 92, 46),
-            grid_color: Color32::from_rgba_unmultiplied(66, 52, 38, 14),
-            glass_1: Color32::from_rgba_unmultiplied(250, 245, 238, 216),
-            glass_2: Color32::from_rgba_unmultiplied(252, 248, 243, 228),
-            glass_3: Color32::from_rgba_unmultiplied(255, 252, 248, 244),
-            glass_hover: Color32::from_rgba_unmultiplied(238, 229, 218, 246),
-            control_bg: Color32::from_rgba_unmultiplied(228, 219, 208, 238),
-            slider_rail_bg: Color32::from_rgba_unmultiplied(194, 181, 166, 238),
-            surface_solid_1: Color32::from_rgb(0xf4, 0xed, 0xe3),
-            surface_solid_2: Color32::from_rgb(0xfa, 0xf6, 0xf0),
-            surface_solid_3: Color32::from_rgb(0xe9, 0xe0, 0xd4),
-            border_glass: Color32::from_rgba_unmultiplied(72, 54, 38, 28),
-            border_strong: Color32::from_rgba_unmultiplied(72, 54, 38, 58),
-            accent: Color32::from_rgb(0xd9, 0x4e, 0x14),
-            accent_hover: Color32::from_rgb(0xbf, 0x42, 0x0e),
-            accent_text: Color32::from_rgb(0xb8, 0x3d, 0x0b),
-            accent_soft: Color32::from_rgba_unmultiplied(217, 78, 20, 32),
-            accent_border: Color32::from_rgba_unmultiplied(217, 78, 20, 98),
-            accent_contrast: Color32::from_rgb(0xff, 0xfa, 0xf6),
-            text_1: Color32::from_rgb(0x24, 0x1c, 0x15),
-            text_2: Color32::from_rgb(0x52, 0x45, 0x39),
-            text_3: Color32::from_rgb(0x68, 0x5a, 0x4d),
-            warn_fg: Color32::from_rgb(168, 92, 10),
-            error_fg: Color32::from_rgb(185, 42, 36),
-            ok_fg: Color32::from_rgb(32, 128, 72),
+            // Mochi: warm paper, honey accent.
+            bg_canvas: hex(0xfbf9f6),
+            sidebar_bg: hex(0xf4f0ea),
+            glass_1: hex(0xffffff),
+            glass_2: hex(0xf7f3ee),
+            glass_3: hex(0xffffff),
+            glass_hover: hex(0xefe9e1),
+            control_bg: hex(0xffffff),
+            slider_rail_bg: hex(0xe6ded3),
+            surface_solid_1: hex(0xf7f3ee),
+            surface_solid_2: hex(0xffffff),
+            surface_solid_3: hex(0xf1ece5),
+            border_glass: hex(0xece5dc),
+            border_strong: hex(0xddd4c8),
+            shadow: Color32::from_rgba_unmultiplied(92, 70, 40, 18),
+            accent: hex(0xb06c25),
+            accent_hover: hex(0x9e5f1d),
+            accent_text: hex(0x9a5b12),
+            accent_soft: Color32::from_rgba_unmultiplied(196, 128, 52, 30),
+            accent_border: Color32::from_rgba_unmultiplied(176, 108, 37, 90),
+            accent_contrast: hex(0xffffff),
+            text_1: hex(0x2e2a25),
+            text_2: hex(0x6b635a),
+            text_3: hex(0x857c72),
+            warn_fg: hex(0x9a6410),
+            error_fg: hex(0xb4473f),
+            ok_fg: hex(0x3f7d52),
         },
     }
 }
@@ -207,7 +350,7 @@ fn standardize_color_scheme(reply: &str) -> Option<egui::Theme> {
     }
 }
 
-/// Applies `jizihub` typography spacing, semi-rectangular radii, and colorway visuals to `egui`.
+/// Applies the app's typography, spacing, rounded shapes and colours to `egui`.
 pub fn apply_jizihub_theme(ctx: &egui::Context, mode: ThemeMode) {
     let pal = palette(mode);
     let egui_theme = match mode {
@@ -215,270 +358,291 @@ pub fn apply_jizihub_theme(ctx: &egui::Context, mode: ThemeMode) {
         ThemeMode::Light => egui::Theme::Light,
     };
     ctx.set_theme(egui_theme);
+    let heading_family = heading_family_in(ctx);
 
     ctx.style_mut_of(egui_theme, |style| {
-        style.text_styles = [
-            (TextStyle::Heading, FontId::proportional(16.0)),
-            (
-                TextStyle::Name("Heading2".into()),
-                FontId::proportional(14.0),
-            ),
-            (TextStyle::Body, FontId::proportional(13.0)),
-            (TextStyle::Button, FontId::proportional(13.0)),
-            (TextStyle::Small, FontId::proportional(11.5)),
-            (TextStyle::Monospace, FontId::monospace(12.0)),
-        ]
-        .into();
+        style.text_styles = text_styles(&heading_family);
 
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-        style.spacing.button_padding = vec2(10.0, 4.0);
-        style.spacing.interact_size = vec2(36.0, 28.0);
-        style.spacing.window_margin = Margin::same(12);
+        UiDensity::from_viewport(ViewportClass::Medium).apply_to(&mut style.spacing);
+        style.spacing.button_padding = vec2(12.0, 4.0);
+        style.spacing.interact_size = vec2(36.0, CONTROL_HEIGHT);
+        style.spacing.menu_margin = Margin::same(8);
+        style.spacing.icon_width = 16.0;
+        style.spacing.icon_width_inner = 9.0;
+        style.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 6.0,
+            floating_width: 3.0,
+            ..egui::style::ScrollStyle::floating()
+        };
 
         let mut visuals = match mode {
             ThemeMode::Dark => egui::Visuals::dark(),
             ThemeMode::Light => egui::Visuals::light(),
         };
 
+        let control = CornerRadius::same(CONTROL_RADIUS);
+        let shadow = soft_shadow(&pal, 20);
         visuals.override_text_color = Some(pal.text_1);
         visuals.weak_text_color = Some(pal.text_3);
         visuals.panel_fill = pal.bg_canvas;
-        visuals.window_fill = pal.surface_solid_3;
-        visuals.window_stroke = Stroke::new(1.0, pal.border_strong);
-        visuals.window_corner_radius = CornerRadius::same(6);
-        visuals.menu_corner_radius = CornerRadius::same(5);
-        visuals.faint_bg_color = pal.glass_1;
-        visuals.extreme_bg_color = pal.surface_solid_1;
+        visuals.window_fill = pal.glass_1;
+        visuals.window_stroke = Stroke::new(STROKE_HAIRLINE, pal.border_glass);
+        visuals.window_corner_radius = CornerRadius::same(DIALOG_RADIUS);
+        visuals.window_shadow = shadow;
+        visuals.popup_shadow = soft_shadow(&pal, 14);
+        visuals.menu_corner_radius = CornerRadius::same(SUBCARD_RADIUS);
+        visuals.faint_bg_color = pal.glass_2;
+        visuals.extreme_bg_color = pal.surface_solid_2;
         visuals.text_edit_bg_color = Some(pal.surface_solid_2);
-        visuals.code_bg_color = pal.surface_solid_2;
+        visuals.code_bg_color = pal.glass_2;
         visuals.warn_fg_color = pal.warn_fg;
         visuals.error_fg_color = pal.error_fg;
         visuals.hyperlink_color = pal.accent_text;
+        visuals.window_highlight_topmost = false;
 
         visuals.selection.bg_fill = pal.accent_soft;
-        visuals.selection.stroke = Stroke::new(1.0, pal.accent);
+        visuals.selection.stroke = Stroke::new(STROKE_HAIRLINE, pal.accent);
 
-        // Non-interactive borders and text
+        // Non-interactive borders (separators, frames) and text.
         visuals.widgets.noninteractive.bg_fill = pal.glass_1;
-        visuals.widgets.noninteractive.weak_bg_fill = pal.surface_solid_1;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border_glass);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text_2);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+        visuals.widgets.noninteractive.weak_bg_fill = pal.glass_2;
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(STROKE_HAIRLINE, pal.border_glass);
+        visuals.widgets.noninteractive.fg_stroke =
+            Stroke::new(STROKE_HAIRLINE, pal.text_2);
+        visuals.widgets.noninteractive.corner_radius = control;
 
-        // Inactive buttons / controls (contrasting fill so controls & slider rails stand out on glass_2)
+        // Resting buttons and fields: a white face with a hairline outline.
         visuals.widgets.inactive.bg_fill = pal.control_bg;
         visuals.widgets.inactive.weak_bg_fill = pal.control_bg;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_1);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+        visuals.widgets.inactive.bg_stroke =
+            Stroke::new(STROKE_HAIRLINE, pal.border_strong);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(STROKE_HAIRLINE, pal.text_1);
+        visuals.widgets.inactive.corner_radius = control;
+        visuals.widgets.inactive.expansion = 0.0;
 
-        // Hovered buttons / controls
         visuals.widgets.hovered.bg_fill = pal.glass_hover;
         visuals.widgets.hovered.weak_bg_fill = pal.glass_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent_border);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, pal.text_1);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+        visuals.widgets.hovered.bg_stroke =
+            Stroke::new(STROKE_HAIRLINE, pal.border_strong);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(STROKE_ICON, pal.text_1);
+        visuals.widgets.hovered.corner_radius = control;
+        visuals.widgets.hovered.expansion = 0.0;
 
-        // Active / pressed controls.
         // Keep `fg_stroke` on `pal.text_1` because egui derives `Visuals::strong_text_color()`
         // from `widgets.active.text_color()`. Accent text is applied explicitly on accent controls.
         visuals.widgets.active.bg_fill = pal.accent_soft;
         visuals.widgets.active.weak_bg_fill = pal.accent_soft;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5, pal.accent);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5, pal.text_1);
-        visuals.widgets.active.corner_radius = CornerRadius::same(4);
+        visuals.widgets.active.bg_stroke =
+            Stroke::new(STROKE_HAIRLINE, pal.accent_border);
+        visuals.widgets.active.fg_stroke = Stroke::new(STROKE_ICON, pal.text_1);
+        visuals.widgets.active.corner_radius = control;
+        visuals.widgets.active.expansion = 0.0;
 
-        // Open menus / combos
         visuals.widgets.open.bg_fill = pal.glass_3;
         visuals.widgets.open.weak_bg_fill = pal.glass_3;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0, pal.accent_border);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0, pal.text_1);
-        visuals.widgets.open.corner_radius = CornerRadius::same(5);
+        visuals.widgets.open.bg_stroke =
+            Stroke::new(STROKE_HAIRLINE, pal.accent_border);
+        visuals.widgets.open.fg_stroke = Stroke::new(STROKE_HAIRLINE, pal.text_1);
+        visuals.widgets.open.corner_radius = control;
 
         visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
         style.visuals = visuals;
     });
 }
 
-struct RadialOrb {
-    center: egui::Pos2,
-    radius: f32,
-    color: Color32,
+/// A soft, warm drop shadow `blur` pixels wide.
+pub fn soft_shadow(pal: &JizihubPalette, blur: u8) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 2],
+        blur,
+        spread: 0,
+        color: pal.shadow,
+    }
 }
 
-/// Paints the `jizihub` Ambient Orbs + 48px architectural grid across `rect`.
+/// How strongly [`tint`] lays a colour over the surface below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tint {
+    /// The fill of a notice, a danger button or a warning pill.
+    Soft,
+    /// An outline in that colour.
+    Border,
+    /// A filled bar that must read as the colour itself (a slider's track).
+    Strong,
+}
+
+/// `color` made see-through by `strength`. Dark surfaces need a little more of it to show.
+pub fn tint(pal: &JizihubPalette, color: Color32, strength: Tint) -> Color32 {
+    let alpha = match (strength, pal.mode) {
+        (Tint::Soft, ThemeMode::Dark) => 30,
+        (Tint::Soft, ThemeMode::Light) => 22,
+        (Tint::Border, _) => 110,
+        (Tint::Strong, _) => 165,
+    };
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// What a list row is showing, for [`row_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLook {
+    Resting,
+    /// Every other row of a long table, so the eye can follow a line.
+    Striped,
+    Hovered,
+    Selected,
+}
+
+impl RowLook {
+    /// [`RowLook::Striped`] on every other row of a table, counting from 0.
+    pub fn striped_at(index: usize) -> Self {
+        if index % 2 == 1 {
+            Self::Striped
+        } else {
+            Self::Resting
+        }
+    }
+
+    /// [`RowLook::Selected`] for the chosen row, [`RowLook::Resting`] for the others.
+    pub fn chosen_if(selection: crate::ui::PillSelection) -> Self {
+        if selection.is_active() {
+            Self::Selected
+        } else {
+            Self::Resting
+        }
+    }
+}
+
+/// One row of a list: rounded, padded from the spacing scale, filled by what it shows.
+pub fn row_frame(pal: &JizihubPalette, density: UiDensity, look: RowLook) -> Frame {
+    let fill = match look {
+        RowLook::Resting => Color32::TRANSPARENT,
+        RowLook::Striped => pal.glass_2,
+        RowLook::Hovered => pal.glass_hover,
+        RowLook::Selected => pal.accent_soft,
+    };
+    Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(ROW_RADIUS))
+        .inner_margin(density.row)
+}
+
+/// A thin rounded bar painted `share` full of `fill`, for meters and storage bars.
+pub fn paint_bar(painter: &egui::Painter, rect: egui::Rect, share: f32, look: BarLook) {
+    let radius = CornerRadius::same(BAR_RADIUS);
+    painter.rect_filled(rect, radius, look.track);
+    let mut filled = rect;
+    filled.set_width(rect.width() * share.clamp(0.0, 1.0));
+    painter.rect_filled(filled, radius, look.fill);
+}
+
+/// Colours of a [`paint_bar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarLook {
+    pub track: Color32,
+    pub fill: Color32,
+}
+
+/// Paints the calm canvas behind the pages: one flat, warm colour.
 pub fn paint_ambient_backdrop_in(
     painter: &egui::Painter,
     rect: egui::Rect,
     pal: &JizihubPalette,
 ) {
     painter.rect_filled(rect, 0.0, pal.bg_canvas);
-
-    paint_radial_orb(
-        painter,
-        RadialOrb {
-            center: pos2(rect.right() - rect.width() * 0.14, rect.top() + 90.0),
-            radius: 340.0,
-            color: pal.bg_orb_1,
-        },
-    );
-    paint_radial_orb(
-        painter,
-        RadialOrb {
-            center: pos2(rect.left() + rect.width() * 0.14, rect.bottom() - 80.0),
-            radius: 320.0,
-            color: pal.bg_orb_2,
-        },
-    );
-    paint_radial_orb(
-        painter,
-        RadialOrb {
-            center: pos2(rect.left() + rect.width() * 0.45, rect.center().y),
-            radius: 260.0,
-            color: pal.bg_orb_3,
-        },
-    );
-
-    // 48px architectural grid
-    let step = 48.0_f32;
-    let stroke = Stroke::new(1.0, pal.grid_color);
-    let mut x = rect.left();
-    while x <= rect.right() {
-        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], stroke);
-        x += step;
-    }
-    let mut y = rect.top();
-    while y <= rect.bottom() {
-        painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], stroke);
-        y += step;
-    }
 }
 
-/// Paints the `jizihub` Ambient Orbs + 48px architectural grid behind a panel.
+/// Paints the canvas behind a panel.
 pub fn paint_ambient_backdrop(ui: &egui::Ui, pal: &JizihubPalette) {
     paint_ambient_backdrop_in(ui.painter(), ui.max_rect(), pal);
 }
 
-fn paint_radial_orb(painter: &egui::Painter, orb: RadialOrb) {
-    // 16 layered concentric rings give a smooth radial falloff without visible banding in Light mode.
-    let rings = 16;
-    for i in (1..=rings).rev() {
-        let t = i as f32 / rings as f32;
-        let r = orb.radius * t;
-        let falloff = (1.0 - t * 0.85).powi(2);
-        let alpha = ((orb.color.a() as f32) * (0.25 + 0.75 * falloff)
-            / (rings as f32 * 0.45))
-            .clamp(0.0, 255.0) as u8;
-        if alpha == 0 {
-            continue;
-        }
-        let ring_color = Color32::from_rgba_unmultiplied(
-            orb.color.r(),
-            orb.color.g(),
-            orb.color.b(),
-            alpha,
-        );
-        painter.circle_filled(orb.center, r, ring_color);
-    }
-}
-
-/// Responsive Tier-1 outer frosted glass panel (`6px` radius).
+/// A card: the main surface of a page, lifted off the canvas by a soft shadow.
 pub fn panel_frame(pal: &JizihubPalette, density: UiDensity) -> Frame {
     Frame::new()
         .fill(pal.glass_1)
-        .stroke(Stroke::new(1.0, pal.border_glass))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(density.panel_margin))
+        .stroke(Stroke::new(STROKE_HAIRLINE, pal.border_glass))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .shadow(soft_shadow(pal, 12))
+        .inner_margin(density.card)
 }
 
-/// Responsive Tier-2 nested interactive panel (`5px` radius).
+/// A card inside a card: a faint tint, no outline.
 pub fn subcard_frame(pal: &JizihubPalette, density: UiDensity) -> Frame {
     Frame::new()
         .fill(pal.glass_2)
-        .stroke(Stroke::new(1.0, pal.border_glass))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(density.subcard_margin))
+        .corner_radius(CornerRadius::same(SUBCARD_RADIUS))
+        .inner_margin(density.subcard)
 }
 
-/// Compact strip frame for horizontal toolbars, filters, and sub-navigation bars.
-pub fn strip_frame(pal: &JizihubPalette) -> Frame {
-    Frame::new()
-        .fill(pal.glass_1)
-        .stroke(Stroke::new(1.0, pal.border_glass))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 5))
-}
-
-/// Tier-1 outer frosted glass panel (`6px` radius, `12px` margin).
-pub fn glass_frame_1(pal: &JizihubPalette) -> Frame {
-    Frame::new()
-        .fill(pal.glass_1)
-        .stroke(Stroke::new(1.0, pal.border_glass))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(12))
-}
-
-/// Tier-2 nested interactive panel (`5px` radius, `10px` margin).
-pub fn glass_frame_2(pal: &JizihubPalette) -> Frame {
+/// A quiet strip for toolbars, filters and sub-navigation.
+pub fn strip_frame(pal: &JizihubPalette, density: UiDensity) -> Frame {
     Frame::new()
         .fill(pal.glass_2)
-        .stroke(Stroke::new(1.0, pal.border_glass))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(SUBCARD_RADIUS))
+        .inner_margin(density.strip)
 }
 
-/// Tier-3 floating top bar / modal / highlighted card (`5px` radius, `10px` margin, stronger border).
-pub fn glass_frame_3(pal: &JizihubPalette) -> Frame {
+/// A card, padded from the window's spacing scale.
+pub fn glass_frame_1(pal: &JizihubPalette, density: UiDensity) -> Frame {
+    panel_frame(pal, density)
+}
+
+/// A tinted block inside a card.
+pub fn glass_frame_2(pal: &JizihubPalette, density: UiDensity) -> Frame {
+    subcard_frame(pal, density)
+}
+
+/// A highlighted, floating card.
+pub fn glass_frame_3(pal: &JizihubPalette, density: UiDensity) -> Frame {
     Frame::new()
         .fill(pal.glass_3)
-        .stroke(Stroke::new(1.0, pal.border_strong))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(10))
+        .stroke(Stroke::new(STROKE_HAIRLINE, pal.border_glass))
+        .corner_radius(CornerRadius::same(SUBCARD_RADIUS))
+        .shadow(soft_shadow(pal, 12))
+        .inner_margin(density.subcard)
 }
 
-/// Primary page / header heading (`16px` strong `pal.text_1`).
+/// A gentle notice: a tinted card in `tone` with no hard outline.
+pub fn notice_frame(pal: &JizihubPalette, density: UiDensity, tone: Color32) -> Frame {
+    Frame::new()
+        .fill(tint(pal, tone, Tint::Soft))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(density.notice)
+}
+
+/// Page heading ([`TextSize::Title`]).
 pub fn page_title(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
     text: &str,
 ) -> egui::Response {
-    ui.label(
-        egui::RichText::new(text)
-            .size(16.0)
-            .strong()
-            .color(pal.text_1),
-    )
+    let font = heading_font(ui.ctx(), TextSize::Title);
+    ui.label(egui::RichText::new(text).font(font).color(pal.text_1))
 }
 
-/// Section heading (`14.5px`, crisp primary text).
+/// Section heading ([`TextSize::Section`]).
 pub fn section_title(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
     text: &str,
 ) -> egui::Response {
-    ui.label(
-        egui::RichText::new(text)
-            .size(14.5)
-            .strong()
-            .color(pal.text_1),
-    )
+    let font = heading_font(ui.ctx(), TextSize::Section);
+    ui.label(egui::RichText::new(text).font(font).color(pal.text_1))
 }
 
-/// Card sub-heading (`14px`, crisp primary text).
+/// Card heading ([`TextSize::Section`]).
 pub fn card_title(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,
     text: &str,
 ) -> egui::Response {
-    ui.label(
-        egui::RichText::new(text)
-            .size(14.0)
-            .strong()
-            .color(pal.text_1),
-    )
+    let font = heading_font(ui.ctx(), TextSize::Section);
+    ui.label(egui::RichText::new(text).font(font).color(pal.text_1))
 }
 
-/// Muted helper caption (`text_3`).
+/// Muted helper caption ([`TextSize::Caption`], `text_3`).
 pub fn muted_caption(
     ui: &mut egui::Ui,
     pal: &JizihubPalette,

@@ -8,11 +8,16 @@ use crate::app::{
 };
 use crate::auth::{generate_ssh_keypair, public_key_path_for};
 use crate::models::{AppConfig, AuthMethod, RemoteMode, Secret};
+use crate::ui::FieldWidth;
+use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, ButtonState, CardHeader, Disclosure,
     DisclosureState, FormGrid, JizihubPalette, TrailingActionRow, UiDensity,
     card_title, panel_frame, text_field,
 };
+use crate::ui::{FoldBelow, LabelColumn, ReadableWidth};
+use crate::ui::{Gap, Spacing};
+use crate::ui::{STROKE_EMPHASIS, notice_frame};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
@@ -235,18 +240,17 @@ impl SignInFieldHighlight {
         }
     }
 
-    fn frame(self, pal: &JizihubPalette) -> egui::Frame {
+    fn frame(self, pal: &JizihubPalette, density: UiDensity) -> egui::Frame {
+        // The inset keeps unhighlighted fields aligned with the highlighted one.
+        let stroke = |color| egui::Stroke::new(STROKE_EMPHASIS, color);
         match self {
-            Self::MissingField => egui::Frame::new()
-                .fill(pal.accent_soft)
-                .stroke(egui::Stroke::new(1.5, pal.warn_fg))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(8, 6)),
-            Self::SectionInset => egui::Frame::new()
-                .fill(egui::Color32::TRANSPARENT)
-                .stroke(egui::Stroke::new(1.0, egui::Color32::TRANSPARENT))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(8, 6)),
+            Self::MissingField => {
+                notice_frame(pal, density, pal.warn_fg).stroke(stroke(pal.warn_fg))
+            }
+            Self::SectionInset => {
+                notice_frame(pal, density, egui::Color32::TRANSPARENT)
+                    .stroke(stroke(egui::Color32::TRANSPARENT))
+            }
             Self::None => egui::Frame::NONE,
         }
     }
@@ -264,7 +268,9 @@ struct SignInActions {
 
 /// The form every sign-in field sits in, lined up with the repository form above it.
 fn sign_in_form(id_salt: &str) -> FormGrid<'_> {
-    FormGrid::new(id_salt).label_width(165.0).max_width(740.0)
+    FormGrid::new(id_salt)
+        .label_width(LabelColumn::Standard)
+        .max_width(ReadableWidth::Standard)
 }
 
 /// What the sign-in card draws and fills in.
@@ -310,7 +316,7 @@ impl SaveVaultApp {
             (true, true) => CloudBannerState::NeedsCredentials,
             (true, false) => CloudBannerState::ReadyToConnect,
         };
-        let density = UiDensity::from_width(ui.available_width());
+        let density = ui.density();
 
         // The fields edit this draft, not the settings: see [`CloudDraft`].
         let mut draft = self
@@ -319,7 +325,7 @@ impl SaveVaultApp {
             .unwrap_or_else(|| CloudDraft::start(&self.config));
         self.cloud_draft_shown = true;
         self.render_cloud_repo_card(ui, pal, density, banner, &mut draft, &mut effects);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
 
         let mut actions = SignInActions::default();
         self.render_github_sign_in_card(
@@ -335,7 +341,7 @@ impl SaveVaultApp {
         );
         self.settle_cloud_draft(ui, draft, actions.starts_a_job(), &mut effects);
         self.apply_cloud_sign_in_actions(actions);
-        ui.add_space(density.section_gap);
+        ui.add_space(density.gap_section);
         self.render_cloud_storage_card(ui, pal, density, &mut effects.changed);
         effects
     }
@@ -395,7 +401,8 @@ impl SaveVaultApp {
             } else {
                 pal.accent
             };
-            cloud_frame = cloud_frame.stroke(egui::Stroke::new(2.0, stroke_color));
+            cloud_frame =
+                cloud_frame.stroke(egui::Stroke::new(STROKE_EMPHASIS, stroke_color));
         }
 
         let active_repo = connected_cloud_repo_target(&self.config);
@@ -421,7 +428,7 @@ impl SaveVaultApp {
 
             render_cloud_sign_in_banner(ui, pal, banner);
             self.render_cloud_sync_toggles(ui, effects);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             self.render_cloud_repo_form(
                 ui,
                 pal,
@@ -498,8 +505,8 @@ impl SaveVaultApp {
         browse_local_repo: &mut bool,
     ) {
         FormGrid::new("settings_cloud_repo_grid")
-            .label_width(165.0)
-            .max_width(740.0)
+            .label_width(LabelColumn::Standard)
+            .max_width(ReadableWidth::Standard)
             .show(ui, pal, |rows| {
                 if let Some(target) = active_repo {
                     rows.value_row("Connected repository", |ui| {
@@ -511,7 +518,7 @@ impl SaveVaultApp {
                     ui.vertical(|ui| {
                         ui.add(
                             text_field(&mut fields.repo_name)
-                                .desired_width(ui.available_width().min(320.0)),
+                                .desired_width(FieldWidth::Medium.within(ui)),
                         );
                         ExternalLink {
                             label: "Create a new repository on GitHub (github.com/new)",
@@ -524,7 +531,7 @@ impl SaveVaultApp {
                 rows.row("Local repository path", |ui| {
                     ui.vertical(|ui| {
                         TrailingActionRow::new("settings_local_repo_path")
-                            .stack_below(320.0)
+                            .stack_below(FoldBelow::Standard)
                             .show(
                                 ui,
                                 |ui| {
@@ -564,7 +571,7 @@ impl SaveVaultApp {
                             .hint_text(
                                 "Optional instead of GitHub, e.g. /mnt/nas/saves.git",
                             )
-                            .desired_width(ui.available_width().min(420.0)),
+                            .desired_width(FieldWidth::Long.within(ui)),
                     );
                 });
             });
@@ -598,9 +605,9 @@ impl SaveVaultApp {
                 .show(ui, pal);
 
             render_auth_method_selector(&mut fields.auth, ui, effects);
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
             ui.separator();
-            ui.add_space(6.0);
+            ui.gap(Gap::Item);
 
             let mut view = AuthMethodFieldsView {
                 auth: &mut fields.auth,
@@ -614,7 +621,7 @@ impl SaveVaultApp {
             };
             view.show(ui, pal);
 
-            ui.add_space(density.section_gap);
+            ui.add_space(density.gap_section);
             self.render_cloud_connect_actions(ui, pal, actions);
         });
     }
@@ -691,18 +698,8 @@ fn render_cloud_sign_in_banner(
         return;
     }
     let needs_creds = banner == CloudBannerState::NeedsCredentials;
-    egui::Frame::new()
-        .fill(pal.accent_soft)
-        .stroke(egui::Stroke::new(
-            1.0,
-            if needs_creds {
-                pal.warn_fg
-            } else {
-                pal.accent_border
-            },
-        ))
-        .corner_radius(egui::CornerRadius::same(5))
-        .inner_margin(egui::Margin::same(10))
+    let tone = if needs_creds { pal.warn_fg } else { pal.accent };
+    notice_frame(pal, ui.density(), tone)
         .show(ui, |ui| {
             let msg = if needs_creds {
                 "Your local repository has a cloud remote, but SaveVault has no working sign-in for it. Fill in the highlighted GitHub sign-in fields below (or set a custom remote) to resume cloud sync."
@@ -715,7 +712,7 @@ fn render_cloud_sign_in_banner(
                 pal.accent_text
             }));
         });
-    ui.add_space(6.0);
+    ui.gap(Gap::Item);
 }
 
 fn render_auth_method_selector(
@@ -909,7 +906,7 @@ fn render_existing_ssh_fields(
     let highlight =
         SignInFieldHighlight::from_section(fields.highlight_section, key_missing);
     let mut browse_key = false;
-    highlight.frame(pal).show(ui, |ui| {
+    highlight.frame(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if !fields.detected_keys.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -933,7 +930,7 @@ fn render_existing_ssh_fields(
         sign_in_form("existing_ssh_key_form").show(ui, pal, |rows| {
             rows.row("SSH private key", |ui| {
                 TrailingActionRow::new("existing_ssh_key_path")
-                    .stack_below(320.0)
+                    .stack_below(FoldBelow::Standard)
                     .show(
                         ui,
                         |ui| {
@@ -975,7 +972,7 @@ fn render_existing_ssh_fields(
         copied_pub_key: &mut fields.actions.copied_pub_key,
     }
     .show(ui, pal);
-    ui.add_space(6.0);
+    ui.gap(Gap::Item);
     Disclosure::new(
         "cloud_optional_pat_disclosure",
         "Optional: personal access token, to create the private repository for you",
@@ -998,7 +995,7 @@ fn render_existing_ssh_fields(
                 .add(
                     text_field(&mut pat_buf)
                         .password(true)
-                        .desired_width(ui.available_width().min(360.0)),
+                        .desired_width(FieldWidth::Long.within(ui)),
                 )
                 .changed()
             {
@@ -1052,12 +1049,12 @@ fn render_new_ssh_fields(
     let highlight =
         SignInFieldHighlight::from_section(fields.highlight_section, new_key_missing);
     let mut choose_key_loc = false;
-    highlight.frame(pal).show(ui, |ui| {
+    highlight.frame(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         sign_in_form("new_ssh_key_form").show(ui, pal, |rows| {
             rows.row("New key file", |ui| {
                 TrailingActionRow::new("new_ssh_key_path")
-                    .stack_below(320.0)
+                    .stack_below(FoldBelow::Standard)
                     .show(
                         ui,
                         |ui| {
@@ -1085,14 +1082,14 @@ fn render_new_ssh_fields(
             })
         });
 
-        ui.add_space(4.0);
+        ui.gap(Gap::Tight);
         sign_in_form("new_ssh_extras_grid").show(ui, pal, |rows| {
             rows.row("Passphrase (optional)", |ui| {
                 if ui
                     .add(
                         text_field(fields.passphrase.expose_mut())
                             .password(true)
-                            .desired_width(ui.available_width().min(320.0)),
+                            .desired_width(FieldWidth::Medium.within(ui)),
                     )
                     .changed()
                 {
@@ -1109,7 +1106,7 @@ fn render_new_ssh_fields(
                     .add(
                         text_field(&mut pat_buf)
                             .password(true)
-                            .desired_width(ui.available_width().min(320.0)),
+                            .desired_width(FieldWidth::Medium.within(ui)),
                     )
                     .changed()
                 {
@@ -1127,7 +1124,7 @@ fn render_new_ssh_fields(
         let pass_clone = fields.passphrase.clone();
         let pat_clone = fields.pat_for_api.clone();
 
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         ui.horizontal_wrapped(|ui| {
             if ActionButton::secondary("Generate new SSH key pair")
                 .show(ui, pal)
@@ -1213,13 +1210,13 @@ fn render_pat_fields(ui: &mut egui::Ui, pal: &JizihubPalette, fields: PatFields<
     let pat_missing = fields.missing_creds && fields.token.is_blank();
     let highlight =
         SignInFieldHighlight::from_section(fields.highlight_section, pat_missing);
-    highlight.frame(pal).show(ui, |ui| {
+    highlight.frame(pal, ui.density()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let mut verify_clicked = false;
         sign_in_form("pat_token_form").show(ui, pal, |rows| {
             rows.row("Personal access token", |ui| {
                 TrailingActionRow::new("pat_token_input_row")
-                    .stack_below(340.0)
+                    .stack_below(FoldBelow::Standard)
                     .show(
                         ui,
                         |ui| {
@@ -1270,19 +1267,19 @@ impl GithubUsernameRow<'_> {
             self.highlight_section,
             username_missing,
         );
-        highlight.frame(pal).show(ui, |ui| {
+        highlight.frame(pal, ui.density()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             sign_in_form("github_username_form").show(ui, pal, |rows| {
                 rows.row("GitHub username", |ui| {
                     TrailingActionRow::new("github_username_row")
-                        .stack_below(360.0)
+                        .stack_below(FoldBelow::Standard)
                         .show(
                             ui,
                             |ui| {
                                 if ui
                                     .add(
                                         text_field(self.github_username).desired_width(
-                                            ui.available_width().min(300.0),
+                                            FieldWidth::Medium.within(ui),
                                         ),
                                     )
                                     .changed()
@@ -1309,7 +1306,7 @@ struct SshKeyPreviewRow<'a> {
 
 impl SshKeyPreviewRow<'_> {
     fn show(self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        ui.add_space(6.0);
+        ui.gap(Gap::Item);
         ui.horizontal_wrapped(|ui| {
             card_title(ui, pal, "Public key");
             ExternalLink {
@@ -1328,7 +1325,7 @@ impl SshKeyPreviewRow<'_> {
             return;
         }
         TrailingActionRow::new("ssh_pub_key_preview_row")
-            .stack_below(420.0)
+            .stack_below(FoldBelow::Wide)
             .show(
                 ui,
                 |ui| {
@@ -1363,16 +1360,13 @@ fn render_connected_repo_row(
         }
     };
     TrailingActionRow::new("settings_connected_cloud_repo")
-        .stack_below(320.0)
+        .stack_below(FoldBelow::Standard)
         .show(
             ui,
             |ui| {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(&display)
-                            .monospace()
-                            .small()
-                            .color(pal.text_2),
+                        egui::RichText::new(&display).small_mono().color(pal.text_2),
                     )
                     .truncate(),
                 )

@@ -1,0 +1,21 @@
+[package]
+name = "save-notes"
+version = "0.1.0"
+edition = "2024"
+description = "Example SaveVault plugin: notes per game, next to a list of its save files."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+savevault-plugin-api = { path = "../../crates/savevault-plugin-api", features = ["guest"] }
+serde_json = "1.0"
+
+[lints.rust]
+# `export_plugin!` brings the ABI's few unsafe lines, allowed there and nowhere else.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

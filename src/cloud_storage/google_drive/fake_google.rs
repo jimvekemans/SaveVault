@@ -258,7 +258,11 @@ impl Google {
                 json!({ "error": "invalid_grant", "error_description": "Token has been expired or revoked." }),
             );
         }
-        assert!(form.contains("client_id=client"), "{form}");
+        // A player's own key may sign in; a stored account refreshes with the built-in one.
+        assert!(
+            form.contains("client_id=client") || form.contains("client_id=mine"),
+            "{form}"
+        );
         self.tokens_given += 1;
         let mut reply = json!({
             "access_token": format!("access-{}", self.tokens_given),
@@ -627,11 +631,37 @@ fn signing_in_ends_with_an_account_that_opens_the_storage() {
         .sign_in(&SignInSession {
             open_page: &browser_that_answers("code=the%2Fcode&scope=x"),
             stop_requested: &|| false,
+            own_client: None,
         })
         .unwrap();
 
     assert_eq!(account.label, "player@example.com");
     assert!(provider.open(&account).unwrap().list().unwrap().is_empty());
+}
+
+#[test]
+fn a_copy_without_a_key_signs_in_with_the_one_the_player_made() {
+    let google = FakeGoogle::start();
+    let mut provider = google.provider();
+    provider.client = OAuthClient::default();
+    assert!(!provider.has_built_in_client());
+    let own = OAuthClient {
+        id: "mine".into(),
+        secret: Secret::new("my-secret"),
+    };
+
+    let account = provider
+        .sign_in(&SignInSession {
+            open_page: &browser_that_answers("code=the%2Fcode&scope=x"),
+            stop_requested: &|| false,
+            own_client: Some(&own),
+        })
+        .unwrap();
+
+    // The account keeps the key it was made with, so it opens again without it.
+    let credential = DriveCredential::from_secret(&account.credential).unwrap();
+    assert_eq!(credential.client_id, "mine");
+    assert_eq!(credential.client_secret.expose(), "my-secret");
 }
 
 #[test]
@@ -643,6 +673,7 @@ fn a_player_who_says_no_or_leaves_the_permission_unticked_is_told_so() {
             .sign_in(&SignInSession {
                 open_page: &browser_that_answers(answer),
                 stop_requested: &|| false,
+                own_client: None,
             })
             .unwrap_err()
             .to_string()
@@ -658,6 +689,7 @@ fn waiting_for_the_browser_can_be_called_off() {
     let outcome = FakeGoogle::start().provider().sign_in(&SignInSession {
         open_page: &|_| {},
         stop_requested: &|| true,
+        own_client: None,
     });
 
     assert!(matches!(outcome, Err(StorageError::SignInCancelled { .. })));
