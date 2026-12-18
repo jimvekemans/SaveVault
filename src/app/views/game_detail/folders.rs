@@ -11,6 +11,7 @@ use crate::models::{
     SyncSelectionMode,
 };
 use crate::steam_accounts::SteamAccountId;
+use crate::ui::CardFrame;
 use crate::ui::FoldBelow;
 use crate::ui::TextLook;
 use crate::ui::{
@@ -62,8 +63,7 @@ impl SaveVaultApp {
         if others.is_empty() {
             return;
         }
-        crate::ui::notice_frame(pal, ui.density(), pal.warn_fg).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        crate::ui::notice_frame(pal, ui.density(), pal.warn_fg).show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("!").strong().color(pal.warn_fg));
                 ui.label(
@@ -122,8 +122,7 @@ impl SaveVaultApp {
             return;
         };
         let mut use_it = false;
-        subcard_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        subcard_frame(pal, ui.density()).show_card(ui, |ui| {
             card_title(ui, pal, "The save database knows another folder");
             let why = if crate::detect::folder_chosen_by_player(game) {
                 "You kept your own folder, so SaveVault does not suggest this one any more. It is here if you change your mind."
@@ -168,8 +167,7 @@ impl SaveVaultApp {
         if steam_accounts.len() < 2 {
             return;
         }
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             card_title(ui, pal, "Steam accounts (partial sync)");
             ui.small(
                 egui::RichText::new(
@@ -333,8 +331,7 @@ impl SaveVaultApp {
         let mut new_excludes: Vec<String> = Vec::new();
         let matcher = crate::pattern::PatternSet::new(selected);
 
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             if self.available_files_cache.is_empty() {
                 ui.small(
                     egui::RichText::new("No files found in this folder yet.")
@@ -643,8 +640,7 @@ fn render_extra_root_card(
     let root = view.root;
     let acct_label = view.acct_label;
     let idx = view.idx;
-    glass_frame_2(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let mut enabled = root.enabled;
             let mut shared = root.shared_across_profiles;

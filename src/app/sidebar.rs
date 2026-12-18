@@ -363,6 +363,61 @@ impl SaveVaultApp {
         }
     }
 
+    /// The last message from the current page, floating at the bottom of the page for a
+    /// moment: it never moves the page's content. Clicking it closes it.
+    pub(super) fn render_page_notice(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &JizihubPalette,
+        page: egui::Rect,
+    ) {
+        let Some(notice) = &self.page_notice else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if notice.tab != self.active_tab || now >= notice.until {
+            self.page_notice = None;
+            return;
+        }
+        ctx.request_repaint_after(notice.until - now);
+        let density = UiDensity::of(ctx);
+        let width = (page.width() - 2.0 * density.page.left as f32)
+            .min(crate::ui::ReadableWidth::Standard.points());
+        let tone_color = match notice.tone {
+            StatusTone::Error => pal.error_fg,
+            StatusTone::Normal => pal.accent,
+        };
+        let (text, tone) = (notice.text.clone(), notice.tone);
+        let shown = egui::Area::new(egui::Id::unique("page_notice"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(
+                page.center().x,
+                page.bottom() - density.gap_section,
+            ))
+            .show(ctx, |ui| {
+                ui.set_max_width(width);
+                crate::ui::elevated_notice_frame(pal, density, tone_color)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&text).color(
+                                match tone {
+                                    StatusTone::Error => pal.error_fg,
+                                    StatusTone::Normal => pal.text_1,
+                                },
+                            ))
+                            .wrap()
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text("Click to close. Activity keeps every message.")
+                    })
+                    .inner
+            });
+        if shown.inner.clicked() {
+            self.page_notice = None;
+        }
+    }
+
     fn render_status_line(&self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let color = match self.status_tone {
             StatusTone::Error => pal.error_fg,

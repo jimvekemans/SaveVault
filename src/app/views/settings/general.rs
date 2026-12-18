@@ -4,6 +4,7 @@ use super::SettingsEffects;
 use crate::app::{SaveVaultApp, ScalePersistence};
 use crate::autostart::{Autostart, MenuEntry};
 use crate::models::{Platform, ThemeMode};
+use crate::ui::CardFrame;
 use crate::ui::{
     BadgeStyle, CardHeader, FormGrid, JizihubPalette, Noun, PillSelection,
     SegmentedPill, UiDensity, add_styled_slider, panel_frame, plural,
@@ -36,8 +37,7 @@ impl SaveVaultApp {
         density: UiDensity,
         effects: &mut SettingsEffects,
     ) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("Appearance & startup")
                 .subtitle(
                     "Customize how SaveVault looks and whether it starts automatically.",
@@ -167,8 +167,7 @@ impl SaveVaultApp {
     ) {
         let cat_count = self.config.all_categories().len();
         let cat_badge = (cat_count > 0).then(|| plural(cat_count, Noun::CATEGORY));
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             let mut header = CardHeader::new("Categories");
             if let Some(badge) = cat_badge.as_deref() {
                 header = header.badge(badge, BadgeStyle::Subtle);
@@ -185,8 +184,7 @@ impl SaveVaultApp {
         density: UiDensity,
         effects: &mut SettingsEffects,
     ) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("Large save splitting")
                 .subtitle(
                     "GitHub rejects single files over 100 MB (and LFS caps files at 2 GB). Splitting breaks huge saves into verified chunks that reassemble automatically on restore.",

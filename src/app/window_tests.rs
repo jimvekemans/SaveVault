@@ -106,11 +106,34 @@ fn frame_at(
         }
         collect_cut(&clipped.shape, edge, &mut cut);
     }
+    for clipped in &out.shapes {
+        collect_squeezed(&clipped.shape, &mut cut);
+    }
     cut
 }
 
 /// How far from the window's edge a page's own scroll area may end.
 const PAGE_EDGE: f32 = 40.0;
+
+/// Text squeezed into a column of a letter or two per line, as a button's label is when its row
+/// leaves it no room.
+fn collect_squeezed(shape: &egui::epaint::Shape, found: &mut Vec<String>) {
+    match shape {
+        egui::epaint::Shape::Vec(parts) => {
+            for part in parts {
+                collect_squeezed(part, found);
+            }
+        }
+        egui::epaint::Shape::Text(text) => {
+            let rows = &text.galley.rows;
+            let widest = rows.iter().map(|r| r.glyphs.len()).max().unwrap_or(0);
+            if rows.len() >= 3 && widest <= 5 {
+                found.push(format!("squeezed text {:?}", text.galley.text()));
+            }
+        }
+        _ => {}
+    }
+}
 
 /// The parts of `shape` (groups opened) painted past `edge`. A card's soft shadow and a scroll
 /// area's fade may reach past it; they are not content.
@@ -240,7 +263,7 @@ fn no_page_is_cut_off_at_the_right_edge_of_a_narrow_window() {
         "settings:retroarch",
         "settings:plugins",
     ] {
-        for width in [560.0_f32, 640.0, 760.0, 900.0, 1220.0] {
+        for width in [560.0_f32, 600.0, 640.0, 760.0, 820.0, 900.0, 1000.0, 1220.0] {
             let tmp = tempfile::TempDir::new().unwrap();
             let (ctx, mut app) = app_for(&tmp, view, None);
             app.scan_banner = Some(
@@ -284,4 +307,153 @@ fn no_page_is_cut_off_at_the_right_edge_of_a_narrow_window() {
         }
     }
     assert!(problems.is_empty(), "cut off:\n{}", problems.join("\n"));
+}
+
+/// Every page at many widths, with the settings of the person running the tests (read-only):
+/// `cargo test --lib window_tests -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses this PC's own settings"]
+fn sweep_every_page_with_this_pcs_settings() {
+    let config = crate::config::default_config_path();
+    let mut problems = Vec::new();
+    for view in [
+        "games",
+        "games:timeline",
+        "games:folders",
+        "games:profiles",
+        "games:more",
+        "import",
+        "editor",
+        "logs",
+        "settings",
+        "settings:cloud",
+        "settings:stores",
+        "settings:protection",
+        "settings:retroarch",
+        "settings:plugins",
+    ] {
+        for w in (560..=1400).step_by(20) {
+            let width = w as f32;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (ctx, mut app) = app_for(&tmp, view, Some(config.clone()));
+            let mut cut = Vec::new();
+            for _ in 0..4 {
+                cut = frame_at(&ctx, &mut app, width, 1400.0);
+            }
+            cut.dedup();
+            cut.truncate(3);
+            if !cut.is_empty() {
+                problems.push(format!("{view} at {w}: {}", cut.join("; ")));
+            }
+        }
+    }
+    for p in &problems {
+        eprintln!("SWEEP {}", p.chars().take(260).collect::<String>());
+    }
+    assert!(problems.is_empty(), "{} problems", problems.len());
+}
+
+#[test]
+fn hovering_a_control_never_moves_anything_else() {
+    use eframe::App;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (ctx, mut app) = app_for(&tmp, "editor", None);
+    // A binary save: its view has the read-only note beside the view buttons, which re-wrapped
+    // when a hovered control grew.
+    let file = tmp.path().join("DRAKS0005.sl2");
+    let mut bytes = vec![0u8; 4096];
+    bytes[100..119].copy_from_slice(b"BND4 some string ok");
+    std::fs::write(&file, &bytes).unwrap();
+    app.open_file_in_editor(&file);
+    let frame_with = |app: &mut SaveVaultApp, pointer: egui::Pos2| {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut placed = Vec::new();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(510.0, 1100.0),
+                )),
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+            });
+            out.textures_delta.clear();
+            placed.clear();
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut placed);
+            }
+        }
+        placed
+    };
+    let resting = frame_with(&mut app, egui::pos2(5.0, 1095.0));
+    let mut moved = Vec::new();
+    for name in ["Reload from disk", "Hex + ASCII", "Extracted strings"] {
+        let (_, at) = resting
+            .iter()
+            .find(|(text, _)| text.starts_with(name))
+            .unwrap_or_else(|| panic!("{name} is on the page"));
+        let hovered = frame_with(&mut app, at.center());
+        for (text, before) in &resting {
+            if let Some((_, after)) = hovered.iter().find(|(t, _)| t == text)
+                && ((before.min - after.min).length() > 0.1
+                    || (before.size() - after.size()).length() > 0.1)
+            {
+                moved.push(format!("hovering {name} moved {text:?}"));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{moved:#?}");
+}
+
+fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+    match shape {
+        egui::epaint::Shape::Vec(parts) => {
+            for part in parts {
+                collect_texts(part, out);
+            }
+        }
+        egui::epaint::Shape::Text(text) => {
+            out.push((
+                text.galley.text().chars().take(40).collect(),
+                shape.visual_bounding_rect(),
+            ));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn only_backup_news_is_shown_under_the_backup_button() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (ctx, mut app) = app_for(&tmp, "settings", None);
+    let before = app.status_message.clone();
+
+    app.set_status("Added category 'Co-op'.");
+    let cut = frame_at(&ctx, &mut app, 760.0, 800.0);
+
+    assert_eq!(
+        app.status_message, before,
+        "a page's message stays on the page"
+    );
+    assert!(
+        app.page_notice
+            .as_ref()
+            .is_some_and(|notice| notice.text.contains("Co-op")),
+        "and is shown there"
+    );
+    assert!(cut.is_empty(), "{cut:?}");
+
+    app.set_protection_status("Backing up 3 games...", super::StatusTone::Normal);
+    assert_eq!(app.status_message, "Backing up 3 games...");
+
+    app.active_tab = super::AppTab::Logs;
+    let _ = frame_at(&ctx, &mut app, 760.0, 800.0);
+    assert!(
+        app.page_notice.is_none(),
+        "a page's message goes when the page is left"
+    );
 }

@@ -6,6 +6,7 @@ use crate::app::plugins_ui::OfferLook;
 use crate::app::{BridgeAction, SaveVaultApp};
 use crate::models::{GameEntry, MouseKeyboardControls, RetroArchGameMeta};
 use crate::plugins::MOUSE_LOOK;
+use crate::ui::CardFrame;
 use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, JizihubPalette, UiDensity, ViewportClass, card_title,
@@ -155,8 +156,7 @@ impl SaveVaultApp {
             "Saved per game. You can edit sensitivity and bindings both before and during gameplay; new games inherit your Default KBM Template from Settings."
         };
 
-        subcard_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        subcard_frame(pal, density).show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 Badge::subtle(&meta.core_name).show(ui, pal);
                 if is_running {
@@ -329,8 +329,7 @@ pub(super) fn render_attach_rom_card(
             "Attach its ROM file so SaveVault can start it in RetroArch for you.",
         ),
     };
-    subcard_frame(pal, density).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    subcard_frame(pal, density).show_card(ui, |ui| {
         card_title(ui, pal, title);
         ui.label(egui::RichText::new(body).color(pal.text_2));
         ui.gap(Gap::Tight);
@@ -350,8 +349,7 @@ fn render_bridge_needs_setup_card(
     recheck: &mut bool,
 ) {
     let density = ui.density();
-    subcard_frame(pal, density).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    subcard_frame(pal, density).show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             Badge::accent("One-time setup needed").show(ui, pal);
             ui.label(egui::RichText::new(reason).color(pal.warn_fg));

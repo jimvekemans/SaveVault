@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 const MAX_EDITABLE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_BINARY_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_EXTRACTED_STRINGS: usize = 2000;
+/// How much of a large binary save is searched for text.
+const MAX_STRING_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Detected save file encoding/format for viewing and editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +53,7 @@ pub struct LoadedSaveFile {
     pub editable: bool,
     pub text_content: String,
     pub hex_preview: String,
-    pub extracted_strings: Vec<String>,
+    pub extracted_strings: Vec<FoundString>,
     /// SHA-256 of the bytes that were read, for an editable file: a save is refused when the
     /// file on disk is no longer this.
     pub disk_hash: Option<String>,
@@ -104,27 +106,117 @@ fn format_hex_dump(bytes: &[u8]) -> String {
     out
 }
 
-fn extract_printable_strings(bytes: &[u8], min_len: usize) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut current = String::new();
-    for &b in bytes {
-        if (0x20..=0x7e).contains(&b) {
-            current.push(b as char);
-        } else {
-            if current.len() >= min_len {
-                strings.push(std::mem::take(&mut current));
-                if strings.len() >= MAX_EXTRACTED_STRINGS {
-                    return strings;
-                }
-            } else {
-                current.clear();
+/// How a piece of text was stored in a binary save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    /// One byte per character.
+    Ascii,
+    /// Two bytes per character, low byte first (how many games store names).
+    Utf16,
+}
+
+/// A piece of readable text found in a binary save, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundString {
+    /// Byte offset in the file.
+    pub offset: usize,
+    pub text: String,
+    pub encoding: TextEncoding,
+}
+
+/// The readable text in `bytes`: runs of plain or UTF-16 characters that look like words, in
+/// file order. Random bytes that happen to be printable ("C[k+") are left out.
+fn extract_strings(bytes: &[u8]) -> Vec<FoundString> {
+    let mut found: Vec<FoundString> = ascii_runs(bytes)
+        .chain(utf16_runs(bytes))
+        .filter(|f| looks_like_words(&f.text))
+        .collect();
+    found.sort_by_key(|f| f.offset);
+    found.truncate(MAX_EXTRACTED_STRINGS);
+    found
+}
+
+fn ascii_runs(bytes: &[u8]) -> impl Iterator<Item = FoundString> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < bytes.len() {
+            let start = at;
+            while at < bytes.len() && (0x20..=0x7e).contains(&bytes[at]) {
+                at += 1;
+            }
+            let end = at;
+            at += 1;
+            if end - start >= 4 {
+                let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+                return Some(FoundString {
+                    offset: start,
+                    text,
+                    encoding: TextEncoding::Ascii,
+                });
             }
         }
+        None
+    })
+}
+
+/// A UTF-16 code unit that can be part of a name: ASCII and Latin letters. Wider ranges are
+/// left out, because random bytes would read as text there.
+fn utf16_text_char(unit: u16) -> Option<char> {
+    let readable = (0x20..=0x7e).contains(&unit) || (0xc0..=0x24f).contains(&unit);
+    readable.then(|| char::from_u32(u32::from(unit))).flatten()
+}
+
+fn utf16_runs(bytes: &[u8]) -> impl Iterator<Item = FoundString> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at + 1 < bytes.len() {
+            let start = at;
+            let mut text = String::new();
+            while at + 1 < bytes.len() {
+                let unit = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                // Plain text has no zero bytes: those runs are found as ASCII.
+                match utf16_text_char(unit)
+                    .filter(|_| bytes[at + 1] == 0 || unit > 0xff)
+                {
+                    Some(ch) => {
+                        text.push(ch);
+                        at += 2;
+                    }
+                    None => break,
+                }
+            }
+            // A stray byte before a name can read as one more character ("]Solaire"): a run
+            // starts at its first letter or digit.
+            let lead = text.chars().take_while(|c| !c.is_alphanumeric()).count();
+            let text: String = text.chars().skip(lead).collect();
+            if text.chars().count() >= 3 {
+                return Some(FoundString {
+                    offset: start + lead * 2,
+                    text,
+                    encoding: TextEncoding::Utf16,
+                });
+            }
+            at = start + 1;
+        }
+        None
+    })
+}
+
+/// Text a person would read: mostly letters and digits, with at least three letters in a row.
+fn looks_like_words(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let alnum = chars.iter().filter(|c| c.is_alphanumeric()).count();
+    let mut run = 0;
+    let mut longest = 0;
+    for c in &chars {
+        if c.is_alphabetic() {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
     }
-    if current.len() >= min_len && strings.len() < MAX_EXTRACTED_STRINGS {
-        strings.push(current);
-    }
-    strings
+    longest >= 3 && alnum * 10 >= chars.len() * 6
 }
 
 /// Inspects a save file on disk, detecting whether it is editable JSON/text or read-only binary.
@@ -150,12 +242,11 @@ pub fn inspect_save_file(path: &Path) -> Result<LoadedSaveFile> {
             return Ok(loaded);
         }
 
-        let preview_slice = &buf[..buf.len().min(MAX_BINARY_PREVIEW_BYTES)];
-        return Ok(prepare_binary_save(path, size_bytes, preview_slice));
+        return Ok(prepare_binary_save(path, size_bytes, &buf));
     }
 
-    let preview_buf = gather_binary_preview(file, path)?;
-    Ok(prepare_binary_save(path, size_bytes, &preview_buf))
+    let scanned = gather_binary_preview(file, path)?;
+    Ok(prepare_binary_save(path, size_bytes, &scanned))
 }
 
 fn standardize_extension(path: &Path) -> String {
@@ -173,9 +264,10 @@ fn gather_editable_bytes(file: File, size_bytes: u64, path: &Path) -> Result<Vec
     Ok(buf)
 }
 
+/// The start of a large binary save: enough to search for text (the hex view shows less).
 fn gather_binary_preview(file: File, path: &Path) -> Result<Vec<u8>> {
     let mut preview_buf = Vec::with_capacity(MAX_BINARY_PREVIEW_BYTES);
-    file.take(MAX_BINARY_PREVIEW_BYTES as u64)
+    file.take(MAX_STRING_SCAN_BYTES)
         .read_to_end(&mut preview_buf)
         .with_context(|| format!("Failed to preview {}", path.display()))?;
     Ok(preview_buf)
@@ -214,7 +306,10 @@ fn prepare_text_save(
     }
 }
 
-fn prepare_binary_save(path: &Path, size_bytes: u64, preview: &[u8]) -> LoadedSaveFile {
+/// `bytes` is the file, or its first [`MAX_STRING_SCAN_BYTES`]: all of it is searched for text,
+/// the hex view shows its start.
+fn prepare_binary_save(path: &Path, size_bytes: u64, bytes: &[u8]) -> LoadedSaveFile {
+    let preview = &bytes[..bytes.len().min(MAX_BINARY_PREVIEW_BYTES)];
     LoadedSaveFile {
         path: path.to_path_buf(),
         size_bytes,
@@ -222,7 +317,7 @@ fn prepare_binary_save(path: &Path, size_bytes: u64, preview: &[u8]) -> LoadedSa
         editable: false,
         text_content: String::new(),
         hex_preview: format_hex_dump(preview),
-        extracted_strings: extract_printable_strings(preview, 4),
+        extracted_strings: extract_strings(bytes),
         disk_hash: None,
     }
 }
@@ -466,7 +561,7 @@ mod tests {
         let loaded = inspect_save_file(&bin).unwrap();
         assert_eq!(loaded.format, SaveFileFormat::Binary);
         assert!(!loaded.editable);
-        assert!(loaded.extracted_strings.iter().any(|s| s == "SAVE"));
+        assert!(loaded.extracted_strings.iter().any(|s| s.text == "SAVE"));
     }
 
     #[test]
@@ -701,5 +796,34 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"hp":1}"#);
+    }
+
+    #[test]
+    fn names_stored_as_utf16_are_found_and_noise_is_left_out() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BND4\0\0");
+        bytes.extend_from_slice(b"C[k+\0s/8]\0");
+        let name_at = bytes.len();
+        for unit in "Solaire".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0, 0xff, 0x13]);
+        bytes.extend_from_slice(b"Firelink Shrine\0");
+
+        let found = extract_strings(&bytes);
+        let texts: Vec<&str> = found.iter().map(|f| f.text.as_str()).collect();
+
+        assert!(texts.contains(&"Solaire"), "{texts:?}");
+        assert!(texts.contains(&"Firelink Shrine"), "{texts:?}");
+        assert!(texts.contains(&"BND4"), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("C[k+") || t.contains("s/8]")),
+            "{texts:?}"
+        );
+        let name = found.iter().find(|f| f.text == "Solaire").unwrap();
+        assert_eq!(name.offset, name_at);
+        assert_eq!(name.encoding, TextEncoding::Utf16);
     }
 }

@@ -179,6 +179,9 @@ impl FieldWidth {
     }
 }
 
+/// Width of a key binding button in the controls editor: room for "LCtrl+Space".
+pub const KEY_BUTTON_WIDTH: f32 = 124.0;
+
 /// Narrowest a dropdown menu or popover opens.
 pub const MENU_MIN_WIDTH: f32 = 180.0;
 

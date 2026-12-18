@@ -7,6 +7,7 @@ use super::*;
 use crate::game_version::VersionMismatch;
 use crate::models::{TrialRevert, TrialSession};
 use crate::trial::{self, ChangeKind, TrialChange, TrialEnd, TrialOptions};
+use crate::ui::CardFrame;
 use crate::ui::ScrollCap;
 use crate::ui::TextLook;
 use crate::ui::notice_frame;
@@ -600,8 +601,7 @@ impl SaveVaultApp {
             .map(|l| trial::changed_since_start(trial, l));
         let busy = self.busy;
         notice_frame(pal, ui.density(), pal.accent)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            .show_card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     Badge::accent("Trial").show(ui, pal);
                     ui.strong("Using an older save temporarily");
@@ -739,8 +739,7 @@ impl SaveVaultApp {
             return;
         }
         for t in &game.trial_history {
-            glass_frame_2(pal, ui.density()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(
                         t.started_at

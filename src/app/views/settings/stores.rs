@@ -6,12 +6,13 @@ use crate::models::{DeclinedGames, Platform, Provider, ProviderLibraryConfig};
 use crate::providers::default_library_paths;
 use crate::steam_accounts::{SteamAccountId, display_name_of, gather_steam_accounts};
 use crate::sync_engine::human_bytes;
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, Badge, BadgeStyle, ButtonState, CardHeader, Disclosure,
     DisclosureState, JizihubPalette, Noun, TrailingActionRow, panel_frame, plural,
     text_field,
 };
-use crate::ui::{FoldBelow, FoldingRow};
+use crate::ui::{FieldWidth, FoldBelow, FoldingRow, card_title};
 use crate::ui::{Gap, Spacing};
 use eframe::egui;
 use std::collections::{BTreeSet, HashMap};
@@ -109,8 +110,7 @@ impl SaveVaultApp {
         let mut offer_again = None;
         let mut find_them = self.config.find_declined_games == DeclinedGames::Offer;
         let mut find_changed = false;
-        panel_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, ui.density()).show_card(ui, |ui| {
             CardHeader::new("Games SaveVault won't offer")
                 .subtitle("You chose \"Don't ask again\" for these, or removed them. Scans skip them. Offer one again and the next scan suggests it.")
                 .show(ui, pal);
@@ -173,8 +173,7 @@ impl SaveVaultApp {
         let mut folders_changed = false;
 
         let density = ui.density();
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             render_stores_card_header(
                 ui,
                 pal,
@@ -291,8 +290,7 @@ impl SaveVaultApp {
         let badge_text =
             (!accounts.is_empty()).then(|| plural(accounts.len(), account_noun));
 
-        panel_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, ui.density()).show_card(ui, |ui| {
             let mut header = CardHeader::new("Steam accounts").subtitle(
                 "Label Steam account IDs globally (accepts 32-bit Account IDs or 17-digit SteamID64s). Labels apply across every multi-account or family-shared Steam game.",
             );
@@ -341,78 +339,81 @@ impl SaveVaultApp {
         accounts: &BTreeSet<SteamAccountId>,
     ) -> bool {
         let mut changed = false;
-        let label_w = steam_label_input_width(ui.available_width());
-        egui::Grid::new("steam_account_labels_grid")
-            .num_columns(3)
-            .spacing(ui.density().grid_spacing())
-            .show(ui, |ui| {
-                for account in accounts {
-                    match self.render_account_label_row(ui, pal, account, label_w) {
-                        LabelEdit::Unchanged => {}
-                        LabelEdit::Saved(label) => {
-                            self.config.set_steam_account_label(account, &label);
-                            changed = true;
-                        }
-                        LabelEdit::Cleared => {
-                            self.config.set_steam_account_label(account, "");
-                            self.steam_account_drafts.remove(account);
-                            changed = true;
-                        }
-                    }
-                    ui.end_row();
+        for account in accounts {
+            match self.render_account_label_row(ui, pal, account) {
+                LabelEdit::Unchanged => {}
+                LabelEdit::Saved(label) => {
+                    self.config.set_steam_account_label(account, &label);
+                    changed = true;
                 }
-            });
+                LabelEdit::Cleared => {
+                    self.config.set_steam_account_label(account, "");
+                    self.steam_account_drafts.remove(account);
+                    changed = true;
+                }
+            }
+        }
         changed
     }
 
+    /// The account (and the name Steam knows it by), then the player's label for it.
     fn render_account_label_row(
         &mut self,
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
         account: &SteamAccountId,
-        label_w: f32,
     ) -> LabelEdit {
         let persona = display_name_of(&self.discovered_steam_accounts, account)
             .map(str::to_string);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(account.as_str()).monospace())
-                .on_hover_text(format!("SteamID64: {}", account.steam_id64()));
-            if let Some(persona) = &persona {
-                Badge::subtle(persona).show(ui, pal);
-            }
-        });
         let saved_label = self
             .config
             .steam_account_label(account)
             .unwrap_or_default()
             .to_string();
+        let has_label = self.config.steam_account_label(account).is_some();
         let draft = self
             .steam_account_drafts
             .entry(account.clone())
             .or_insert(saved_label);
-        let row_h = ui.spacing().interact_size.y;
-        let response = ui.add_sized(
-            egui::vec2(label_w, row_h),
-            text_field(draft)
-                .hint_text("e.g. Alice, Kids, My Main")
-                .desired_width(label_w),
-        );
-        let edit = if (response.changed() && !draft.trim().is_empty())
-            || response.lost_focus()
-        {
-            LabelEdit::Saved(draft.clone())
-        } else {
-            LabelEdit::Unchanged
-        };
-        let has_label = self.config.steam_account_label(account).is_some();
-        if has_label
-            && ActionButton::ghost("Clear")
-                .compact()
-                .show(ui, pal)
-                .clicked()
-        {
-            return LabelEdit::Cleared;
-        }
+        let mut edit = LabelEdit::Unchanged;
+        ui.push_id(("steam_account", account.as_str()), |ui| {
+            // The id and name, then the label field at the right edge (so the fields of all
+            // accounts line up), on a line of its own when too little room is left.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(account.as_str()).monospace())
+                    .on_hover_text(format!("SteamID64: {}", account.steam_id64()));
+                if let Some(persona) = &persona {
+                    Badge::subtle(persona).show(ui, pal);
+                }
+                if ui.available_width() < FieldWidth::Short.points() {
+                    ui.end_row();
+                }
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if has_label
+                            && ActionButton::ghost("Clear")
+                                .compact()
+                                .show(ui, pal)
+                                .clicked()
+                        {
+                            edit = LabelEdit::Cleared;
+                        }
+                        let response = ui.add(
+                            text_field(draft)
+                                .hint_text("e.g. Alice, Kids, My Main")
+                                .desired_width(FieldWidth::Medium.within(ui)),
+                        );
+                        if edit == LabelEdit::Unchanged
+                            && ((response.changed() && !draft.trim().is_empty())
+                                || response.lost_focus())
+                        {
+                            edit = LabelEdit::Saved(draft.clone());
+                        }
+                    },
+                );
+            });
+        });
         edit
     }
 
@@ -423,24 +424,17 @@ impl SaveVaultApp {
     ) -> bool {
         let mut saved = false;
         let account = SteamAccountId::parse(&self.new_steam_account_id);
-        let row_h = ui.spacing().interact_size.y;
-        let add_id_w = 200.0_f32.min(ui.available_width());
-        let add_label_w = steam_label_input_width(ui.available_width())
-            .min(260.0)
-            .min(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Add account").color(pal.text_2));
-            ui.add_sized(
-                egui::vec2(add_id_w, row_h),
+            ui.add(
                 text_field(&mut self.new_steam_account_id)
                     .hint_text("Account ID or SteamID64")
-                    .desired_width(add_id_w),
+                    .desired_width(FieldWidth::Short.within(ui)),
             );
-            ui.add_sized(
-                egui::vec2(add_label_w, row_h),
+            ui.add(
                 text_field(&mut self.new_steam_account_label)
                     .hint_text("Label")
-                    .desired_width(add_label_w),
+                    .desired_width(FieldWidth::Short.within(ui)),
             );
             let can_add =
                 account.is_some() && !self.new_steam_account_label.trim().is_empty();
@@ -547,10 +541,13 @@ fn render_stores_card_header(
     scan_state: ButtonState,
     find_clicked: &mut bool,
 ) {
-    egui::Sides::new().shrink_left().show(
+    FoldingRow::new(FoldBelow::Standard).show(
         ui,
-        |ui| {
-            CardHeader::new("Game stores").show(ui, pal);
+        |ui, fit| {
+            card_title(ui, pal, "Game stores");
+            if let Some(summary) = grand_summary {
+                fit.label(ui, egui::RichText::new(summary).small().color(pal.text_3));
+            }
         },
         |ui| {
             if ActionButton::secondary("Find games now")
@@ -560,11 +557,9 @@ fn render_stores_card_header(
             {
                 *find_clicked = true;
             }
-            if let Some(summary) = grand_summary {
-                ui.label(egui::RichText::new(summary).small().color(pal.text_3));
-            }
         },
     );
+    ui.gap(Gap::Tight);
 }
 
 struct StoreSwitchGrid<'a> {
@@ -578,26 +573,23 @@ struct StoreSwitchGrid<'a> {
 
 impl StoreSwitchGrid<'_> {
     fn show(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        egui::Grid::new(self.id_salt)
-            .num_columns(2)
-            .spacing(ui.density().grid_spacing())
-            .show(ui, |ui| {
-                for &idx in self.indices {
-                    let library = &mut self.libraries[idx];
-                    let stats = self
-                        .stats_map
-                        .get(&library.provider)
-                        .copied()
-                        .unwrap_or_default();
-                    let mut row = StoreGridRow {
-                        library,
-                        stats: &stats,
-                        platform: self.platform,
-                        toggled: self.toggled,
-                    };
-                    row.show(ui, pal);
-                }
-            });
+        ui.push_id(self.id_salt, |ui| {
+            for &idx in self.indices {
+                let library = &mut self.libraries[idx];
+                let stats = self
+                    .stats_map
+                    .get(&library.provider)
+                    .copied()
+                    .unwrap_or_default();
+                let mut row = StoreGridRow {
+                    library,
+                    stats: &stats,
+                    platform: self.platform,
+                    toggled: self.toggled,
+                };
+                row.show(ui, pal);
+            }
+        });
     }
 }
 
@@ -609,22 +601,26 @@ struct StoreGridRow<'a> {
 }
 
 impl StoreGridRow<'_> {
+    /// The store's switch, then what it holds, shortened to the row (all of it on hover).
     fn show(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        if ui
-            .checkbox(
-                &mut self.library.enabled,
-                self.library.provider.display_name(),
-            )
-            .changed()
-        {
-            *self.toggled = Some((
-                self.library.provider,
-                StoreToggleState::from(self.library.enabled),
-            ));
-        }
-        let summary = store_summary_parts(self.library, self.stats, self.platform);
-        ui.label(summary.into_layout_job(ui, pal));
-        ui.end_row();
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.library.enabled,
+                    self.library.provider.display_name(),
+                )
+                .changed()
+            {
+                *self.toggled = Some((
+                    self.library.provider,
+                    StoreToggleState::from(self.library.enabled),
+                ));
+            }
+            let summary = store_summary_parts(self.library, self.stats, self.platform);
+            let job = summary.into_layout_job(ui, pal);
+            let full = job.text.clone();
+            ui.add(egui::Label::new(job).truncate()).on_hover_text(full);
+        });
     }
 }
 
@@ -635,12 +631,6 @@ struct ProviderStorageSummary {
     live_bytes: u64,
     vault_bytes: u64,
     has_vault_stats: bool,
-}
-
-/// Computes a comfortable width for Steam account label inputs outside `egui::Grid`'s cell shrinking.
-fn steam_label_input_width(avail_width: f32) -> f32 {
-    let max_fit = (avail_width - 180.0).max(160.0);
-    (avail_width * 0.42).clamp(220.0, 380.0).min(max_fit)
 }
 
 struct StoreSummaryParts {
@@ -842,6 +832,7 @@ fn render_library_folders(
     changed
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LabelEdit {
     Unchanged,
     Saved(String),
@@ -906,16 +897,6 @@ mod tests {
             store_summary(&library, &paused_with_vault, Platform::Linux),
             "2 paused · 3.0 MB vault · 1 of 1 folders found"
         );
-    }
-
-    #[test]
-    fn steam_label_input_width_stays_wide_across_screen_sizes() {
-        let narrow = steam_label_input_width(360.0);
-        let medium = steam_label_input_width(800.0);
-        let wide = steam_label_input_width(1400.0);
-        assert!(narrow >= 160.0, "narrow={narrow}");
-        assert!((220.0..=380.0).contains(&medium), "medium={medium}");
-        assert!((220.0..=380.0).contains(&wide), "wide={wide}");
     }
 }
 

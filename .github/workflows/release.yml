@@ -203,29 +203,23 @@ jobs:
           cat > notes.md <<EOF
           SaveVault ${version}
 
-          **SaveVault 1.0.0**, the first release out of the release-candidate stage.
+          **SaveVault 1.0.1** tidies the window: nothing is cut off or squeezed any more.
 
-          **New since 1.0.0-rc.5**
-          - A calmer window: one sidebar with your games, the Nunito font, warm light and dark
-            themes, and layouts that fold instead of being cut off on a narrow window. The
-            sidebar can be collapsed to icons and dragged wider; the save editor's file list and
-            the games list have a divider you can drag.
-          - Complete backups in your own cloud storage, starting with Google Drive (Settings ›
-            Cloud & sync). These downloads have no built-in Google client: the card walks you
-            through creating your own key in a few minutes and pasting it in.
-          - Plugins (Settings › Plugins): extra tabs and helpers, each released and updated on its
-            own, checked against a signed list, and shown with a plug icon. A plugin's tab runs in a
-            sandbox and can only do what its card says.
-          - RetroArch mouse & keyboard controls are now off until you turn them on (Settings ›
-            RetroArch). Setups that already used them keep them on. **Mouse look is no longer inside
-            the AppImage**: it comes as the Mouse look plugin, offered in Settings › Plugins once it
-            is published.
-          - "Don't ask again" for games SaveVault finds and for better save folders, remembered and
-            undoable (Settings › Stores; a game's Folders tab keeps the database's folder at hand).
-            Games that back up the same whole folder are marked with "!".
-          - The window no longer closes when the graphics driver briefly runs out of memory while
-            it is resized (seen with NVIDIA under Wayland), and every crash or clean exit is noted
-            in the log.
+          **New since 1.0.0**
+          - Every page fits the window at every width: cards no longer run past the right edge or
+            lose their rounded corners at the bottom, long button labels wrap instead of widening
+            the page, and notice buttons no longer squeeze into a column of letters.
+          - The line under "Back up everything" is for backups only: what is running, how it
+            ended, and why something could not start. Messages about what you did on a page show
+            for a moment at the bottom of that page; Activity keeps them all.
+          - Activity: a small file button opens the log in your text editor, instead of printing
+            its path. Window-size notes go only to the log file.
+          - Save editor: text found in binary saves now includes names stored as UTF-16, leaves
+            out random noise, and shows where in the file each piece is. Hovering a button no
+            longer makes the text next to it jump.
+          - Tidier forms: detected SSH keys line up with the other fields, Steam account names sit
+            beside their label field, and the RetroArch key rows put their label above the keys
+            on a narrow window instead of leaving empty space.
 
           **Upgrading**: your settings are converted on the first start; an older SaveVault cannot
           open them afterwards. From 1.0.0-rc.4 or earlier, update every PC that shares a repository

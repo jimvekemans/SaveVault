@@ -162,19 +162,20 @@ fn render_key_steps(ui: &mut egui::Ui, pal: &JizihubPalette) {
         "Google gives everyone a free key for their own use. Making one takes a few minutes:",
     ));
     ui.gap(Gap::Tight);
+    // Each step's text wraps on its own; its button sits under it, so a long step never
+    // leaves the button a sliver of room.
     let step = |ui: &mut egui::Ui, text: &str, page: Option<(&str, &'static str)>| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(caption(text));
-            if let Some((label, address)) = page
-                && ActionButton::ghost(label)
-                    .compact()
-                    .show(ui, pal)
-                    .on_hover_text(address)
-                    .clicked()
-            {
-                open_external_url(address);
-            }
-        });
+        ui.add(egui::Label::new(caption(text)).wrap());
+        if let Some((label, address)) = page
+            && ActionButton::ghost(label)
+                .compact()
+                .show(ui, pal)
+                .on_hover_text(address)
+                .clicked()
+        {
+            open_external_url(address);
+        }
+        ui.gap(Gap::Tight);
     };
     step(
         ui,

@@ -4,6 +4,7 @@
 use super::SettingsEffects;
 use crate::app::SaveVaultApp;
 use crate::app::plugins_ui::{OfferLook, describe_permissions};
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, Badge, JizihubPalette, card_title, muted_caption, panel_frame,
     relative_time_human,
@@ -64,8 +65,7 @@ impl SaveVaultApp {
                 continue;
             };
             ui.gap(Gap::Group);
-            panel_frame(pal, density).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            panel_frame(pal, density).show_card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let size = egui::Vec2::splat(IconSize::Button.points());
                     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());

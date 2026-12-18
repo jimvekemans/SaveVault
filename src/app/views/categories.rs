@@ -1,6 +1,7 @@
 //! Category creation, renaming, deletion panel, and modal dialog.
 
 use crate::app::{GameFilter, SaveVaultApp};
+use crate::ui::CardFrame;
 use crate::ui::FoldBelow;
 use crate::ui::ScrollCap;
 use crate::ui::{
@@ -106,8 +107,7 @@ impl SaveVaultApp {
             .as_ref()
             .is_some_and(|target| crate::models::categories_match(target, cat));
 
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             if is_renaming {
                 self.render_category_rename_row(ui, pal, &mut mutation.rename);
                 return;

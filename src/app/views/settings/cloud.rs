@@ -8,6 +8,7 @@ use crate::app::{
 };
 use crate::auth::{generate_ssh_keypair, public_key_path_for};
 use crate::models::{AppConfig, AuthMethod, RemoteMode, Secret};
+use crate::ui::CardFrame;
 use crate::ui::FieldWidth;
 use crate::ui::TextLook;
 use crate::ui::{
@@ -406,8 +407,7 @@ impl SaveVaultApp {
         }
 
         let active_repo = connected_cloud_repo_target(&self.config);
-        let cloud_card_resp = cloud_frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        let cloud_card_resp = cloud_frame.show_card(ui, |ui| {
             let mut header = CardHeader::new("Cloud copy & repository").subtitle(
                 "Snapshots are always saved locally on this PC. Connect GitHub (or any git remote) to sync across computers.",
             );
@@ -596,8 +596,7 @@ impl SaveVaultApp {
         let highlight_section = banner != CloudBannerState::Hidden;
         let missing_creds = banner == CloudBannerState::NeedsCredentials;
 
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("GitHub sign-in")
                 .subtitle(
                     "Choose SSH keys or a personal access token to push and pull cloud snapshots.",
@@ -906,28 +905,31 @@ fn render_existing_ssh_fields(
     let highlight =
         SignInFieldHighlight::from_section(fields.highlight_section, key_missing);
     let mut browse_key = false;
-    highlight.frame(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if !fields.detected_keys.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.small(egui::RichText::new("Detected local keys:").color(pal.text_3));
-                for candidate in fields.detected_keys {
-                    let label = candidate
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("key");
-                    let selected = *fields.private_key_path == *candidate;
-                    if ui.selectable_label(selected, label).clicked() {
-                        *fields.private_key_path = candidate.clone();
-                        *fields.public_key_path =
-                            Some(public_key_path_for(fields.private_key_path));
-                        fields.effects.changed = true;
-                        fields.effects.refresh_ssh = true;
-                    }
-                }
-            });
-        }
+    highlight.frame(pal, ui.density()).show_card(ui, |ui| {
         sign_in_form("existing_ssh_key_form").show(ui, pal, |rows| {
+            if !fields.detected_keys.is_empty() {
+                // On a row of its own, lined up with the fields below it.
+                rows.value_row("Keys on this PC", |ui| {
+                    for candidate in fields.detected_keys {
+                        let label = candidate
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("key");
+                        let selected = *fields.private_key_path == *candidate;
+                        if ui
+                            .selectable_label(selected, label)
+                            .on_hover_text(candidate.display().to_string())
+                            .clicked()
+                        {
+                            *fields.private_key_path = candidate.clone();
+                            *fields.public_key_path =
+                                Some(public_key_path_for(fields.private_key_path));
+                            fields.effects.changed = true;
+                            fields.effects.refresh_ssh = true;
+                        }
+                    }
+                });
+            }
             rows.row("SSH private key", |ui| {
                 TrailingActionRow::new("existing_ssh_key_path")
                     .stack_below(FoldBelow::Standard)
@@ -1049,8 +1051,7 @@ fn render_new_ssh_fields(
     let highlight =
         SignInFieldHighlight::from_section(fields.highlight_section, new_key_missing);
     let mut choose_key_loc = false;
-    highlight.frame(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    highlight.frame(pal, ui.density()).show_card(ui, |ui| {
         sign_in_form("new_ssh_key_form").show(ui, pal, |rows| {
             rows.row("New key file", |ui| {
                 TrailingActionRow::new("new_ssh_key_path")
@@ -1210,8 +1211,7 @@ fn render_pat_fields(ui: &mut egui::Ui, pal: &JizihubPalette, fields: PatFields<
     let pat_missing = fields.missing_creds && fields.token.is_blank();
     let highlight =
         SignInFieldHighlight::from_section(fields.highlight_section, pat_missing);
-    highlight.frame(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    highlight.frame(pal, ui.density()).show_card(ui, |ui| {
         let mut verify_clicked = false;
         sign_in_form("pat_token_form").show(ui, pal, |rows| {
             rows.row("Personal access token", |ui| {
@@ -1267,8 +1267,7 @@ impl GithubUsernameRow<'_> {
             self.highlight_section,
             username_missing,
         );
-        highlight.frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        highlight.frame(pal, ui.density()).show_card(ui, |ui| {
             sign_in_form("github_username_form").show(ui, pal, |rows| {
                 rows.row("GitHub username", |ui| {
                     TrailingActionRow::new("github_username_row")

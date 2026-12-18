@@ -5,6 +5,7 @@ use crate::app::SaveVaultApp;
 use crate::app::views::field_focus;
 use crate::app::views::sync_rate_text;
 use crate::models::{ConflictPolicy, SyncRate};
+use crate::ui::CardFrame;
 use crate::ui::FieldWidth;
 use crate::ui::{
     ActionButton, Badge, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
@@ -38,8 +39,7 @@ impl SaveVaultApp {
         density: UiDensity,
         effects: &mut SettingsEffects,
     ) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("Automatic protection")
                 .subtitle(
                     "Control when snapshots run, safety zips, and conflict resolution.",
@@ -193,8 +193,7 @@ impl SaveVaultApp {
         let db_ref = &self.db;
         let mut typed_excludes = None;
 
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("Finding games & saves").show(ui, pal);
 
             if ui
@@ -289,8 +288,7 @@ impl SaveVaultApp {
     ) {
         let mut compact = false;
         let is_busy = self.busy;
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("History size & compaction")
                 .subtitle(
                     "Snapshots are kept forever unless you compact. Compacting folds unlabelled snapshots older than the chosen age into a single starting point while keeping labelled snapshots and saving a backup of the old history first.",

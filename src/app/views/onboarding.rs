@@ -2,6 +2,7 @@
 
 use crate::app::{SaveVaultApp, ScanMode};
 use crate::models::ProviderLibraryConfig;
+use crate::ui::CardFrame;
 use crate::ui::ReadableWidth;
 use crate::ui::{
     ActionButton, Badge, ButtonState, JizihubPalette, Noun, glass_frame_3, page_title,
@@ -19,8 +20,7 @@ impl SaveVaultApp {
     ) {
         ui.gap(Gap::Group);
         readable_column(ui, ReadableWidth::Standard, |ui| {
-            glass_frame_3(pal, ui.density()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            glass_frame_3(pal, ui.density()).show_card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     page_title(ui, pal, "Let's protect your saves");
                     Badge::accent("Welcome").show(ui, pal);

@@ -21,6 +21,7 @@ mod views;
 mod watch_supervisor;
 
 use crate::models::{GameId, RemoteMode};
+use crate::ui::CardFrame;
 use crate::ui::ScrollCap;
 use crate::ui::TextLook;
 use crate::ui::{FoldBelow, RowHeight};
@@ -184,6 +185,32 @@ const SAFETY_BACKUP_ZIP_NOUN: Noun =
     Noun::new("safety backup zip", "safety backup zips");
 const TRIAL_LOG_NOUN: Noun = Noun::new("trial log", "trial logs");
 const OLD_SNAPSHOT_NOUN: Noun = Noun::new("old snapshot", "old snapshots");
+
+/// A message shown for a moment at the bottom of the page it came from.
+#[derive(Debug, Clone)]
+struct PageNotice {
+    text: String,
+    tone: StatusTone,
+    tab: AppTab,
+    until: Instant,
+}
+
+impl PageNotice {
+    /// Long enough to read; an error stays longer.
+    fn new(text: String, tone: StatusTone, tab: AppTab) -> Self {
+        let seconds = 4 + text.len() as u64 / 20;
+        let seconds = match tone {
+            StatusTone::Normal => seconds.min(10),
+            StatusTone::Error => (seconds * 2).min(20),
+        };
+        Self {
+            text,
+            tone,
+            tab,
+            until: Instant::now() + Duration::from_secs(seconds),
+        }
+    }
+}
 
 /// Visual severity for transient status and feedback messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -794,6 +821,8 @@ pub struct SaveVaultApp {
     /// Whole folders tracked by more than one game (recomputed whenever the settings are saved).
     shared_folders: Vec<crate::sync_engine::SharedSaveFolder>,
     status_message: String,
+    /// The last message from what the player did on a page, shown on that page for a moment.
+    page_notice: Option<PageNotice>,
     status_tone: StatusTone,
 
     logs: Vec<LogEntry>,
@@ -883,6 +912,17 @@ struct CaptureRequest {
     started: Instant,
     requested: bool,
     done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Opens `path` with the program the system uses for that kind of file (a text editor for the
+/// log).
+pub(super) fn open_file(path: &Path) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 fn open_folder(path: &Path) {
@@ -1125,6 +1165,7 @@ impl SaveVaultApp {
             warnings: Vec::new(),
             shared_folders: Vec::new(),
             status_message: load_msg.clone(),
+            page_notice: None,
             status_tone: StatusTone::from(is_err),
             logs: Vec::new(),
             log_filter_level: None,
@@ -1188,7 +1229,7 @@ impl SaveVaultApp {
         app.begin_startup_services(is_err, &load_msg);
         if let Some(problem) = watcher_problem {
             app.push_log(LogLevel::Error, "watch", problem.clone());
-            app.set_error_status(problem);
+            app.set_protection_status(problem, StatusTone::Error);
         }
         app
     }
@@ -1546,12 +1587,31 @@ impl SaveVaultApp {
         self.set_status_with_tone(msg, StatusTone::Error);
     }
 
+    /// A message about what the player just did on a page: shown briefly on that page and
+    /// kept in Activity. The line under the backup button is for backups only
+    /// ([`Self::set_protection_status`]).
     pub(super) fn set_status_with_tone(
         &mut self,
         msg: impl Into<String>,
         tone: StatusTone,
     ) {
-        let clean = crate::config::scrub_credentials_in_text(&msg.into());
+        let clean = self.log_status(msg.into(), tone);
+        self.page_notice = Some(PageNotice::new(clean, tone, self.active_tab));
+    }
+
+    /// News about the player's backups (background work: backing up, scanning, restoring, the
+    /// automatic watcher): the line under the backup button, and Activity.
+    pub(super) fn set_protection_status(
+        &mut self,
+        msg: impl Into<String>,
+        tone: StatusTone,
+    ) {
+        self.status_message = self.log_status(msg.into(), tone);
+        self.status_tone = tone;
+    }
+
+    pub(super) fn log_status(&mut self, msg: String, tone: StatusTone) -> String {
+        let clean = crate::config::scrub_credentials_in_text(&msg);
         self.push_log(
             match tone {
                 StatusTone::Error => LogLevel::Error,
@@ -1560,8 +1620,7 @@ impl SaveVaultApp {
             "status",
             clean.clone(),
         );
-        self.status_message = clean;
-        self.status_tone = tone;
+        clean
     }
 
     fn selected_game(&self) -> Option<&GameEntry> {
@@ -1621,7 +1680,7 @@ impl SaveVaultApp {
                         text: msg.clone(),
                         tone: StatusTone::Normal,
                     });
-                    self.set_status(msg);
+                    self.log_status(msg, StatusTone::Normal);
                 }
             }
             Err(err) => {
@@ -1630,7 +1689,7 @@ impl SaveVaultApp {
                     text: err_msg.clone(),
                     tone: StatusTone::Error,
                 });
-                self.set_error_status(err_msg);
+                self.log_status(err_msg, StatusTone::Error);
             }
         }
     }
@@ -1876,7 +1935,7 @@ impl SaveVaultApp {
                 if let JobRefusal::RepositoryFolder { problem } = &refusal {
                     self.repo_folder_problem = Some(problem.clone());
                 }
-                self.set_error_status(refusal.message(&title));
+                self.set_protection_status(refusal.message(&title), StatusTone::Error);
                 self.last_refusal = Some(refusal);
                 return false;
             }
@@ -1931,7 +1990,7 @@ impl SaveVaultApp {
             self.push_log(level, "job", notice.message.clone());
         }
         if let Some(notice) = report.notices.last() {
-            self.set_status_with_tone(
+            self.set_protection_status(
                 notice.message.clone(),
                 StatusTone::from(
                     notice.outcome == crate::overwrite::RecoveryOutcome::NeedsAttention,
@@ -2077,7 +2136,7 @@ impl SaveVaultApp {
                         Ok(out) => {
                             self.handle_payload(out.payload);
                             if !out.message.is_empty() {
-                                self.set_status_with_tone(out.message, out.tone);
+                                self.set_protection_status(out.message, out.tone);
                             } else if self.status_message
                                 == job_rules::progress_message(&title)
                             {
@@ -2087,7 +2146,10 @@ impl SaveVaultApp {
                         Err(err) => {
                             // A failed database load must not hold back scanning.
                             self.db_checked = true;
-                            self.set_error_status(format!("{title} failed: {err:#}"))
+                            self.set_protection_status(
+                                format!("{title} failed: {err:#}"),
+                                StatusTone::Error,
+                            )
                         }
                     }
                     // The job changed the repository: an answer already on its way is old.
@@ -2130,7 +2192,7 @@ impl SaveVaultApp {
         self.db_checked = true;
         let report = job_rules::crash_report(title, message);
         self.push_log(LogLevel::Error, "job", report.clone());
-        self.set_error_status(report);
+        self.set_protection_status(report, StatusTone::Error);
         self.cloud_facts_load.invalidate();
         self.refresh_cloud_facts();
         self.refresh_live_states();
@@ -2560,7 +2622,7 @@ impl SaveVaultApp {
             self.watch_rx = None;
             if let Some(text) = self.watcher_supervisor.stopped(&reason, now) {
                 self.push_log(LogLevel::Error, "watch", text.clone());
-                self.set_error_status(text);
+                self.set_protection_status(text, StatusTone::Error);
             }
         }
         if self.watcher_supervisor.restart_due(now) {
@@ -2603,7 +2665,7 @@ impl SaveVaultApp {
                 self.watch_rx = Some(rx);
                 let text = self.watcher_supervisor.restarted(now);
                 self.push_log(LogLevel::Info, "watch", text.clone());
-                self.set_status(text);
+                self.set_protection_status(text, StatusTone::Normal);
                 self.settle_games_closed_while_unwatched();
             }
             Err(err) => {
@@ -2611,7 +2673,7 @@ impl SaveVaultApp {
                     .watcher_supervisor
                     .restart_failed(&err.to_string(), now);
                 self.push_log(LogLevel::Error, "watch", text.clone());
-                self.set_error_status(text);
+                self.set_protection_status(text, StatusTone::Error);
             }
         }
     }
@@ -3961,8 +4023,7 @@ impl SaveVaultApp {
         if self.shared_folders.is_empty() {
             return;
         }
-        warning_banner_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        warning_banner_frame(pal, ui.density()).show_card(ui, |ui| {
             ui.colored_label(
                 pal.warn_fg,
                 format!("Games sharing a save folder ({})", self.shared_folders.len()),
@@ -3991,8 +4052,7 @@ impl SaveVaultApp {
         if self.warnings.is_empty() {
             return;
         }
-        warning_banner_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        warning_banner_frame(pal, ui.density()).show_card(ui, |ui| {
             let mut dismiss_warnings = false;
             let mut open_settings = false;
             let warn_count = self.warnings.len();
@@ -4591,12 +4651,14 @@ impl eframe::App for SaveVaultApp {
         if self.applied_viewport != Some(density.viewport) {
             ctx.all_styles_mut(|style| density.apply_to(&mut style.spacing));
             self.applied_viewport = Some(density.viewport);
+            // Only in the log file, where a crash is looked into: in Activity it would fill
+            // the list whenever the window is resized.
             let size = ctx.content_rect().size();
-            self.push_log(
-                LogLevel::Info,
-                "window",
-                format!(
-                    "Window is {:.0} x {:.0} points ({:?} layout).",
+            let now = Local::now().format("%Y-%m-%d %H:%M:%S");
+            crate::log::write_gui_log_line(
+                &self.log_file_path,
+                &format!(
+                    "[{now}] [INFO] [window] Window is {:.0} x {:.0} points ({:?} layout).",
                     size.x, size.y, density.viewport
                 ),
             );
@@ -4610,6 +4672,7 @@ impl eframe::App for SaveVaultApp {
         self.show_sidebar_panel(ui, &pal);
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            let page = ui.max_rect();
             egui::Frame::new()
                 .inner_margin(density.page)
                 .show(ui, |ui| {
@@ -4623,6 +4686,7 @@ impl eframe::App for SaveVaultApp {
                         AppTab::Plugin(slot) => self.render_plugin_tab(ui, &pal, slot),
                     }
                 });
+            self.render_page_notice(&ctx, &pal, page);
         });
 
         self.render_remove_game_prompt(&ctx, &pal);

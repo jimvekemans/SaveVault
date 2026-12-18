@@ -7,13 +7,14 @@ use crate::kbm::keys::{
 };
 use crate::kbm::mapping::{builtin_aim_overhaul_presets, resolve_aim_overhaul_preset};
 use crate::models::GameId;
+use crate::ui::CardFrame;
 use crate::ui::TextLook;
 use crate::ui::{
     ActionButton, Badge, CONTROL_HEIGHT, FormGrid, JizihubPalette, PillSelection,
     SegmentedPill, VectorIcon, add_styled_slider, card_title, combo_box, glass_frame_2,
 };
+use crate::ui::{FoldBelow, KEY_BUTTON_WIDTH, LabelColumn, ReadableWidth};
 use crate::ui::{Gap, Spacing};
-use crate::ui::{LabelColumn, ReadableWidth};
 use crate::ui::{MENU_MIN_WIDTH, ScrollCap};
 use eframe::egui;
 
@@ -331,8 +332,7 @@ fn render_mouse_aim_card(
     let active_preset =
         resolve_aim_overhaul_preset(hint, profile.aiming_preset_id.as_deref());
 
-    glass_frame_2(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             card_title(ui, pal, "Mouse aim, DPI & sensitivity");
             Badge::accent("Live 250 Hz").show(ui, pal);
@@ -685,8 +685,7 @@ fn render_hotkeys_section(
     pal: &JizihubPalette,
     ctx: BindingSectionContext<'_>,
 ) {
-    glass_frame_2(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             card_title(ui, pal, "RetroArch hotkeys");
             if ctx.profile.capture_keyboard {
@@ -799,20 +798,11 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
         quick_picks,
     } = row;
     let mut updated = None;
-    let label_width = 180.0_f32.min(ui.available_width());
-    ui.horizontal_wrapped(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(label_width, CONTROL_HEIGHT),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                // Without this the label takes only its own width and the keys zigzag.
-                ui.set_min_width(label_width);
-                let text = egui::RichText::new(label).color(pal.text_2);
-                ui.add(egui::Label::new(text).truncate());
-            },
-        );
-
+    let label = egui::RichText::new(label).color(pal.text_2);
+    let mut slots = |ui: &mut egui::Ui| {
         for (slot, &current_val) in slot_values.iter().enumerate() {
+            // A key and its picker stay together when the row wraps.
+            ui.horizontal(|ui| {
             let is_capturing = rebind.as_ref().is_some_and(|r| {
                 r.scope == *scope && r.target == target && r.slot == slot
             });
@@ -852,7 +842,7 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                     pal.border_strong
                 },
             ))
-            .min_size(egui::vec2(124.0, CONTROL_HEIGHT));
+            .min_size(egui::vec2(KEY_BUTTON_WIDTH, CONTROL_HEIGHT));
 
             if ui
                 .add(btn)
@@ -891,7 +881,27 @@ fn render_binding_row<K: Copy + std::hash::Hash + Eq + std::fmt::Debug>(
                     }
                 });
             });
+            });
         }
-    });
+    };
+    // The shared label column beside the keys on a wide window; above them on a narrow one,
+    // so a second key never drops into an empty half-row.
+    if ui.available_width() >= FoldBelow::Form.points() {
+        let label_width = LabelColumn::Standard.points();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_width, CONTROL_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(label_width);
+                    ui.add(egui::Label::new(label).truncate());
+                },
+            );
+            ui.horizontal_wrapped(|ui| slots(ui));
+        });
+    } else {
+        ui.add(egui::Label::new(label).truncate());
+        ui.horizontal_wrapped(|ui| slots(ui));
+    }
     updated
 }

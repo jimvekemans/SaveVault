@@ -1,6 +1,7 @@
 //! Draws a plugin's [`Node`] tree with SaveVault's own widgets and spacing, and collects what
 //! the player did with it (`docs/PLUGINS.md`, section 3).
 
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, Badge, ButtonState, FieldWidth, Gap as UiGap, JizihubPalette,
     PillSelection, SPLIT_MIN_WIDTH, SegmentedPill, Spacing, TextLook,
@@ -211,14 +212,12 @@ fn draw(
             });
         }
         Node::Card { children: nodes } => {
-            panel_frame(pal, density).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            panel_frame(pal, density).show_card(ui, |ui| {
                 children(ui, pal, nodes, out);
             });
         }
         Node::Subcard { children: nodes } => {
-            subcard_frame(pal, density).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            subcard_frame(pal, density).show_card(ui, |ui| {
                 children(ui, pal, nodes, out);
             });
         }
@@ -226,8 +225,7 @@ fn draw(
             tone: t,
             children: nodes,
         } => {
-            notice_frame(pal, density, tone(pal, *t)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            notice_frame(pal, density, tone(pal, *t)).show_card(ui, |ui| {
                 children(ui, pal, nodes, out);
             });
         }

@@ -559,6 +559,29 @@ pub fn paint_ambient_backdrop(ui: &egui::Ui, pal: &JizihubPalette) {
 }
 
 /// A card: the main surface of a page, lifted off the canvas by a soft shadow.
+/// What every card does with its frame: fill the row it is in, and lay its content out within
+/// that width. One place for it, instead of each card setting its own width.
+pub trait CardFrame {
+    fn show_card<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R>;
+}
+
+impl CardFrame for Frame {
+    fn show_card<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        self.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+    }
+}
+
 pub fn panel_frame(pal: &JizihubPalette, density: UiDensity) -> Frame {
     Frame::new()
         .fill(pal.glass_1)
@@ -609,6 +632,21 @@ pub fn notice_frame(pal: &JizihubPalette, density: UiDensity, tone: Color32) -> 
     Frame::new()
         .fill(tint(pal, tone, Tint::Soft))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(density.notice)
+}
+
+/// A notice floating over the page: the notice's tint over the card colour, so it reads on
+/// top of anything, with a shadow.
+pub fn elevated_notice_frame(
+    pal: &JizihubPalette,
+    density: UiDensity,
+    tone: Color32,
+) -> Frame {
+    Frame::new()
+        .fill(pal.glass_3)
+        .stroke(Stroke::new(STROKE_HAIRLINE, tint(pal, tone, Tint::Border)))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .shadow(soft_shadow(pal, 16))
         .inner_margin(density.notice)
 }
 

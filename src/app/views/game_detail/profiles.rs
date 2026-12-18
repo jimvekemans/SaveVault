@@ -4,6 +4,7 @@ use super::GameAction;
 use crate::app::SaveVaultApp;
 use crate::models::GameEntry;
 use crate::profiles::{ProfileSummary, profile_summaries};
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, Badge, ButtonState, FormGrid, JizihubPalette, ScrollWheelBehavior,
     SplitHeader, TrailingActionRow, VectorIcon, card_title, glass_frame_2,
@@ -70,8 +71,7 @@ impl SaveVaultApp {
         running: bool,
         actions: &mut Vec<GameAction>,
     ) {
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             let is_busy = self.busy;
             let mut start_rename = false;
             SplitHeader::new(("profile_header", game.id.as_str(), p.id.as_str()))
@@ -171,8 +171,7 @@ impl SaveVaultApp {
         pal: &JizihubPalette,
         actions: &mut Vec<GameAction>,
     ) {
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             card_title(ui, pal, "New profile");
             ui.gap(Gap::Tight);
 

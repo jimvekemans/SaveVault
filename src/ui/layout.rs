@@ -1,5 +1,6 @@
 //! Responsive layout primitives, unified breakpoints, form grids, and scroll helpers.
 
+use crate::ui::CardFrame;
 use crate::ui::controls::CONTROL_HEIGHT;
 use crate::ui::sizes::STROKE_EMPHASIS;
 use crate::ui::sizes::{
@@ -276,9 +277,11 @@ impl HorizontalStrip {
         ui.scope(|ui| {
             ui.style_mut().always_scroll_the_only_direction =
                 self.wheel.scrolls_only_direction();
+            // A floating bar takes no room, so the strip keeps its height whether the pointer is
+            // over it or not: a bar that took room grew on hover and moved everything below.
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle {
-                bar_width: 4.0,
-                ..egui::style::ScrollStyle::solid()
+                floating_allocated_width: 0.0,
+                ..egui::style::ScrollStyle::floating()
             };
             egui::ScrollArea::horizontal()
                 .id_salt(self.id_salt)
@@ -351,7 +354,12 @@ impl FoldingRow {
             ui.vertical(|ui| {
                 ui.set_max_width(ui.available_width());
                 add_text(ui, LineFit::Stacked);
-                ui.horizontal_wrapped(add_actions);
+                // Right to left, as on one line, so the buttons keep their order.
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center)
+                        .with_main_wrap(true),
+                    add_actions,
+                );
             });
         }
     }
@@ -568,18 +576,20 @@ impl VerticalScroll {
             if let Some(h) = self.max_height {
                 area = area.max_height(h.max(80.0));
             }
+            // Room on the right for the scrollbar and a card's border, and at the bottom for
+            // the last card's rounded corners and shadow, from the spacing scale.
+            let density = ui.density();
+            let gutter = density.gap_item.round() as i8;
+            let tail = density.gap_section.round() as i8;
             area.show(ui, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin {
                         left: 0,
-                        right: 6,
+                        right: gutter,
                         top: 0,
-                        bottom: 4,
+                        bottom: tail,
                     })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        add_contents(ui)
-                    })
+                    .show_card(ui, |ui| add_contents(ui))
                     .inner
             })
             .inner

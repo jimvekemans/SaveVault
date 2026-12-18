@@ -10,6 +10,7 @@ use crate::models::{DetectionSource, GameEntry, SyncRate, VersionTracking};
 use crate::providers::find_multi_provider_groups;
 use crate::safety::{SafetyBackup, list_safety_backups, safety_root};
 use crate::sync_engine::human_bytes;
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, ButtonState, FormGrid, JizihubPalette, TrailingActionRow, card_title,
     combo_box, danger_zone_frame, text_field,
@@ -440,8 +441,7 @@ fn render_game_danger_zone(
     purge_state: ButtonState,
     actions: &mut Vec<GameAction>,
 ) {
-    danger_zone_frame(pal, ui.density()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    danger_zone_frame(pal, ui.density()).show_card(ui, |ui| {
         ui.label(
             egui::RichText::new("Danger zone")
                 .strong()

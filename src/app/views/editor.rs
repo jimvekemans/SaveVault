@@ -2,9 +2,10 @@
 
 use crate::app::{BinaryViewMode, EditorMessage, SaveVaultApp, StatusTone};
 use crate::save_editor::{
-    EditBackup, LoadedSaveFile, SaveFileFormat, format_json_content,
-    validate_save_content,
+    EditBackup, FoundString, LoadedSaveFile, SaveFileFormat, TextEncoding,
+    format_json_content, validate_save_content,
 };
+use crate::ui::CardFrame;
 use crate::ui::SPLIT_MIN_WIDTH;
 use crate::ui::TextLook;
 use crate::ui::page_title;
@@ -377,7 +378,8 @@ impl SaveVaultApp {
             text: text.clone(),
             tone,
         });
-        self.set_status_with_tone(text, tone);
+        // The editor shows it itself; Activity keeps it.
+        self.log_status(text, tone);
     }
 
     fn render_editor_files_panel(
@@ -760,21 +762,17 @@ impl SaveVaultApp {
                     .max_height(Some(ui.available_height().max(160.0)))
                     .show(ui, |ui| {
                         let mut shown = 0usize;
-                        for line in &loaded.extracted_strings {
+                        for found in &loaded.extracted_strings {
                             if !needle.is_empty()
-                                && !line.to_lowercase().contains(&needle)
+                                && !found.text.to_lowercase().contains(&needle)
                             {
                                 continue;
                             }
                             shown += 1;
-                            ui.label(
-                                egui::RichText::new(line)
-                                    .small_mono()
-                                    .color(pal.text_2),
-                            );
+                            render_found_string(ui, pal, found);
                         }
                         if shown == 0 {
-                            ui.small("No matching printable strings found.");
+                            ui.small("No matching text found.");
                         }
                     });
             }
@@ -796,8 +794,7 @@ fn render_editor_file_row(
     };
     let frame = row_frame(pal, ui.density(), look);
     frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        .show_card(ui, |ui| {
             egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| {
@@ -844,4 +841,34 @@ fn file_kind_tag(rel: &str) -> &'static str {
         ) => "TXT",
         _ => "BIN",
     }
+}
+
+/// One row of the text found in a binary save: where it is, how it was stored, and the text,
+/// wrapped so a long one never widens the page.
+fn render_found_string(ui: &mut egui::Ui, pal: &JizihubPalette, found: &FoundString) {
+    ui.horizontal_top(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{:08x}", found.offset))
+                .small_mono()
+                .color(pal.text_3),
+        )
+        .on_hover_text(format!("At byte {} in the file", found.offset));
+        let stored = match found.encoding {
+            TextEncoding::Ascii => "     ",
+            TextEncoding::Utf16 => "UTF16",
+        };
+        ui.label(egui::RichText::new(stored).small_mono().color(pal.text_3))
+            .on_hover_text(match found.encoding {
+                TextEncoding::Ascii => "Stored one byte per character",
+                TextEncoding::Utf16 => "Stored two bytes per character (UTF-16)",
+            });
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&found.text)
+                    .small_mono()
+                    .color(pal.text_1),
+            )
+            .wrap(),
+        );
+    });
 }

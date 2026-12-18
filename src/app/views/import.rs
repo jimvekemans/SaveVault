@@ -7,6 +7,7 @@ use crate::portability::{
     format_repo_entry_summary,
 };
 use crate::sync_engine::human_bytes;
+use crate::ui::CardFrame;
 use crate::ui::FieldWidth;
 use crate::ui::TextLook;
 use crate::ui::{
@@ -99,8 +100,7 @@ impl SaveVaultApp {
         let mut browse_fallback = false;
         let mut start_restore = false;
 
-        panel_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, ui.density()).show_card(ui, |ui| {
             CardHeader::new("Restore your library on this PC")
                 .subtitle(
                     "Restores your tracked games, save labels, and save folders onto a fresh or reset computer from a SaveVault backup repository.",
@@ -199,8 +199,7 @@ impl SaveVaultApp {
         let mut pick = false;
         let mut import: Option<(PathBuf, GameId)> = None;
 
-        panel_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, ui.density()).show_card(ui, |ui| {
             CardHeader::new("Import from Ludusavi")
                 .subtitle(
                     "Choose the folder where Ludusavi stores backups. Each game's newest saves are placed into its matching SaveVault game; current saves are zipped first and nothing is deleted.",
@@ -266,8 +265,7 @@ impl SaveVaultApp {
                 .map(|t| format!(", {}", t.format("%Y-%m-%d")))
                 .unwrap_or_default()
         );
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| {
@@ -312,8 +310,7 @@ impl SaveVaultApp {
     ) {
         let mut actions = SharedRepoActions::default();
 
-        panel_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, ui.density()).show_card(ui, |ui| {
             CardHeader::new("Import from a shared repository")
                 .subtitle(
                     "Inspect another user's repository (Git URL or local clone), browse its commit history and labeled save states, and bring any snapshot into your library.",
@@ -324,8 +321,7 @@ impl SaveVaultApp {
             self.render_shared_repo_source_form(ui, pal, &mut actions);
             ui.gap(Gap::Item);
 
-            glass_frame_2(pal, ui.density()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
                 let Some(inspection) = self.import_state.ext_inspection.clone() else {
                     render_shared_repo_empty_guide(ui, pal);
                     return;
@@ -626,8 +622,7 @@ impl SaveVaultApp {
         let mut browse_target = false;
         let mut import_req: Option<OnlineSaveImportRequest> = None;
 
-        panel_frame(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, ui.density()).show_card(ui, |ui| {
             CardHeader::new("Import a downloaded save")
                 .subtitle(
                     "Bring a downloaded save file, folder, or .zip / .tar.gz archive into an existing or new game. Optionally back up current saves first.",
@@ -899,8 +894,7 @@ fn render_shared_commit_card(
     };
     let frame = row_frame(pal, ui.density(), look);
     frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        .show_card(ui, |ui| {
             let file_count = c.changed_files.len();
             SplitHeader::new((
                 "ext_commit_header",

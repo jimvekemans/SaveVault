@@ -12,6 +12,35 @@ use eframe::egui::{self, Atom, Color32, CornerRadius, Stroke, Vec2};
 
 pub use crate::ui::sizes::CONTROL_HEIGHT;
 
+/// How a button's label is laid out: on one line when it fits the room left on the row, so a
+/// tight row moves the whole button to the next line instead of squeezing it into a column of
+/// letters; wrapped when it is longer than a whole line, so it never makes the page wider.
+fn label_wrap(
+    ui: &egui::Ui,
+    label: &egui::RichText,
+    beside: f32,
+) -> egui::TextWrapMode {
+    let one_line = egui::WidgetText::from(label.clone())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        )
+        .size()
+        .x;
+    let needed = one_line + beside + 2.0 * ui.spacing().button_padding.x;
+    if needed <= ui.available_width() || ui.available_width() < LABEL_WRAP_MIN_WIDTH {
+        egui::TextWrapMode::Extend
+    } else {
+        egui::TextWrapMode::Wrap
+    }
+}
+
+/// Narrowest room a button label wraps into; in less it keeps one line (and its row moves it
+/// down) rather than become a column of letters.
+const LABEL_WRAP_MIN_WIDTH: f32 = 160.0;
+
 /// Visual tone for standard action buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonTone {
@@ -281,7 +310,9 @@ impl<'a> ActionButton<'a> {
             rt = rt.strong();
         }
         let Some(icons) = self.icons else {
+            let wrap = label_wrap(ui, &rt, 0.0);
             let btn = egui::Button::new(rt)
+                .wrap_mode(wrap)
                 .fill(colors.fill)
                 .stroke(colors.stroke)
                 .corner_radius(CornerRadius::same(CONTROL_RADIUS))
@@ -354,6 +385,10 @@ fn render_icon_label_button(
     let trail_id = egui::IdSalt::new("trail");
     let icon_size = IconSize::Inline.square();
 
+    let icons_width = (u8::from(leading.is_some()) + u8::from(trailing.is_some()))
+        as f32
+        * (icon_size.x + ui.spacing().icon_spacing);
+    let wrap = label_wrap(ui, &rt, icons_width);
     ui.push_id(id_salt, |ui| {
         ui.add_enabled_ui(state.is_enabled(), |ui| {
             let btn = match (leading, trailing) {
@@ -370,6 +405,7 @@ fn render_icon_label_button(
                 }
                 (None, None) => egui::Button::new(rt),
             }
+            .wrap_mode(wrap)
             .fill(colors.fill)
             .stroke(colors.stroke)
             .corner_radius(CornerRadius::same(CONTROL_RADIUS))
@@ -461,8 +497,12 @@ impl<'a> SegmentedPill<'a> {
         // one button rather than in a child scope, which a wrapping row cannot wrap.
         let saved = ui.visuals().widgets.clone();
         let widgets = &mut ui.visuals_mut().widgets;
-        widgets.hovered.bg_stroke = Stroke::NONE;
-        widgets.active.bg_stroke = Stroke::NONE;
+        // The same width in every state (only invisible), so hovering never resizes the pill.
+        let invisible =
+            Stroke::new(widgets.inactive.bg_stroke.width, Color32::TRANSPARENT);
+        widgets.inactive.bg_stroke = invisible;
+        widgets.hovered.bg_stroke = invisible;
+        widgets.active.bg_stroke = invisible;
         let resp = ui.add(btn);
         ui.visuals_mut().widgets = saved;
         if self.notice == SectionNotice::NeedsAttention {

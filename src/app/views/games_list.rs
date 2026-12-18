@@ -6,6 +6,7 @@ use crate::app::views::game_detail::{
 use crate::app::{AppTab, GameFilter, SaveVaultApp, ScanMode};
 use crate::models::{GameId, Provider, StoreState};
 use crate::sync_engine::{GameHealth, GameStorageStats, human_bytes};
+use crate::ui::CardFrame;
 use crate::ui::DENSE_ROW_HEIGHT;
 use crate::ui::FoldBelow;
 use crate::ui::Spacing;
@@ -513,8 +514,7 @@ impl SaveVaultApp {
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
     ) {
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             let can_add =
                 crate::models::normalize_category_name(&self.new_category_input)
                     .is_some();
@@ -585,8 +585,7 @@ fn render_game_list_row_card(
     let frame = row_frame(pal, ui.density(), look);
     let mut star_rect: Option<egui::Rect> = None;
     let resp = frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        .show_card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 14.0;
             star_rect =

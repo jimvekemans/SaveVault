@@ -9,6 +9,7 @@ use crate::detect::apply_detection;
 use crate::detect::template::{PathContext, tokenize_path};
 use crate::models::{DetectionInfo, DetectionSource, GameEntry, GameId, Provider};
 use crate::providers::id_and_slug_for_title;
+use crate::ui::CardFrame;
 use crate::ui::notice_frame;
 use crate::ui::{
     ActionButton, ButtonState, CollapsiblePanelSpec, DividerChange, FormGrid,
@@ -272,8 +273,7 @@ impl SaveVaultApp {
             return;
         }
         let mut choices = UntrackedChoices::default();
-        notice_frame(pal, ui.density(), pal.accent).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        notice_frame(pal, ui.density(), pal.accent).show_card(ui, |ui| {
             let untracked_noun =
                 Noun::new("installed game isn't", "installed games aren't");
             let title = format!(
@@ -383,8 +383,7 @@ impl SaveVaultApp {
     }
 
     fn render_add_game_panel(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             ui.strong("Add a game by hand");
             ui.small(
                 egui::RichText::new(
@@ -556,8 +555,7 @@ impl ScanBanner<'_> {
             Suggestions::Offered => pal.accent,
             Suggestions::None => pal.text_3,
         };
-        notice_frame(pal, ui.density(), tone).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        notice_frame(pal, ui.density(), tone).show_card(ui, |ui| {
             FoldingRow::new(FoldBelow::Form).show(
                 ui,
                 |ui, fit| {

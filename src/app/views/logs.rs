@@ -1,8 +1,10 @@
 //! Activity & Logs viewer with level filters, search input, and clipboard export.
 
-use crate::app::{SaveVaultApp, open_folder};
+use crate::app::{SaveVaultApp, open_file};
 use crate::models::{LogEntry, LogLevel};
+use crate::ui::CardFrame;
 use crate::ui::TextLook;
+use crate::ui::VectorIcon;
 use crate::ui::{
     ActionButton, Badge, EmptyState, JizihubPalette, Noun, PillSelection,
     ScrollWheelBehavior, SegmentedPill, SplitHeader, TrailingActionRow, UiDensity,
@@ -24,7 +26,7 @@ struct LogsToolbarActions {
 impl SaveVaultApp {
     pub(crate) fn render_logs_tab(&mut self, ui: &mut egui::Ui, pal: &JizihubPalette) {
         let density = ui.density();
-        let log_path_text = format!("Log file: {}", self.log_file_path.display());
+        let log_path_text = self.log_file_path.display().to_string();
 
         let actions =
             self.render_logs_toolbar(ui, pal, density.viewport, &log_path_text);
@@ -32,7 +34,7 @@ impl SaveVaultApp {
 
         let filtered = self.filter_log_entries();
         if actions.open_log_file {
-            open_folder(&self.log_file_path);
+            open_file(&self.log_file_path);
         }
         if actions.copy_filtered {
             self.copy_logs_to_clipboard(ui, &filtered);
@@ -72,9 +74,11 @@ impl SaveVaultApp {
                         );
                     },
                     |ui| {
-                        if ui
-                            .button(if compact { "Open" } else { "Open log file" })
-                            .on_hover_text(log_path_text)
+                        if ActionButton::icon("open_log_file", VectorIcon::File)
+                            .show(ui, pal)
+                            .on_hover_text(format!(
+                                "Open the log file in your text editor\n{log_path_text}"
+                            ))
                             .clicked()
                         {
                             actions.open_log_file = true;
@@ -92,7 +96,7 @@ impl SaveVaultApp {
             ui.gap(Gap::Item);
             ui.horizontal_wrapped(|ui| self.render_logs_level_pills(ui, pal));
             ui.gap(Gap::Tight);
-            self.render_logs_search_bar(ui, pal, viewport, log_path_text);
+            self.render_logs_search_bar(ui, pal, viewport);
         });
         actions
     }
@@ -120,7 +124,6 @@ impl SaveVaultApp {
         ui: &mut egui::Ui,
         pal: &JizihubPalette,
         viewport: ViewportClass,
-        log_path_text: &str,
     ) {
         if viewport.is_compact() {
             let mut reset_search = false;
@@ -169,11 +172,6 @@ impl SaveVaultApp {
                 {
                     self.log_search.clear();
                 }
-                ui.label(
-                    egui::RichText::new(log_path_text)
-                        .small_mono()
-                        .color(pal.text_3),
-                );
             });
         }
     }
@@ -226,8 +224,7 @@ impl SaveVaultApp {
         density: UiDensity,
         filtered: &[LogEntry],
     ) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             let avail_h = ui.available_height().max(220.0);
             ui.set_min_height(avail_h);
             VerticalScroll::new("logs_table_scroll")
@@ -275,8 +272,7 @@ fn render_log_entry_row(
         LogLevel::Success => pal.ok_fg,
         LogLevel::Info => pal.text_2,
     };
-    row_frame(pal, ui.density(), RowLook::striped_at(idx)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    row_frame(pal, ui.density(), RowLook::striped_at(idx)).show_card(ui, |ui| {
         if row_compact {
             ui.horizontal_wrapped(|ui| {
                 ui.label(

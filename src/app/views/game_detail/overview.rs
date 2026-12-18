@@ -4,6 +4,7 @@ use super::GameAction;
 use crate::app::{AppTab, ConflictChoice, SaveVaultApp};
 use crate::models::{CategoryMembership, GameEntry, MouseKeyboardControls, Provider};
 use crate::sync_engine::{GameHealth, GameStorageStats, LiveState, human_bytes};
+use crate::ui::CardFrame;
 use crate::ui::FoldBelow;
 use crate::ui::TextLook;
 use crate::ui::{
@@ -340,8 +341,7 @@ impl SaveVaultApp {
             .unwrap_or_default();
 
         let density = ui.density();
-        subcard_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        subcard_frame(pal, density).show_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 Badge::accent("RetroArch").show(ui, pal);
                 card_title(ui, pal, &format!("Core: {}", meta.core_name));
@@ -639,8 +639,7 @@ fn render_conflict_alert_card(
     actions: &mut Vec<GameAction>,
 ) {
     notice_frame(pal, ui.density(), pal.warn_fg)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        .show_card(ui, |ui| {
             ui.colored_label(pal.warn_fg, "Two different sets of saves");
             ui.label(format!(
                 "This PC has new progress, and so does {}{}. Nothing has been overwritten.",
@@ -685,8 +684,7 @@ fn render_location_suggestion_card(
     actions: &mut Vec<GameAction>,
 ) {
     let density = ui.density();
-    subcard_frame(pal, density).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    subcard_frame(pal, density).show_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             Badge::accent("Tip").show(ui, pal);
             card_title(ui, pal, "A more precise save location is known");
@@ -735,8 +733,7 @@ fn render_placeholder_alert_card(
     actions: &mut Vec<GameAction>,
 ) {
     let density = ui.density();
-    subcard_frame(pal, density).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    subcard_frame(pal, density).show_card(ui, |ui| {
         card_title(
             ui,
             pal,
@@ -778,8 +775,7 @@ fn render_review_folder_alert_card(
     actions: &mut Vec<GameAction>,
 ) {
     let density = ui.density();
-    subcard_frame(pal, density).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    subcard_frame(pal, density).show_card(ui, |ui| {
         ui.colored_label(pal.warn_fg, "Is this the right folder?");
         ui.label(
             egui::RichText::new(game.save_dir.display().to_string())
@@ -903,8 +899,7 @@ fn render_storage_card(
     let vault_bytes = snap_bytes.saturating_add(safety_bytes);
     let density = ui.density();
 
-    subcard_frame(pal, density).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    subcard_frame(pal, density).show_card(ui, |ui| {
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| card_title(ui, pal, "Space used"),

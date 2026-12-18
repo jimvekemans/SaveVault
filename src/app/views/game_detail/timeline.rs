@@ -4,6 +4,7 @@ use super::{GameAction, SnapshotDeleteContext};
 use crate::app::SaveVaultApp;
 use crate::models::{CommitInfo, GameEntry, GameId, VersionKey, VersionTracking};
 use crate::sync_engine::human_bytes;
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, Badge, ButtonState, ButtonTone, JizihubPalette, MenuButton, Noun,
     ScrollWheelBehavior, SizePill, SizeSeverity, SplitHeader, TrailingActionRow,
@@ -167,8 +168,7 @@ impl SaveVaultApp {
         ui.gap(Gap::Tight);
         let can_restore = !self.busy && game.trial.is_none();
         let can_try = can_restore && !self.running.contains(&game.id);
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             ui.small(
                 egui::RichText::new("Protected version checkpoints")
                     .strong()
@@ -287,8 +287,7 @@ impl SaveVaultApp {
         state: SnapshotRowState,
         actions: &mut Vec<GameAction>,
     ) {
-        glass_frame_2(pal, ui.density()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        glass_frame_2(pal, ui.density()).show_card(ui, |ui| {
             let row_out = render_snapshot_header_row(
                 ui,
                 pal,

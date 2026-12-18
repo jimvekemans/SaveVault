@@ -15,6 +15,7 @@ use crate::cloud_storage::{
     TransferProgress, TransferWatch, WhenUnchanged, download_backup, prepare_backup,
 };
 use crate::sync_engine::human_bytes;
+use crate::ui::CardFrame;
 use crate::ui::{
     ActionButton, BadgeStyle, ButtonState, CardHeader, FormGrid, JizihubPalette, Noun,
     UiDensity, VerticalScroll, combo_box, panel_frame, plural, relative_time_human,
@@ -172,11 +173,14 @@ impl SaveVaultApp {
             move |link| work(&providers, link),
         );
         if started {
-            self.set_status(format!("{title}..."));
+            self.set_protection_status(format!("{title}..."), StatusTone::Normal);
         } else {
-            self.set_error_status(format!(
-                "{title} was not started: wait until the current transfer is done."
-            ));
+            self.set_protection_status(
+                format!(
+                    "{title} was not started: wait until the current transfer is done."
+                ),
+                StatusTone::Error,
+            );
         }
     }
 
@@ -225,14 +229,20 @@ impl SaveVaultApp {
         let backup = match preparation {
             Preparation::Ready(backup) => backup,
             Preparation::NothingToBackUp => {
-                self.set_status("There are no snapshots to back up yet.");
+                self.set_protection_status(
+                    "There are no snapshots to back up yet.",
+                    StatusTone::Normal,
+                );
                 return;
             }
             Preparation::AlreadyBackedUp(last) => {
-                self.set_status(format!(
-                    "Nothing changed since the last backup ({}).",
-                    relative_time_human(last.created_at.timestamp())
-                ));
+                self.set_protection_status(
+                    format!(
+                        "Nothing changed since the last backup ({}).",
+                        relative_time_human(last.created_at.timestamp())
+                    ),
+                    StatusTone::Normal,
+                );
                 return;
             }
         };
@@ -307,11 +317,17 @@ impl SaveVaultApp {
                 self.cloud_storage.backups = Some(backups);
             }
             Ok(Finished::Fetched(file)) => {
-                self.set_status("The backup is here. Confirm to restore from it.");
+                self.set_protection_status(
+                    "The backup is here. Confirm to restore from it.",
+                    StatusTone::Normal,
+                );
                 self.offer_restore(file);
             }
             Err(problem) => {
-                self.set_error_status(format!("{title} failed: {problem}"));
+                self.set_protection_status(
+                    format!("{title} failed: {problem}"),
+                    StatusTone::Error,
+                );
             }
         }
     }
@@ -333,8 +349,11 @@ impl SaveVaultApp {
         self.persist_config();
         let size = human_bytes(report.stored.details.size_bytes);
         match &report.cleanup_problem {
-            None => self.set_status(format!("Backed up to your cloud storage ({size}).")),
-            Some(problem) => self.set_status_with_tone(
+            None => self.set_protection_status(
+                format!("Backed up to your cloud storage ({size})."),
+                StatusTone::Normal,
+            ),
+            Some(problem) => self.set_protection_status(
                 format!(
                     "Backed up to your cloud storage ({size}), but older backups could not be cleaned up: {problem}"
                 ),
@@ -374,8 +393,7 @@ impl SaveVaultApp {
         settings_changed: &mut bool,
     ) {
         let mut action = None;
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             let is_connected = self.config.cloud_storage.account.is_some();
             let mut header = CardHeader::new("Backups in your cloud storage").subtitle(
                 "A complete copy of your snapshot history as one file in your own account. Works with or without the GitHub sync above.",

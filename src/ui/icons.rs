@@ -32,6 +32,8 @@ pub enum VectorIcon {
     Search,
     /// A power plug: something a plugin adds.
     Plug,
+    /// A sheet of paper with a folded corner: a file.
+    File,
 }
 
 impl VectorIcon {
@@ -119,6 +121,7 @@ impl VectorIcon {
             Self::Gear => paint_gear(painter, rect, color),
             Self::Cloud => paint_cloud(painter, rect, color),
             Self::Plug => paint_plug(painter, rect, color),
+            Self::File => paint_file(painter, rect, color),
             Self::Search => {
                 let s = rect.width().min(rect.height()) * 0.5;
                 let lens = pos2(c.x - s * 0.15, c.y - s * 0.15);
@@ -133,6 +136,36 @@ impl VectorIcon {
                 );
             }
         }
+    }
+}
+
+/// A page whose top right corner is folded over, with two lines of text.
+fn paint_file(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.5;
+    let stroke = Stroke::new(STROKE_ICON, color);
+    let (l, r, t, b) = (c.x - s * 0.6, c.x + s * 0.6, c.y - s * 0.85, c.y + s * 0.85);
+    let fold = s * 0.45;
+    painter.add(egui::Shape::closed_line(
+        vec![
+            pos2(l, t),
+            pos2(r - fold, t),
+            pos2(r, t + fold),
+            pos2(r, b),
+            pos2(l, b),
+        ],
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        vec![
+            pos2(r - fold, t),
+            pos2(r - fold, t + fold),
+            pos2(r, t + fold),
+        ],
+        stroke,
+    ));
+    for y in [c.y + s * 0.1, c.y + s * 0.45] {
+        painter.line_segment([pos2(l + s * 0.3, y), pos2(r - s * 0.3, y)], stroke);
     }
 }
 

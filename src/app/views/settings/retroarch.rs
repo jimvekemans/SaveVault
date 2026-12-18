@@ -7,6 +7,7 @@ use crate::app::kbm_ui::{KbmProfileEditor, KbmProfileTarget, KbmRebindScope};
 use crate::app::plugins_ui::OfferLook;
 use crate::models::MouseKeyboardControls;
 use crate::plugins::{MOUSE_LOOK, PluginError};
+use crate::ui::CardFrame;
 use crate::ui::FoldBelow;
 use crate::ui::{
     ActionButton, CardHeader, JizihubPalette, Noun, TrailingActionRow, UiDensity,
@@ -41,8 +42,7 @@ impl SaveVaultApp {
         density: UiDensity,
     ) {
         let mut wanted = self.config.mouse_keyboard_controls;
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("Mouse & keyboard controls")
                 .subtitle("Play RetroArch games that expect a gamepad with your mouse and keyboard.")
                 .show(ui, pal);
@@ -58,8 +58,7 @@ impl SaveVaultApp {
                 };
             }
             ui.gap(Gap::Item);
-            notice_frame(pal, density, pal.warn_fg).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            notice_frame(pal, density, pal.warn_fg).show_card(ui, |ui| {
                 ui.label(
                     egui::RichText::new("While this is on, SaveVault:").color(pal.text_1),
                 );
@@ -148,8 +147,7 @@ impl SaveVaultApp {
         density: UiDensity,
         effects: &mut SettingsEffects,
     ) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("RetroArch launcher")
                 .subtitle("Executable or command used when launching RetroArch games.")
                 .show(ui, pal);
@@ -194,8 +192,7 @@ impl SaveVaultApp {
         density: UiDensity,
         effects: &mut SettingsEffects,
     ) {
-        panel_frame(pal, density).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_frame(pal, density).show_card(ui, |ui| {
             CardHeader::new("Default mouse & keyboard template")
                 .subtitle(
                     "Applied automatically when you enable Mouse & Keyboard overrides on a new RetroArch game.",

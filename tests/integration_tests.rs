@@ -1230,8 +1230,18 @@ fn test_save_file_viewer_and_editor_formats() {
     assert_eq!(loaded_bin.format, SaveFileFormat::Binary);
     assert!(!loaded_bin.editable);
     assert!(loaded_bin.hex_preview.contains("SAVEHDR"));
-    assert!(loaded_bin.extracted_strings.iter().any(|s| s == "SAVEHDR"));
-    assert!(loaded_bin.extracted_strings.iter().any(|s| s == "HeroName"));
+    assert!(
+        loaded_bin
+            .extracted_strings
+            .iter()
+            .any(|s| s.text == "SAVEHDR")
+    );
+    assert!(
+        loaded_bin
+            .extracted_strings
+            .iter()
+            .any(|s| s.text == "HeroName")
+    );
     assert!(
         save_edited_file(
             &bin_path,
